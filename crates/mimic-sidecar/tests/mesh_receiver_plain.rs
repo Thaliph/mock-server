@@ -324,6 +324,24 @@ async fn mtl_17_bytes_of_the_app_that_are_not_settings_after_all_leave_at_once()
 }
 
 #[tokio::test]
+async fn mtl_17_a_part_of_settings_does_not_wait_after_the_client_spoke() {
+    for mode in MODES {
+        let rig = rig(mode, LONG).await;
+        let (mut client, mut app) = rig.connect().await;
+        app.write_all(&SETTINGS[..3]).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        client.write_all(b"\x01hello").await.unwrap();
+        app.read_exact(&mut [0u8; 6]).await.unwrap();
+        let mut got = [0u8; 3];
+        timeout(Duration::from_secs(1), client.read_exact(&mut got))
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: the bytes of the app wait"))
+            .unwrap();
+        assert_eq!(got, SETTINGS[..3]);
+    }
+}
+
+#[tokio::test]
 async fn mtl_17_a_preface_in_two_parts_after_the_settings_is_http2() {
     for mode in MODES {
         let logs = capture_logs();

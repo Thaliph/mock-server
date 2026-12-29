@@ -13,7 +13,7 @@ use mimic_core::proxy::authority::{http1_request_host, normalise_authority};
 use mimic_core::proxy::tls::{ClientHello, Parsed, Reason, parse_client_hello};
 use mimic_core::proxy::{DETECT_LIMIT, Detection, Detector, detect, head_ended};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, Interest};
 use tokio::net::TcpStream;
 
 use crate::access;
@@ -22,6 +22,7 @@ use crate::h2;
 use crate::http1::{self, Inbound};
 use crate::listener::{Active, Direction, Outcome, Shared};
 use crate::load::{Marker, Watch};
+use crate::mesh::receiver::Receiver;
 use crate::mesh::{self, Backend, MeshState, Scope, Serving};
 use crate::mock::Mock;
 use crate::opaque::{self, Early, Side};
@@ -88,247 +89,54 @@ pub(crate) async fn handle(
             return;
         }
     };
+    let mut abort = pin!(shared.aborted());
+    if direction == Direction::Inbound {
+        inbound(&shared, client, dst, started, abort).await;
+        return;
+    }
     // One table read and one lookup per outbound connection, nothing per exchange (spec §7.9).
     let mut route = None;
-    let mut relay_decision = None;
-    if direction == Direction::Outbound {
-        relay_decision = match shared.mesh() {
-            None => Some(access::RouteDecision {
+    let mut relay_decision = match shared.mesh() {
+        None => Some(access::RouteDecision {
+            path_kind: Some("relay"),
+            decision_reason: Some("mesh_disabled"),
+            view_etag: None,
+            view_age_ms: None,
+        }),
+        Some(mesh) => {
+            let (view_etag, view_age_ms) = mesh.view_snapshot();
+            let reason = match mesh.classify(dst) {
+                Scope::Off => Some("mesh_off"),
+                Scope::Unscoped => Some(if mesh.loaded() { "unscoped" } else { "no_view" }),
+                Scope::InScope => match mesh.route(dst) {
+                    Some(backend) => {
+                        route = Some((mesh.clone(), backend));
+                        None
+                    }
+                    None => Some(if mesh.is_opaque_port(dst.port()) {
+                        "opaque_port"
+                    } else if mesh.stale() {
+                        "stale_view"
+                    } else {
+                        "mesh_off"
+                    }),
+                },
+            };
+            Some(access::RouteDecision {
                 path_kind: Some("relay"),
-                decision_reason: Some("mesh_disabled"),
-                view_etag: None,
-                view_age_ms: None,
-            }),
-            Some(mesh) => {
-                let (view_etag, view_age_ms) = mesh.view_snapshot();
-                let reason = match mesh.classify(dst) {
-                    Scope::Off => Some("mesh_off"),
-                    Scope::Unscoped => Some(if mesh.loaded() { "unscoped" } else { "no_view" }),
-                    Scope::InScope => match mesh.route(dst) {
-                        Some(backend) => {
-                            route = Some((mesh.clone(), backend));
-                            None
-                        }
-                        None => Some(if mesh.is_opaque_port(dst.port()) {
-                            "opaque_port"
-                        } else if mesh.stale() {
-                            "stale_view"
-                        } else {
-                            "mesh_off"
-                        }),
-                    },
-                };
-                Some(access::RouteDecision {
-                    path_kind: Some("relay"),
-                    decision_reason: reason,
-                    view_etag,
-                    view_age_ms,
-                })
-            }
-        };
-    }
-    let mut abort = pin!(shared.aborted());
+                decision_reason: reason,
+                view_etag,
+                view_age_ms,
+            })
+        }
+    };
     let mut client = client;
     let stall = shared.detect_stall();
-    // Inbound mesh recognition and mTLS handshake (spec §7.13 "The receiver", MTL steps 7-9).
-    if direction == Direction::Inbound
-        && let Some(cert_state) = shared.mesh_certificate()
-    {
-        let plain_ports = shared.mesh_plain_ports();
-        match mesh::receiver::accept(
-            client,
-            dst,
-            shared.mesh_tls(),
-            &plain_ports,
-            cert_state,
-            shared.mesh_receiver(),
-            started,
-            stall,
-            abort.as_mut(),
-        )
-        .await
-        {
-            mesh::receiver::Inbound::Mesh {
-                client,
-                peer,
-                upstream,
-                app_bytes,
-            } => {
-                handle_mesh_inbound(
-                    &shared, client, peer, upstream, app_bytes, dst, started, stall, abort,
-                )
-                .await;
-                return;
-            }
-            mesh::receiver::Inbound::PlainBanner {
-                client: plain_client,
-                upstream,
-                client_bytes,
-            } => {
-                shared.metrics().count(direction, Outcome::Ok);
-                for socket in [&plain_client, &upstream] {
-                    if let Err(e) = shared.prepare_socket(socket) {
-                        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure socket");
-                    }
-                }
-                let conn = Conn {
-                    shared: &shared,
-                    direction,
-                    dst,
-                    started,
-                    tls: false,
-                    mesh_tls: false,
-                    peer: None,
-                    sni: None,
-                    interception: None,
-                    mock: None,
-                    balanced: None,
-                    counted: false,
-                    traffic: "silent",
-                    relayed: None,
-                    decision: None,
-                };
-                conn.serve(
-                    Served::Tunnel("tcp", client_bytes, Vec::new(), None),
-                    Stream::plain(plain_client),
-                    Stream::plain(upstream),
-                    abort,
-                )
-                .await;
-                return;
-            }
-            mesh::receiver::Inbound::Plain {
-                client: plain_client,
-                client_bytes,
-                upstream,
-                app_bytes,
-            } => {
-                client = plain_client;
-                let upstream = match upstream {
-                    Ok(upstream) => upstream,
-                    Err(e) => {
-                        shared.metrics().count(direction, Outcome::ConnectError);
-                        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "connect failed");
-                        if let Some(mesh) = shared.mesh().filter(|mesh| mesh.strips()) {
-                            refuse::answer(
-                                Stream::plain_with_prefix(client, client_bytes),
-                                dst,
-                                &e,
-                                mesh,
-                                stall.saturating_sub(started.elapsed()),
-                                abort.as_mut(),
-                            )
-                            .await;
-                        }
-                        return;
-                    }
-                };
-                shared.metrics().count(direction, Outcome::Ok);
-                for socket in [&client, &upstream] {
-                    if let Err(e) = shared.prepare_socket(socket) {
-                        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure socket");
-                    }
-                }
-                let mut conn = Conn {
-                    shared: &shared,
-                    direction,
-                    dst,
-                    started,
-                    tls: false,
-                    mesh_tls: false,
-                    peer: None,
-                    sni: None,
-                    interception: None,
-                    mock: None,
-                    balanced: None,
-                    counted: false,
-                    traffic: "tcp",
-                    relayed: None,
-                    decision: None,
-                };
-                let mut upstream = upstream;
-                let served = if !app_bytes.is_empty() && !could_be_h2_settings(&app_bytes) {
-                    conn.traffic = "silent";
-                    Served::Tunnel("tcp", client_bytes, app_bytes, None)
-                } else if !app_bytes.is_empty() {
-                    let mut cl_stream = Stream::plain_with_prefix(client, client_bytes);
-                    let found =
-                        decrypted_first_bytes(&mut cl_stream, None, true, stall, abort.as_mut())
-                            .await;
-                    let (served, up_stream) = match found {
-                        Decrypted::Found(Detection::Http1, buf) => (
-                            Served::Http1(buf),
-                            Stream::plain_with_prefix(upstream, app_bytes),
-                        ),
-                        Decrypted::Found(Detection::H2, buf) => (
-                            Served::H2(buf),
-                            Stream::plain_with_prefix(upstream, app_bytes),
-                        ),
-                        Decrypted::Found(Detection::Tls { sni }, buf) => {
-                            conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
-                            (
-                                Served::Tunnel("tls", buf, Vec::new(), None),
-                                Stream::plain_with_prefix(upstream, app_bytes),
-                            )
-                        }
-                        Decrypted::Closed(buf, Some(Early::Shutdown)) => (
-                            Served::Tunnel("tcp", buf, Vec::new(), Some(Early::Shutdown)),
-                            Stream::plain(upstream),
-                        ),
-                        Decrypted::Closed(buf, _) => (
-                            Served::Tunnel("tcp", buf, app_bytes, None),
-                            Stream::plain(upstream),
-                        ),
-                        other => (
-                            served_decrypted(other),
-                            Stream::plain_with_prefix(upstream, app_bytes),
-                        ),
-                    };
-                    conn.serve(served, cl_stream, up_stream, abort).await;
-                    return;
-                } else {
-                    let first = first_bytes(
-                        &mut client,
-                        &mut upstream,
-                        client_bytes,
-                        stall,
-                        abort.as_mut(),
-                    )
-                    .await;
-                    match first {
-                        First::Client(detection, buf) => match detection {
-                            Detection::Http1 => Served::Http1(buf),
-                            Detection::H2 => Served::H2(buf),
-                            Detection::Tls { sni } => {
-                                conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
-                                Served::Tunnel("tls", buf, Vec::new(), None)
-                            }
-                            _ => Served::Tunnel("tcp", buf, Vec::new(), None),
-                        },
-                        First::Opaque {
-                            to_upstream,
-                            to_client,
-                            early,
-                        } => Served::Tunnel("tcp", to_upstream, to_client, early),
-                    }
-                };
-                conn.serve(
-                    served,
-                    Stream::plain(client),
-                    Stream::plain(upstream),
-                    abort,
-                )
-                .await;
-                return;
-            }
-            mesh::receiver::Inbound::Closed => return,
-        }
-    }
     // In mock mode the sidecar connects only once it knows this is not a mocked connection
     // (spec §8): what it read meanwhile is replayed to the detection below.
     let mut read = Vec::new();
     let mock = match shared.mock() {
-        Some(mock) if direction == Direction::Outbound && mock.active() => Some(mock.clone()),
+        Some(mock) if mock.active() => Some(mock.clone()),
         _ => None,
     };
     // Whether a passthrough entry makes this connection one of discovery's.
@@ -513,20 +321,6 @@ pub(crate) async fn handle(
         Err(error) => {
             shared.metrics().count(direction, Outcome::ConnectError);
             tracing::debug!(direction = direction.as_str(), %dst, %error, "connect failed");
-            // A refused app of a meshed pod answers a cleartext HTTP caller (spec §4.1).
-            if direction == Direction::Inbound
-                && let Some(mesh) = shared.mesh().filter(|mesh| mesh.strips())
-            {
-                refuse::answer(
-                    Stream::plain(client),
-                    dst,
-                    &error,
-                    mesh,
-                    stall,
-                    abort.as_mut(),
-                )
-                .await;
-            }
             return;
         }
     };
@@ -548,6 +342,7 @@ pub(crate) async fn handle(
         started,
         tls: false,
         mesh_tls: false,
+        receiver: None,
         peer: None,
         sni: None,
         interception: None,
@@ -559,7 +354,15 @@ pub(crate) async fn handle(
         decision: relay_decision,
     };
     let mut upstream = upstream;
-    let first = first_bytes(&mut client, &mut upstream, read, stall, abort.as_mut()).await;
+    let first = first_bytes(
+        &mut client,
+        &mut upstream,
+        read,
+        None,
+        stall,
+        abort.as_mut(),
+    )
+    .await;
     // The client spoke HTTP or TLS before the destination did: the mock answers, and the
     // destination socket is closed without a byte written to it (spec §8).
     let first = match (first, &mock) {
@@ -592,8 +395,7 @@ pub(crate) async fn handle(
         }
         (first, _) => first,
     };
-    if direction == Direction::Outbound
-        && !passthrough
+    if !passthrough
         && let (Some(mock), First::Client(detection, buf)) = (shared.mock(), &first)
         && !matches!(pick(mock, detection, buf, dst, false), Pick::Passthrough)
     {
@@ -612,20 +414,18 @@ pub(crate) async fn handle(
                 Detection::H2 => Served::H2(buf),
                 Detection::Tls { sni } => {
                     conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
-                    if direction == Direction::Outbound {
-                        let decided = match decided.take() {
-                            Some(decided) => decided,
-                            None => decide_tls(&shared, &buf, dst),
-                        };
-                        match decided {
-                            Ok(plan) => {
-                                intercept(conn, client, upstream, buf, plan, abort.as_mut()).await;
-                                return;
-                            }
-                            Err(reason) => {
-                                shared.tls().count(reason.as_str());
-                                conn.interception = Some(reason.as_str());
-                            }
+                    let decided = match decided.take() {
+                        Some(decided) => decided,
+                        None => decide_tls(&shared, &buf, dst),
+                    };
+                    match decided {
+                        Ok(plan) => {
+                            intercept(conn, client, upstream, buf, plan, abort.as_mut()).await;
+                            return;
+                        }
+                        Err(reason) => {
+                            shared.tls().count(reason.as_str());
+                            conn.interception = Some(reason.as_str());
                         }
                     }
                     Served::Tunnel("tls", buf, Vec::new(), None)
@@ -655,6 +455,139 @@ pub(crate) async fn handle(
     .await;
 }
 
+/// An inbound connection (spec §4.1). With the mesh on, its first bytes also say if it is a mesh
+/// connection (spec §7.13 "The receiver"): the rules of §4.1 then apply to the decrypted stream.
+async fn inbound(
+    shared: &Arc<Shared>,
+    client: TcpStream,
+    dst: SocketAddr,
+    started: Instant,
+    mut abort: Pin<&mut (impl Future<Output = ()> + Send)>,
+) {
+    let direction = Direction::Inbound;
+    let stall = shared.detect_stall();
+    let mut receiver = Receiver::new(shared, client.peer_addr(), dst, started);
+    let mut client = Stream::plain(client);
+    let mut peer = None;
+    if let Some(strict) = receiver.take_if(|receiver| receiver.strict()) {
+        match strict.identify(client, abort.as_mut()).await {
+            Some((decrypted, application)) => (client, peer) = (decrypted, Some(application)),
+            None => return,
+        }
+    }
+    let connected = tokio::select! {
+        biased;
+        () = abort.as_mut() => return,
+        connected = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(dst)) => connected,
+    };
+    let connected = match connected {
+        Ok(Ok(upstream)) => Ok(upstream),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("connect timeout".to_string()),
+    };
+    let mut upstream = match connected {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            shared.metrics().count(direction, Outcome::ConnectError);
+            tracing::debug!(direction = direction.as_str(), %dst, %error, "connect failed");
+            // The refused app of a meshed pod answers an HTTP caller (spec §4.1).
+            if let Some(mesh) = shared.mesh().filter(|mesh| mesh.strips()) {
+                let refused = Instant::now();
+                if let Some(receiver) = &receiver {
+                    match receiver.unserved(client, abort.as_mut()).await {
+                        Some(caller) => client = caller,
+                        None => return,
+                    }
+                }
+                let left = stall.saturating_sub(refused.elapsed());
+                refuse::answer(client, dst, &error, mesh, left, abort).await;
+            }
+            return;
+        }
+    };
+    shared.metrics().count(direction, Outcome::Ok);
+    for socket in [client.socket().tcp(), &upstream] {
+        if let Err(e) = shared.prepare_socket(socket) {
+            tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure socket");
+        }
+    }
+    let mut first = first_bytes(
+        &mut client,
+        &mut upstream,
+        Vec::new(),
+        receiver.as_ref(),
+        stall,
+        abort.as_mut(),
+    )
+    .await;
+    if let Some(receiver) = &receiver
+        && let First::Client(_, hello) = &mut first
+    {
+        if receiver.is_mesh(hello) {
+            let hello = std::mem::take(hello);
+            match receiver.handshake(client, hello, abort.as_mut()).await {
+                Some((decrypted, application)) => (client, peer) = (decrypted, Some(application)),
+                None => {
+                    // The app sees what its client does: a reset.
+                    opaque::abort(&upstream);
+                    return;
+                }
+            }
+            first = first_bytes(
+                &mut client,
+                &mut upstream,
+                Vec::new(),
+                None,
+                stall,
+                abort.as_mut(),
+            )
+            .await;
+        } else {
+            receiver.plain();
+        }
+    }
+    let mut conn = Conn {
+        shared,
+        direction,
+        dst,
+        started,
+        tls: false,
+        mesh_tls: peer.is_some(),
+        // A mesh connection is known already.
+        receiver: receiver.as_ref().filter(|_| peer.is_none()),
+        peer,
+        sni: None,
+        interception: None,
+        mock: None,
+        balanced: None,
+        counted: false,
+        traffic: "tcp",
+        relayed: None,
+        decision: None,
+    };
+    let served = match first {
+        First::Client(detection, buf) => {
+            tracing::debug!(direction = direction.as_str(), %dst, ?detection, "protocol detected");
+            match detection {
+                Detection::Http1 => Served::Http1(buf),
+                Detection::H2 => Served::H2(buf),
+                Detection::Tls { sni } => {
+                    conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
+                    Served::Tunnel("tls", buf, Vec::new(), None)
+                }
+                _ => Served::Tunnel("tcp", buf, Vec::new(), None),
+            }
+        }
+        First::Opaque {
+            to_upstream,
+            to_client,
+            early,
+        } => Served::Tunnel("tcp", to_upstream, to_client, early),
+    };
+    conn.serve(served, client, Stream::plain(upstream), abort)
+        .await;
+}
+
 /// A `tcp` or `silent` connection that `refuse` closes (spec §8 "Opaque TCP in mock"): nothing
 /// was connected. Written with its `traffic`, and logged once per destination and mode period.
 fn refuse_opaque(
@@ -672,6 +605,7 @@ fn refuse_opaque(
         started,
         tls: false,
         mesh_tls: false,
+        receiver: None,
         peer: None,
         sni: None,
         interception: None,
@@ -759,6 +693,7 @@ async fn serve_mesh(
         started,
         tls: tls.is_some(),
         mesh_tls: false,
+        receiver: None,
         peer: None,
         sni: tls.as_ref().and_then(|t| t.sni.clone()),
         interception: None,
@@ -874,6 +809,7 @@ async fn serve_mesh_tls(
         started: routed.started,
         tls: true,
         mesh_tls: false,
+        receiver: None,
         peer: None,
         sni: sni.clone(),
         interception: None,
@@ -1100,6 +1036,7 @@ async fn serve_mock(
         started,
         tls: false,
         mesh_tls: false,
+        receiver: None,
         peer: None,
         sni: None,
         interception: None,
@@ -1327,6 +1264,9 @@ struct Conn<'a> {
     tls: bool,
     /// The inbound stream is decrypted by mesh mTLS (spec §7.13).
     mesh_tls: bool,
+    /// Set on an inbound connection whose first bytes can still be a late mesh ClientHello
+    /// (spec §7.13 "The receiver"), and on a plain one.
+    receiver: Option<&'a Receiver<'a>>,
     /// Application identity of the mesh peer (`<namespace>/<application>`), when `mesh_tls`.
     peer: Option<String>,
     /// The normalised SNI of a TLS connection, when there is one.
@@ -1514,6 +1454,7 @@ impl Conn<'_> {
             to_upstream,
             to_client,
             early,
+            self.receiver,
             abort.as_mut(),
             async {
                 match (closes, refusable) {
@@ -1643,210 +1584,6 @@ fn served_decrypted(found: Decrypted) -> Served {
         Decrypted::Found(_, buf) => Served::Tunnel("tcp", buf, Vec::new(), None),
         Decrypted::Closed(buf, early) => Served::Tunnel("tcp", buf, Vec::new(), early),
         Decrypted::Upstream(buf, to_client, early) => Served::Tunnel("tcp", buf, to_client, early),
-    }
-}
-
-/// Serves an authenticated inbound mesh TLS 1.3 connection (§7.13 "After the handshake", MTL-16).
-#[allow(clippy::too_many_arguments)]
-async fn handle_mesh_inbound(
-    shared: &Arc<Shared>,
-    client: Stream,
-    peer: String,
-    upstream: Result<TcpStream, String>,
-    app_bytes: Vec<u8>,
-    dst: SocketAddr,
-    started: Instant,
-    stall: Duration,
-    mut abort: Pin<&mut (impl Future<Output = ()> + Send)>,
-) {
-    let direction = Direction::Inbound;
-    let upstream = match upstream {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            shared.metrics().count(direction, Outcome::ConnectError);
-            tracing::debug!(direction = direction.as_str(), %dst, %peer, %error, "mesh inbound connect failed");
-            if let Some(mesh) = shared.mesh().filter(|mesh| mesh.strips()) {
-                refuse::answer(client, dst, &error, mesh, stall, abort.as_mut()).await;
-            }
-            return;
-        }
-    };
-    shared.metrics().count(direction, Outcome::Ok);
-    if let Err(e) = shared.prepare_socket(client.socket().tcp()) {
-        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure mesh client socket");
-    }
-    if let Err(e) = shared.prepare_socket(&upstream) {
-        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure app socket");
-    }
-    let mut client = client;
-    let mut conn = Conn {
-        shared,
-        direction,
-        dst,
-        started,
-        tls: false,
-        mesh_tls: true,
-        peer: Some(peer),
-        sni: None,
-        interception: None,
-        mock: None,
-        balanced: None,
-        counted: false,
-        traffic: "tcp",
-        relayed: None,
-        decision: None,
-    };
-    if !app_bytes.is_empty() && !could_be_h2_settings(&app_bytes) {
-        conn.traffic = "silent";
-        conn.serve(
-            Served::Tunnel("tcp", Vec::new(), app_bytes, None),
-            client,
-            Stream::plain(upstream),
-            abort,
-        )
-        .await;
-        return;
-    }
-    let (served, upstream) = if app_bytes.is_empty() {
-        let mut upstream = upstream;
-        let (found, app_bytes) =
-            mesh_first_bytes(&mut client, &mut upstream, stall, abort.as_mut()).await;
-        match found {
-            Decrypted::Found(Detection::Tls { sni }, buf) => {
-                conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
-                let up = if app_bytes.is_empty() {
-                    Stream::plain(upstream)
-                } else {
-                    Stream::plain_with_prefix(upstream, app_bytes)
-                };
-                (Served::Tunnel("tls", buf, Vec::new(), None), up)
-            }
-            Decrypted::Closed(buf, Some(Early::Shutdown)) => (
-                Served::Tunnel("tcp", buf, Vec::new(), Some(Early::Shutdown)),
-                Stream::plain(upstream),
-            ),
-            Decrypted::Closed(buf, _) if !app_bytes.is_empty() => (
-                Served::Tunnel("tcp", buf, app_bytes, None),
-                Stream::plain(upstream),
-            ),
-            Decrypted::Upstream(ref cbuf, ref ubuf, _) if cbuf.is_empty() && !ubuf.is_empty() => {
-                conn.traffic = "silent";
-                (served_decrypted(found), Stream::plain(upstream))
-            }
-            other => {
-                let up = if app_bytes.is_empty() {
-                    Stream::plain(upstream)
-                } else {
-                    Stream::plain_with_prefix(upstream, app_bytes)
-                };
-                (served_decrypted(other), up)
-            }
-        }
-    } else {
-        let found = decrypted_first_bytes(&mut client, None, true, stall, abort.as_mut()).await;
-        match found {
-            Decrypted::Found(Detection::Tls { sni }, buf) => {
-                conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
-                (
-                    Served::Tunnel("tls", buf, Vec::new(), None),
-                    Stream::plain_with_prefix(upstream, app_bytes),
-                )
-            }
-            Decrypted::Closed(buf, Some(Early::Shutdown)) => (
-                Served::Tunnel("tcp", buf, Vec::new(), Some(Early::Shutdown)),
-                Stream::plain(upstream),
-            ),
-            Decrypted::Closed(buf, _) => (
-                Served::Tunnel("tcp", buf, app_bytes, None),
-                Stream::plain(upstream),
-            ),
-            other => (
-                served_decrypted(other),
-                Stream::plain_with_prefix(upstream, app_bytes),
-            ),
-        }
-    };
-    conn.serve(served, client, upstream, abort).await;
-}
-
-/// Reads the first bytes of a decrypted mesh inbound connection while watching `upstream` for a
-/// server-first banner. If `upstream` sends an HTTP/2 SETTINGS frame before the client speaks,
-/// holds those bytes in the returned `Vec<u8>` and keeps waiting for the client preface so the
-/// exchange stays HTTP/2 instead of falling back to an opaque tunnel.
-async fn mesh_first_bytes(
-    client: &mut Stream,
-    upstream: &mut TcpStream,
-    stall: Duration,
-    abort: impl Future<Output = ()>,
-) -> (Decrypted, Vec<u8>) {
-    let mut abort = pin!(abort);
-    let mut buf = Vec::new();
-    let mut app_bytes = Vec::new();
-    let mut detector = Detector::default();
-    loop {
-        let mut chunk = [0u8; READ_CHUNK];
-        let mut banner = [0u8; READ_CHUNK];
-        let want = READ_CHUNK.min(DETECT_LIMIT.saturating_sub(buf.len()).max(1));
-        let watch_up = app_bytes.is_empty();
-        // When `app_bytes` holds a buffered h2 SETTINGS frame, wait with `stall` like
-        // `silent_closes = true` so a silent client cannot stall forever.
-        let wait_stall = !buf.is_empty() || !app_bytes.is_empty();
-        tokio::select! {
-            biased;
-            () = &mut abort => return (Decrypted::Closed(buf, Some(Early::Shutdown)), app_bytes),
-            () = stalled(wait_stall, stall) => {
-                let timeout = io::Error::new(io::ErrorKind::TimedOut, "stalled on a protocol prefix");
-                return (
-                    Decrypted::Closed(buf, Some(Early::Failed(Side::Client, timeout))),
-                    app_bytes,
-                );
-            }
-            read = client.read(&mut chunk[..want]) => match read {
-                Ok(n) if n > 0 => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    match detector.detect(&buf) {
-                        Detection::NeedMore => {}
-                        found => return (Decrypted::Found(found, buf), app_bytes),
-                    }
-                }
-                Ok(_) => return (Decrypted::Closed(buf, None), app_bytes),
-                Err(e) => {
-                    return (
-                        Decrypted::Closed(buf, Some(Early::Failed(Side::Client, e))),
-                        app_bytes,
-                    );
-                }
-            },
-            read = async {
-                if watch_up {
-                    upstream.read(&mut banner).await
-                } else {
-                    std::future::pending().await
-                }
-            } => match read {
-                Ok(n) if n > 0 => {
-                    if could_be_h2_settings(&banner[..n]) {
-                        app_bytes.extend_from_slice(&banner[..n]);
-                    } else {
-                        return (
-                            Decrypted::Upstream(buf, banner[..n].to_vec(), None),
-                            app_bytes,
-                        );
-                    }
-                }
-                Ok(_) => return (Decrypted::Upstream(buf, Vec::new(), None), app_bytes),
-                Err(e) => {
-                    return (
-                        Decrypted::Upstream(
-                            buf,
-                            Vec::new(),
-                            Some(Early::Failed(Side::Upstream, e)),
-                        ),
-                        app_bytes,
-                    );
-                }
-            },
-        }
     }
 }
 
@@ -2038,10 +1775,15 @@ async fn read_watch(upstream: Option<&mut Stream>, into: &mut [u8]) -> io::Resul
     }
 }
 
+/// The length of the header of an HTTP/2 frame.
+const FRAME_HEADER: usize = 9;
+/// The time between two looks at a part of a frame header that the destination wrote.
+const PEEK_AGAIN: Duration = Duration::from_millis(10);
+
 /// Whether `bytes`, the start of what a destination wrote first, can be the header of the
 /// initial SETTINGS frame of an HTTP/2 server: a length that is a multiple of 6 up to 16384,
 /// type 4, no flag, stream 0.
-pub(crate) fn could_be_h2_settings(bytes: &[u8]) -> bool {
+fn could_be_h2_settings(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
@@ -2056,17 +1798,46 @@ pub(crate) fn could_be_h2_settings(bytes: &[u8]) -> bool {
     length_ok
         && fits(3, &|b| b == 4)
         && fits(4, &|b| b == 0)
-        && (5..9).all(|i| fits(i, &|b| b == 0))
+        && (5..FRAME_HEADER).all(|i| fits(i, &|b| b == 0))
+}
+
+/// Waits until `s` has more than `seen` bytes to read, and copies the first ones into `head`: they
+/// stay in the socket. Gives how many there are, and `true` when no more can come.
+async fn peek_more(s: &TcpStream, head: &mut [u8], seen: usize) -> io::Result<(usize, bool)> {
+    loop {
+        let ended = s.ready(Interest::READABLE).await?.is_read_closed();
+        let n = s.peek(head).await?;
+        if n == 0 || n != seen || ended {
+            return Ok((n, n == 0 || ended));
+        }
+        // The socket stays ready with the same bytes: look again, do not spin.
+        tokio::time::sleep(PEEK_AGAIN).await;
+    }
+}
+
+/// Resolves after `wait`; never without one.
+async fn waited(wait: Option<Duration>) {
+    match wait {
+        Some(wait) if wait.is_zero() => {}
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Reads until the protocol is known, within [`DETECT_LIMIT`] and with no timeout but the
 /// stall of an incomplete prefix. The bytes
 /// read are returned to be forwarded unchanged. A reset on either side is returned as such, to
 /// reach the other side as a reset; the end of the grace (`abort`) ends the detection.
+///
+/// The first bytes of the destination end the detection (a server-first protocol), with two
+/// exceptions. The SETTINGS frame of an HTTP/2 server comes before the preface of the client: the
+/// client is waited for, for the stall (spec §4.1). The `receiver` of the mesh can hold the others
+/// for a short time (spec §7.13 "The receiver").
 async fn first_bytes(
-    client: &mut TcpStream,
+    client: &mut (impl AsyncRead + Unpin),
     upstream: &mut TcpStream,
     mut buf: Vec<u8>,
+    receiver: Option<&Receiver<'_>>,
     stall: Duration,
     abort: impl Future<Output = ()>,
 ) -> First {
@@ -2079,26 +1850,29 @@ async fn first_bytes(
             found => return First::Client(found, buf),
         }
     }
-    let mut graced = false;
-    loop {
+    // The first bytes of the destination, which stay in its socket, and whether they are something
+    // else than SETTINGS.
+    let mut head = [0u8; FRAME_HEADER];
+    let mut seen = 0;
+    let mut spoke = false;
+    let early = loop {
         let mut from_client = [0u8; READ_CHUNK];
-        let mut from_upstream = [0u8; READ_CHUNK];
         let want = READ_CHUNK.min(DETECT_LIMIT.saturating_sub(buf.len()).max(1));
+        let wait = match (spoke, seen) {
+            (false, 0) => None,
+            (false, _) => Some(stall),
+            // The destination closed without a byte.
+            (true, 0) => Some(Duration::ZERO),
+            (true, _) => Some(receiver.map_or(Duration::ZERO, |receiver| receiver.hold(&buf))),
+        };
         // The client first when both are ready: an HTTP/2 server writes its SETTINGS before
         // the client's preface, and the client's bytes are the ones that name the protocol.
         tokio::select! {
             biased;
-            () = &mut abort => {
-                return First::Opaque {
-                    to_upstream: buf,
-                    to_client: Vec::new(),
-                    early: Some(Early::Shutdown),
-                };
-            }
+            () = &mut abort => break Some(Early::Shutdown),
             () = stalled(!buf.is_empty(), stall) => {
                 let timeout = io::Error::new(io::ErrorKind::TimedOut, "stalled on a protocol prefix");
-                let early = Some(Early::Failed(Side::Client, timeout));
-                return First::Opaque { to_upstream: buf, to_client: Vec::new(), early };
+                break Some(Early::Failed(Side::Client, timeout));
             }
             read = client.read(&mut from_client[..want]) => match read {
                 Ok(n) if n > 0 => {
@@ -2109,50 +1883,12 @@ async fn first_bytes(
                     }
                 }
                 // Closed: the tunnel propagates the FIN after the pending bytes.
-                Ok(_) => return First::Opaque { to_upstream: buf, to_client: Vec::new(), early: None },
-                Err(e) => {
-                    let early = Some(Early::Failed(Side::Client, e));
-                    return First::Opaque { to_upstream: buf, to_client: Vec::new(), early };
-                }
+                Ok(_) => break None,
+                Err(e) => break Some(Early::Failed(Side::Client, e)),
             },
-            // The destination wrote first: a server-first protocol, tunnelled at once, unless it
-            // wrote the SETTINGS frame of an HTTP/2 server (spec §4.1), which comes before the
-            // client's preface: then the client's first bytes are waited for, as without mimic.
-            _ = upstream.readable() => {
-                if !graced {
-                    graced = true;
-                    let mut head = [0u8; 9];
-                    // A reset is an answer of its own: it reaches the client as one.
-                    let peeked = match upstream.peek(&mut head).await {
-                        Ok(n) => n,
-                        Err(e) => {
-                            return First::Opaque {
-                                to_upstream: buf,
-                                to_client: Vec::new(),
-                                early: Some(Early::Failed(Side::Upstream, e)),
-                            };
-                        }
-                    };
-                    if could_be_h2_settings(&head[..peeked]) {
-                        // Bounded by the stall, and a shutdown ends the wait (spec §4.1).
-                        let waited = tokio::select! {
-                            biased;
-                            () = &mut abort => {
-                                return First::Opaque {
-                                    to_upstream: buf,
-                                    to_client: Vec::new(),
-                                    early: Some(Early::Shutdown),
-                                };
-                            }
-                            ready = tokio::time::timeout(stall, client.readable()) => ready.is_ok(),
-                        };
-                        if waited {
-                            continue;
-                        }
-                    }
-                }
-                let read = upstream.read(&mut from_upstream).await;
-                let (n, early) = match read {
+            () = waited(wait) => {
+                let mut from_upstream = [0u8; READ_CHUNK];
+                let (n, early) = match upstream.read(&mut from_upstream).await {
                     Ok(n) => (n, None),
                     Err(e) => (0, Some(Early::Failed(Side::Upstream, e))),
                 };
@@ -2162,7 +1898,24 @@ async fn first_bytes(
                     early,
                 };
             }
+            peeked = peek_more(upstream, &mut head, seen), if !spoke && seen < FRAME_HEADER => match peeked {
+                Ok((n, ended)) => {
+                    seen = n;
+                    spoke = ended || !could_be_h2_settings(&head[..n]);
+                }
+                // A reset is an answer of its own: it reaches the client as one.
+                Err(e) => break Some(Early::Failed(Side::Upstream, e)),
+            },
+            // SETTINGS, then a reset.
+            (side, e) = opaque::failed(upstream, Side::Upstream), if !spoke && seen == FRAME_HEADER => {
+                break Some(Early::Failed(side, e));
+            }
         }
+    };
+    First::Opaque {
+        to_upstream: buf,
+        to_client: Vec::new(),
+        early,
     }
 }
 
@@ -2200,6 +1953,7 @@ mod settings_tests {
                 &mut client,
                 &mut upstream,
                 Vec::new(),
+                None,
                 Duration::from_secs(30),
                 async {
                     let _ = aborted.await;

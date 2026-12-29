@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mimic_core::mesh::tls::{ModeTracker, TlsMode};
@@ -590,6 +590,7 @@ struct Inner {
     pod: Option<String>,
     /// Set once a view is held: readiness stays.
     seen: AtomicBool,
+    certificate: OnceLock<certificate::CertificateState>,
     /// The pod's admission contract, from the view held (spec §4.1 "Admission contract").
     admitter: Admitter,
     /// `mimic_admission_*` (spec §4.1 "Signals").
@@ -655,6 +656,7 @@ impl MeshState {
                 config.retry_buffer,
             ),
             seen: AtomicBool::new(false),
+            certificate: OnceLock::new(),
             admitter: Admitter::new(),
             signals: Signals::default(),
         }))
@@ -800,6 +802,12 @@ impl MeshState {
         self.0.opaque_ports.contains(&port)
     }
 
+    /// The certificate whose readiness (`/readyz/mesh`) does not wait any more once a view says
+    /// `off` (spec §7.13 "Readiness").
+    pub fn set_certificate(&self, certificate: certificate::CertificateState) {
+        let _ = self.0.certificate.set(certificate);
+    }
+
     /// The target mesh TLS mode in force (spec §7.13, MTL-41).
     pub fn current_tls_mode(&self) -> TlsMode {
         lock(&self.0.tls).tracker.current()
@@ -883,6 +891,11 @@ impl MeshState {
                 } else if let Some(mode) = parsed_mode {
                     let now = tls.now();
                     tls.tracker.apply_view(mode, now, false);
+                }
+                if tls.tracker.current() == TlsMode::Off
+                    && let Some(certificate) = self.0.certificate.get()
+                {
+                    certificate.mode_is_off();
                 }
                 view
             } else if view.format == FORMAT

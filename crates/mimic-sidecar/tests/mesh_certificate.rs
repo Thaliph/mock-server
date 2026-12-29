@@ -490,6 +490,7 @@ async fn mtl_11_off_sidecar_receiving_permissive_view_stays_ready_without_certif
         ..MeshConfig::default()
     };
     let state = MeshState::new(&cfg);
+    state.set_certificate(cert.clone());
     let view_json = serde_json::json!({
         "cluster": "local",
         "format": 2,

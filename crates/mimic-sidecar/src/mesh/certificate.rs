@@ -124,6 +124,11 @@ impl CertificateState {
         self.0.ready.load(Ordering::Acquire)
     }
 
+    /// The mode in force is `off`: no traffic waits for a certificate.
+    pub(crate) fn mode_is_off(&self) {
+        self.0.ready.store(true, Ordering::Release);
+    }
+
     #[doc(hidden)]
     pub fn install_for_test(&self, credentials: Credentials) {
         self.install(credentials);

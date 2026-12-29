@@ -241,6 +241,9 @@ async fn run(
     let certificate = mesh.enabled.then(|| {
         let state = CertificateState::new(mesh_tls);
         state.register(&mut metrics);
+        if let Some(mesh) = &mesh_state {
+            mesh.set_certificate(state.clone());
+        }
         state
     });
     let receiver = mesh.enabled.then(|| {

@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::TcpStream;
 
 use crate::access::Outcome;
+use crate::mesh::receiver::Receiver;
 use crate::transport::Stream;
 
 const CHUNK: usize = 16 * 1024;
@@ -98,13 +99,16 @@ enum Ended {
 
 /// Writes the bytes read during detection to their side, then relays until both sides are done,
 /// a side fails (the other one gets a reset), `abort` resolves (both are closed) or
-/// `mock_close` resolves (both are closed, outcome `MockClosed`).
-pub async fn tunnel(
+/// `mock_close` resolves (both are closed, outcome `MockClosed`). With `receiver`, the client did
+/// not say yet that it is a plain one: its first bytes wait for that ([`Receiver::pass`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn tunnel(
     client: &mut Stream,
     upstream: &mut Stream,
     to_upstream: Vec<u8>,
     to_client: Vec<u8>,
     early: Option<Early>,
+    receiver: Option<&Receiver<'_>>,
     abort_signal: impl Future<Output = ()>,
     mock_close: impl Future<Output = ()>,
 ) -> Tunnelled {
@@ -129,6 +133,10 @@ pub async fn tunnel(
         _ if closed => Err(Ended::MockClosed),
         Some(Early::Shutdown) => Err(Ended::Shutdown),
         early => {
+            let (to_upstream, held) = match receiver.filter(|_| early.is_none()) {
+                Some(receiver) => (Vec::new(), Some((receiver, to_upstream))),
+                None => (to_upstream, None),
+            };
             let (up, down) = tokio::join!(send(upstream, &to_upstream), send(client, &to_client));
             match (up, down, early) {
                 (Err(e), _, _) => Err(Ended::Failed(Side::Upstream, e)),
@@ -144,7 +152,13 @@ pub async fn tunnel(
                         () = &mut abort_signal => Err(Ended::Shutdown),
                         r = async {
                             tokio::try_join!(
-                                copy(&mut client_read, Side::Client, &mut upstream_write, Side::Upstream, &up_count),
+                                async {
+                                    if let Some((receiver, held)) = held {
+                                        let passed = receiver.pass(&mut client_read, held, &up_count).await.map_err(|e| (Side::Client, e))?;
+                                        send(&mut upstream_write, &passed).await.map_err(|e| (Side::Upstream, e))?;
+                                    }
+                                    copy(&mut client_read, Side::Client, &mut upstream_write, Side::Upstream, &up_count).await
+                                },
                                 copy(&mut upstream_read, Side::Upstream, &mut client_write, Side::Client, &down_count),
                             )
                         } => r.map(|_| ()).map_err(|(side, e)| Ended::Failed(side, e)),
@@ -167,6 +181,8 @@ pub async fn tunnel(
                     (Outcome::UpstreamReset, Some(e))
                 }
                 Side::Client => {
+                    // Also the client: it can be one that this side gave up.
+                    abort(client_socket.tcp());
                     abort(upstream_socket.tcp());
                     (Outcome::ClientAbort, Some(e))
                 }

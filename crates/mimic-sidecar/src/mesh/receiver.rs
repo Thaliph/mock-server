@@ -1,18 +1,13 @@
-//! Inbound mesh connection recognition and TLS 1.3 mTLS handshake (spec §7.13 "The receiver",
-//! design `docs/design/mesh-security.md` §8).
-//!
-//! Step 7 delivers recognition, handshake, ALPN verification, peer identity extraction, server-first
-//! app byte handling (connecting to the app immediately in `off` and `permissive` so banners do not
-//! deadlock), and the decrypted stream for `off` and `permissive` modes. Step 8 adds the 100 ms
-//! timing guarantees, late ClientHello monitoring after plain bytes leave, the 256 / 16 handshake
-//! slot limits, `mimic_mesh_tls_*` metrics, and rate-limited handshake failure logs. Step 9 adds
-//! `strict` connect-after-handshake ordering, `plainPorts`, 5 s silent/partial resets, and
-//! rate-limited refused connection logs.
+//! The inbound mesh receiver (spec §7.13 "The receiver", design `docs/design/mesh-security.md` §8):
+//! which connection is a mesh connection, its handshake, and the counters and lines of the ones that
+//! fail. The bytes of a connection and its end stay in `connection` and in `opaque`.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,10 +18,9 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use rustls::ServerConnection;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use crate::connection::{CONNECT_TIMEOUT, could_be_h2_settings};
+use crate::listener::Shared;
 use crate::mesh::certificate::CertificateState;
 use crate::opaque;
 use crate::transport::{ServerTlsStream, Socket, Stream};
@@ -268,388 +262,302 @@ impl Drop for HandshakeSlot {
     }
 }
 
-enum HandshakeError {
-    Shutdown,
-    Reason(Reason),
-}
-
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-/// Result of inspecting the first bytes of an inbound connection.
-pub(crate) enum Inbound {
-    /// Authenticated mesh TLS 1.3 connection with ALPN `mimic-mesh/1`.
-    Mesh {
-        client: Stream,
-        peer: String,
-        upstream: Result<TcpStream, String>,
-        app_bytes: Vec<u8>,
-    },
-    /// Plain connection (HTTP, h2c, app TLS, opaque TCP, or incomplete prefix at `DETECT_LIMIT`).
-    Plain {
-        client: TcpStream,
-        client_bytes: Vec<u8>,
-        upstream: Result<TcpStream, String>,
-        app_bytes: Vec<u8>,
-    },
-    /// Server-first banner was already flushed to the plain client; hand off to an opaque tunnel
-    /// without replaying `app_bytes` twice.
-    PlainBanner {
-        client: TcpStream,
-        upstream: TcpStream,
-        client_bytes: Vec<u8>,
-    },
-    /// Connection was reset or ended before any payload should be forwarded.
-    Closed,
+/// How the wait for the first bytes of a client ended.
+enum Heard {
+    /// They say what the connection is.
+    Decided(ReceiverDecision),
+    /// The client closed or failed.
+    Gone(io::Result<()>),
+    TimedOut,
+    Shutdown,
 }
 
-async fn connect_app(
-    dst: SocketAddr,
-    abort: impl Future<Output = ()>,
-) -> Option<Result<TcpStream, String>> {
-    let mut abort = pin!(abort);
-    tokio::select! {
-        biased;
-        () = &mut abort => None,
-        res = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(dst)) => Some(match res {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err("connect timeout".to_string()),
-        }),
-    }
-}
-
-/// Connects to the app immediately in `off`, `permissive`, and on `plain_ports`, then reads enough
-/// client bytes (bounded by `DETECT_LIMIT`) and watches for server-first app bytes. In `strict` on
-/// any port not in `plain_ports`, defers connecting to the app until after the TLS 1.3 handshake,
-/// ALPN check (`mimic-mesh/1`), and peer identity check all succeed, and resets silent (refused)
-/// or partial ClientHello (`timeout`) connections 5 s after accept (MTL-19, MTL-22).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn accept(
-    mut client: TcpStream,
-    dst: SocketAddr,
+/// The receiver, for one inbound connection. It counts the connection one time: as the result that
+/// it finds, else as `plain` when it is dropped.
+pub(crate) struct Receiver<'a> {
+    state: &'a ReceiverState,
+    certificate: &'a CertificateState,
     mode: TlsMode,
-    plain_ports: &[u16],
-    cert_state: &CertificateState,
-    receiver: &ReceiverState,
+    plain_ports: Vec<u16>,
+    peer: SocketAddr,
+    dst: SocketAddr,
     started: Instant,
     stall: Duration,
-    abort: impl Future<Output = ()>,
-) -> Inbound {
-    let mut abort = pin!(abort);
-    let strict = mode == TlsMode::Strict && !plain_ports.contains(&dst.port());
-    let peer_addr = client
-        .peer_addr()
-        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let peer_ip = peer_addr.ip();
-    let mut upstream: Option<Result<TcpStream, String>> = if strict {
-        None
-    } else {
-        match connect_app(dst, abort.as_mut()).await {
-            Some(res) => Some(res),
-            None => return Inbound::Closed,
-        }
-    };
-    let mut buf = Vec::new();
-    let mut app_buf = Vec::new();
-    let mut app_bytes_sent = false;
-    let mut chunk = [0u8; READ_CHUNK];
-    let mut app_chunk = [0u8; READ_CHUNK];
-    let mut dead_deadline = pin!(tokio::time::sleep(stall));
-    let mut strict_deadline = pin!(tokio::time::sleep(
-        HANDSHAKE_DEADLINE.saturating_sub(started.elapsed())
-    ));
-    loop {
-        // Do not hold/flush an HTTP/2 server's initial SETTINGS frame as a plain banner.
-        let app_waiting = !app_bytes_sent && !app_buf.is_empty() && !could_be_h2_settings(&app_buf);
-        let decision = receiver_decision(
-            mode,
-            dst.port(),
-            plain_ports,
-            &buf,
-            started.elapsed(),
-            app_waiting,
-            app_bytes_sent,
-        );
-        let hold_wait = match decision {
-            ReceiverDecision::MeshTls => {
-                let Some(slot) = receiver.acquire_slot(peer_ip) else {
-                    receiver.count_failure("inbound", Reason::Limit, "");
-                    opaque::abort(&client);
-                    return Inbound::Closed;
-                };
-                let outcome =
-                    handshake(client, buf, cert_state, receiver, started, abort.as_mut()).await;
-                drop(slot);
-                let Some((stream, peer)) = outcome else {
-                    return Inbound::Closed;
-                };
-                let upstream = match upstream {
-                    Some(up) => up,
-                    None => match connect_app(dst, abort.as_mut()).await {
-                        Some(res) => res,
-                        None => return Inbound::Closed,
-                    },
-                };
-                return Inbound::Mesh {
-                    client: stream,
-                    peer,
-                    upstream,
-                    app_bytes: app_buf,
-                };
-            }
-            ReceiverDecision::RefusePlain => {
-                receiver.count_refused("inbound", peer_addr, dst);
-                opaque::abort(&client);
-                return Inbound::Closed;
-            }
-            ReceiverDecision::Plain => {
-                if strict {
-                    receiver.count_refused("inbound", peer_addr, dst);
-                    opaque::abort(&client);
-                    return Inbound::Closed;
-                }
-                receiver.count_connection("inbound", "plain");
-                let upstream = upstream.unwrap_or_else(|| Err("not connected".to_string()));
-                if app_bytes_sent && let Ok(up) = upstream {
-                    return Inbound::PlainBanner {
-                        client,
-                        upstream: up,
-                        client_bytes: buf,
-                    };
-                }
-                return Inbound::Plain {
-                    client,
-                    client_bytes: buf,
-                    upstream,
-                    app_bytes: app_buf,
-                };
-            }
-            ReceiverDecision::ResetLate => {
-                receiver.count_failure("inbound", Reason::Late, "");
-                opaque::abort(&client);
-                return Inbound::Closed;
-            }
-            ReceiverDecision::SendAppPlain => {
-                if upstream.as_ref().is_none_or(Result::is_err) {
-                    receiver.count_connection("inbound", "plain");
-                    let upstream = upstream.unwrap_or_else(|| Err("not connected".to_string()));
-                    return Inbound::Plain {
-                        client,
-                        client_bytes: buf,
-                        upstream,
-                        app_bytes: app_buf,
-                    };
-                }
-                if client.write_all(&app_buf).await.is_err() {
-                    return Inbound::Closed;
-                }
-                app_buf.clear();
-                app_bytes_sent = true;
-                // Keep monitoring client bytes for a late mesh ClientHello (MTL-18) while
-                // forwarding any further server-first app bytes directly.
-                None
-            }
-            ReceiverDecision::HoldApp(rem) => Some(rem),
-            ReceiverDecision::Wait => None,
-        };
-        let want = READ_CHUNK.min(DETECT_LIMIT.saturating_sub(buf.len()).max(1));
-        let watch_app =
-            upstream.as_ref().is_some_and(Result::is_ok) && (app_bytes_sent || app_buf.is_empty());
-        // Apply the detection stall to a dead upstream or a partial client prefix (half
-        // ClientHello in `off`/`permissive`/`plainPorts`, MTL-22), never to a silent server-first
-        // client.
-        let dead_wait =
-            upstream.as_ref().is_some_and(Result::is_err) || (!buf.is_empty() && !strict);
-        tokio::select! {
-            biased;
-            () = &mut abort => return Inbound::Closed,
-            () = async {
-                match hold_wait {
-                    Some(rem) => tokio::time::sleep(rem).await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
-            () = async {
-                if strict {
-                    (&mut strict_deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                if buf.is_empty() {
-                    receiver.count_refused("inbound", peer_addr, dst);
-                } else {
-                    receiver.count_failure("inbound", Reason::Timeout, "");
-                }
-                opaque::abort(&client);
-                return Inbound::Closed;
-            }
-            () = async {
-                if dead_wait {
-                    (&mut dead_deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                receiver.count_connection("inbound", "plain");
-                let upstream = upstream.unwrap_or_else(|| Err("not connected".to_string()));
-                if app_bytes_sent && let Ok(up) = upstream {
-                    return Inbound::PlainBanner {
-                        client,
-                        upstream: up,
-                        client_bytes: buf,
-                    };
-                }
-                return Inbound::Plain {
-                    client,
-                    client_bytes: buf,
-                    upstream,
-                    app_bytes: app_buf,
-                };
-            }
-            read = client.read(&mut chunk[..want]) => match read {
-                Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
-                Ok(_) => {
-                    if strict {
-                        if buf.is_empty() {
-                            receiver.count_refused("inbound", peer_addr, dst);
-                        } else {
-                            receiver.count_failure("inbound", Reason::Protocol, "");
-                        }
-                        return Inbound::Closed;
-                    }
-                    receiver.count_connection("inbound", "plain");
-                    let upstream = upstream.unwrap_or_else(|| Err("not connected".to_string()));
-                    return if app_bytes_sent && let Ok(up) = upstream {
-                        Inbound::PlainBanner {
-                            client,
-                            upstream: up,
-                            client_bytes: buf,
-                        }
-                    } else {
-                        Inbound::Plain {
-                            client,
-                            client_bytes: buf,
-                            upstream,
-                            app_bytes: app_buf,
-                        }
-                    };
-                }
-                Err(_) => return Inbound::Closed,
-            },
-            read = async {
-                match upstream.as_mut().and_then(|res| res.as_mut().ok()) {
-                    Some(up) if watch_app => up.read(&mut app_chunk).await,
-                    _ => std::future::pending().await,
-                }
-            } => match read {
-                Ok(n) if n > 0 => {
-                    if app_bytes_sent {
-                        if client.write_all(&app_chunk[..n]).await.is_err() {
-                            return Inbound::Closed;
-                        }
-                    } else {
-                        app_buf.extend_from_slice(&app_chunk[..n]);
-                    }
-                }
-                Ok(_) | Err(_) => {
-                    receiver.count_connection("inbound", "plain");
-                    let upstream = upstream.unwrap_or_else(|| Err("not connected".to_string()));
-                    if app_bytes_sent && let Ok(up) = upstream {
-                        return Inbound::PlainBanner {
-                            client,
-                            upstream: up,
-                            client_bytes: buf,
-                        };
-                    }
-                    return Inbound::Plain {
-                        client,
-                        client_bytes: buf,
-                        upstream,
-                        app_bytes: app_buf,
-                    };
-                }
-            }
-        }
+    counted: AtomicBool,
+}
+
+impl Drop for Receiver<'_> {
+    fn drop(&mut self) {
+        self.plain();
     }
 }
 
-/// Runs the TLS 1.3 server handshake on `client`, replaying `hello` bytes already read.
-/// Returns the decrypted stream and verified peer `<namespace>/<application>` identity on success.
-async fn handshake(
-    client: TcpStream,
-    hello: Vec<u8>,
-    cert_state: &CertificateState,
-    receiver: &ReceiverState,
-    started: Instant,
-    abort: impl Future<Output = ()>,
-) -> Option<(Stream, String)> {
-    let Some(held) = cert_state.held() else {
-        receiver.count_failure("inbound", Reason::NoCertificate, "");
-        opaque::abort(&client);
-        return None;
-    };
-    if held.credentials.validity().not_after <= unix_now() {
-        receiver.count_failure("inbound", Reason::Expired, "");
-        opaque::abort(&client);
-        return None;
+impl<'a> Receiver<'a> {
+    /// The receiver of the connection of `peer` to `dst`; `None` with the mesh off.
+    pub(crate) fn new(
+        shared: &'a Shared,
+        peer: io::Result<SocketAddr>,
+        dst: SocketAddr,
+        started: Instant,
+    ) -> Option<Receiver<'a>> {
+        Some(Receiver {
+            state: shared.mesh_receiver(),
+            certificate: shared.mesh_certificate()?,
+            mode: shared.mesh_tls(),
+            plain_ports: shared.mesh_plain_ports(),
+            // A client that is gone already has no address.
+            peer: peer.unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0))),
+            dst,
+            started,
+            stall: shared.detect_stall(),
+            counted: AtomicBool::new(false),
+        })
     }
-    let Some(config) = held.receiver else {
-        receiver.count_failure("inbound", Reason::Protocol, "");
-        opaque::abort(&client);
-        return None;
-    };
-    let Ok(mut conn) = ServerConnection::new(config) else {
-        receiver.count_failure("inbound", Reason::Protocol, "");
-        opaque::abort(&client);
-        return None;
-    };
-    conn.set_buffer_limit(Some(16 * 1024));
-    let mut socket = Socket::with_prefix(client, hello);
-    let deadline = HANDSHAKE_DEADLINE.saturating_sub(started.elapsed());
-    let mut abort = pin!(abort);
 
-    let done = tokio::select! {
-        biased;
-        () = &mut abort => Err(HandshakeError::Shutdown),
-        res = tokio::time::timeout(deadline, drive_handshake(&mut socket, &mut conn)) => match res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(reason)) => Err(HandshakeError::Reason(reason)),
-            Err(_) => Err(HandshakeError::Reason(Reason::Timeout)),
-        }
-    };
-    if let Err(err) = done {
-        if let HandshakeError::Reason(reason) = err {
-            receiver.count_failure("inbound", reason, "");
-        }
-        opaque::abort(socket.tcp());
-        return None;
+    /// The identity of the caller comes before the connection to the app.
+    pub(crate) fn strict(&self) -> bool {
+        self.mode == TlsMode::Strict && !self.plain_ports.contains(&self.dst.port())
     }
-    // `rustls` accepts a caller that offers no ALPN even when `alpn_protocols` is set (§7.13).
-    if conn.alpn_protocol() != Some(mimic_mesh_tls::ALPN) {
-        receiver.count_failure("inbound", Reason::Protocol, "");
-        opaque::abort(socket.tcp());
-        return None;
+
+    fn decide(&self, bytes: &[u8], app_waiting: bool, app_sent: bool) -> ReceiverDecision {
+        receiver_decision(
+            self.mode,
+            self.dst.port(),
+            &self.plain_ports,
+            bytes,
+            self.started.elapsed(),
+            app_waiting,
+            app_sent,
+        )
     }
-    let peer = conn
-        .peer_certificates()
-        .and_then(|certs| certs.first())
-        .and_then(|leaf| mimic_mesh_tls::leaf_identity(leaf.as_ref()))
-        .map(|id| id.application.to_string());
-    let Some(peer) = peer else {
-        receiver.count_failure("inbound", Reason::InvalidIdentity, "");
+
+    /// Whether `bytes`, the first ones of the client, are the ClientHello of a mesh connection.
+    pub(crate) fn is_mesh(&self, bytes: &[u8]) -> bool {
+        self.decide(bytes, false, false) == ReceiverDecision::MeshTls
+    }
+
+    /// How long the first bytes of the app still wait, when the client sent `bytes`.
+    pub(crate) fn hold(&self, bytes: &[u8]) -> Duration {
+        match self.decide(bytes, true, false) {
+            ReceiverDecision::HoldApp(rest) => rest,
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// True for the first result of the connection only.
+    fn first_result(&self) -> bool {
+        !self.counted.swap(true, Ordering::Relaxed)
+    }
+
+    /// The connection is a plain one.
+    pub(crate) fn plain(&self) {
+        if self.first_result() {
+            self.state.count_connection("inbound", "plain");
+        }
+    }
+
+    fn refused(&self) {
+        if self.first_result() {
+            self.state.count_refused("inbound", self.peer, self.dst);
+        }
+    }
+
+    fn failed(&self, reason: Reason) {
+        if self.first_result() {
+            self.state
+                .count_failure("inbound", reason, &self.peer.to_string());
+        }
+    }
+
+    /// Reads the client into `hello`, for `limit` at most, until it says what the connection is.
+    /// There is no app to read yet.
+    async fn hear(
+        &self,
+        client: &mut Stream,
+        hello: &mut Vec<u8>,
+        limit: Duration,
+        abort: impl Future<Output = ()>,
+    ) -> Heard {
+        let mut abort = pin!(abort);
+        let mut limit = pin!(tokio::time::sleep(limit));
+        let mut chunk = [0u8; READ_CHUNK];
+        loop {
+            match self.decide(hello, false, false) {
+                ReceiverDecision::Wait => {}
+                decided => return Heard::Decided(decided),
+            }
+            let want = READ_CHUNK.min(DETECT_LIMIT - hello.len());
+            tokio::select! {
+                biased;
+                () = &mut abort => return Heard::Shutdown,
+                () = &mut limit => return Heard::TimedOut,
+                read = client.read(&mut chunk[..want]) => match read {
+                    Ok(0) => return Heard::Gone(Ok(())),
+                    Ok(n) => hello.extend_from_slice(&chunk[..n]),
+                    Err(e) => return Heard::Gone(Err(e)),
+                },
+            }
+        }
+    }
+
+    /// `strict`: the decrypted stream of a caller and its application, before any connection to
+    /// the app. Each other client is refused, and gets no byte.
+    pub(crate) async fn identify(
+        &self,
+        mut client: Stream,
+        abort: impl Future<Output = ()>,
+    ) -> Option<(Stream, String)> {
+        let mut abort = pin!(abort);
+        let mut hello = Vec::new();
+        let limit = HANDSHAKE_DEADLINE.saturating_sub(self.started.elapsed());
+        let heard = self
+            .hear(&mut client, &mut hello, limit, abort.as_mut())
+            .await;
+        match heard {
+            Heard::Decided(ReceiverDecision::MeshTls) => {
+                return self.handshake(client, hello, abort).await;
+            }
+            Heard::TimedOut if !hello.is_empty() => self.failed(Reason::Timeout),
+            Heard::Gone(Ok(())) if !hello.is_empty() => self.failed(Reason::Protocol),
+            Heard::Decided(_) | Heard::TimedOut | Heard::Gone(Ok(())) => self.refused(),
+            // The client or the sidecar left before the decision: nothing is counted.
+            Heard::Gone(Err(_)) | Heard::Shutdown => {
+                self.first_result();
+            }
+        }
+        opaque::abort(client.socket().tcp());
+        None
+    }
+
+    /// The client of an app that refused its connection: the decrypted stream of a mesh
+    /// connection, or the client with the bytes that it sent.
+    pub(crate) async fn unserved(
+        &self,
+        mut client: Stream,
+        abort: impl Future<Output = ()>,
+    ) -> Option<Stream> {
+        let mut abort = pin!(abort);
+        let mut hello = Vec::new();
+        let heard = self
+            .hear(&mut client, &mut hello, self.stall, abort.as_mut())
+            .await;
+        if let Heard::Decided(ReceiverDecision::MeshTls) = heard {
+            let decrypted = self.handshake(client, hello, abort).await;
+            return decrypted.map(|(client, _)| client);
+        }
+        Some(client.with_prefix(hello))
+    }
+
+    /// Bytes of the app left as plain: reads the client, which sent `held` until now, until its
+    /// bytes cannot be a mesh ClientHello any more, and gives them back. A whole mesh ClientHello
+    /// is an error: the caller of the mesh must get no plain byte, and tries another pod.
+    pub(crate) async fn pass(
+        &self,
+        client: &mut (impl AsyncRead + Unpin),
+        mut held: Vec<u8>,
+        count: &AtomicU64,
+    ) -> io::Result<Vec<u8>> {
+        let mut chunk = [0u8; READ_CHUNK];
+        loop {
+            match self.decide(&held, false, true) {
+                ReceiverDecision::Wait => {}
+                ReceiverDecision::ResetLate => {
+                    self.failed(Reason::Late);
+                    return Err(io::Error::other(
+                        "mesh ClientHello after plain bytes of the app",
+                    ));
+                }
+                _ => break,
+            }
+            let want = READ_CHUNK.min(DETECT_LIMIT - held.len());
+            tokio::select! {
+                read = client.read(&mut chunk[..want]) => match read? {
+                    0 => break,
+                    n => {
+                        count.fetch_add(n as u64, Ordering::Relaxed);
+                        held.extend_from_slice(&chunk[..n]);
+                    }
+                },
+                // The start of a record and no more: the app gets it, as without the receiver.
+                () = tokio::time::sleep(self.stall), if !held.is_empty() => break,
+            }
+        }
+        self.plain();
+        Ok(held)
+    }
+
+    /// The TLS 1.3 handshake on `client`, whose ClientHello `hello` was read already: the
+    /// decrypted stream and the application of the caller (`<namespace>/<application>`). A
+    /// connection that fails is reset.
+    pub(crate) async fn handshake(
+        &self,
+        client: Stream,
+        hello: Vec<u8>,
+        abort: impl Future<Output = ()>,
+    ) -> Option<(Stream, String)> {
+        let mut socket = client.socket().replaying(hello);
+        let done = tokio::select! {
+            biased;
+            () = abort => None,
+            done = self.accept(&mut socket) => Some(done),
+        };
+        let reason = match done {
+            Some(Ok((conn, peer))) => {
+                if self.first_result() {
+                    self.state.count_connection("inbound", "mtls");
+                }
+                let stream = ServerTlsStream::new_mesh(socket, conn);
+                return Some((Stream::server_tls(stream), peer));
+            }
+            Some(Err(reason)) => Some(reason),
+            None => None,
+        };
+        match reason {
+            Some(reason) => self.failed(reason),
+            // The end of the grace: nothing is counted.
+            None => {
+                self.first_result();
+            }
+        }
         opaque::abort(socket.tcp());
-        return None;
-    };
-    receiver.count_connection("inbound", "mtls");
-    Some((
-        Stream::server_tls(ServerTlsStream::new_mesh(socket, conn)),
-        peer,
-    ))
+        None
+    }
+
+    async fn accept(&self, socket: &mut Socket) -> Result<(ServerConnection, String), Reason> {
+        let _slot = self
+            .state
+            .acquire_slot(self.peer.ip())
+            .ok_or(Reason::Limit)?;
+        let held = self.certificate.held().ok_or(Reason::NoCertificate)?;
+        if held.credentials.validity().not_after <= unix_now() {
+            return Err(Reason::Expired);
+        }
+        let config = held.receiver.ok_or(Reason::Protocol)?;
+        let mut conn = ServerConnection::new(config).map_err(|_| Reason::Protocol)?;
+        conn.set_buffer_limit(Some(16 * 1024));
+        let deadline = HANDSHAKE_DEADLINE.saturating_sub(self.started.elapsed());
+        tokio::time::timeout(deadline, drive_handshake(socket, &mut conn))
+            .await
+            .map_err(|_| Reason::Timeout)??;
+        // `rustls` accepts a caller that offers no ALPN even when `alpn_protocols` is set (§7.13).
+        if conn.alpn_protocol() != Some(mimic_mesh_tls::ALPN) {
+            return Err(Reason::Protocol);
+        }
+        let peer = conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .and_then(|leaf| mimic_mesh_tls::leaf_identity(leaf.as_ref()))
+            .ok_or(Reason::InvalidIdentity)?
+            .application
+            .to_string();
+        Ok((conn, peer))
+    }
 }
 
 /// Drives a `rustls::ServerConnection` handshake to completion over a Tokio `Socket`.
