@@ -466,6 +466,12 @@ async fn inbound(
 ) {
     let direction = Direction::Inbound;
     let stall = shared.detect_stall();
+    let prepare = |socket: &TcpStream| {
+        if let Err(e) = shared.prepare_socket(socket) {
+            tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure socket");
+        }
+    };
+    prepare(&client);
     let mut receiver = Receiver::new(shared, client.peer_addr(), dst, started);
     let mut client = Stream::plain(client);
     let mut peer = None;
@@ -504,11 +510,7 @@ async fn inbound(
         }
     };
     shared.metrics().count(direction, Outcome::Ok);
-    for socket in [client.socket().tcp(), &upstream] {
-        if let Err(e) = shared.prepare_socket(socket) {
-            tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure socket");
-        }
-    }
+    prepare(&upstream);
     let mut first = first_bytes(
         &mut client,
         &mut upstream,

@@ -567,6 +567,15 @@ async fn spawn_receiver_with_metrics(
     mode: TlsMode,
     server_creds: Credentials,
 ) -> (SocketAddr, Arc<Shared>, mimic_runtime::metrics::Metrics) {
+    spawn_receiver_with_stall(app_addr, mode, server_creds, Duration::from_secs(30)).await
+}
+
+async fn spawn_receiver_with_stall(
+    app_addr: SocketAddr,
+    mode: TlsMode,
+    server_creds: Credentials,
+    stall: Duration,
+) -> (SocketAddr, Arc<Shared>, mimic_runtime::metrics::Metrics) {
     let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
     let cert_state = CertificateState::new(mode);
     cert_state.install_for_test(server_creds);
@@ -579,6 +588,7 @@ async fn spawn_receiver_with_metrics(
             Arc::new(move |_| Ok(app_addr)),
         )
         .with_max_connections(2048)
+        .with_detect_stall(stall)
         .with_mesh_certificate(cert_state)
         .with_mesh_receiver(receiver)
         .with_mesh_tls(mode),
@@ -951,8 +961,16 @@ async fn mtl_22_handshake_slot_limits_and_timeout_and_early_close() {
     shared.shutdown();
 }
 
+/// The peak memory of this process, which is more than the sidecar: also the clients, the app and
+/// the other tests.
+fn peak_below_the_limit() {
+    let peak = crate::common::peak_rss(std::process::id());
+    assert!(peak < 128 * 1024 * 1024, "{peak} bytes");
+}
+
 #[tokio::test]
-async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
+async fn mtl_22_a_thousand_half_client_hellos_take_no_slot_and_end_at_the_stall() {
+    mimic_sidecar::listener::raise_fd_limit();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -981,19 +999,21 @@ async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
         }
     });
 
+    // A stall after the 5 s of a handshake: the two limits cannot be taken for each other.
+    let stall = Duration::from_secs(8);
     let (inbound, shared, metrics) =
-        spawn_receiver_with_metrics(app_addr, TlsMode::Permissive, server).await;
+        spawn_receiver_with_stall(app_addr, TlsMode::Permissive, server, stall).await;
 
-    // 300 half-ClientHello connections (> 256 slot cap) take no handshake slot.
-    let mut halves = Vec::with_capacity(300);
-    for i in 0..300usize {
+    // 1000 connections with half a ClientHello, 100 from each address.
+    let mut halves = Vec::with_capacity(1000);
+    for i in 0..1000usize {
         let ip = format!("127.0.0.{}", (i % 10) + 1);
         let mut s = connect_from_ip(&ip, inbound).await;
         s.write_all(half_hello).await.unwrap();
         halves.push(s);
     }
 
-    // Valid peer is served in < 1 s while all 300 half-ClientHello connections are open.
+    // Valid peer is served in < 1 s while they are all open.
     let t0 = std::time::Instant::now();
     let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
     tls.write_all(b"GET /half HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
@@ -1005,22 +1025,32 @@ async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
     assert!(t0.elapsed() < Duration::from_secs(1));
     drop(tls);
 
-    // Wait 6.2 s: in `permissive`, half-ClientHello connections must remain open (no reset/timeout).
+    // Each one is still open after 6 s, then the stall of §4.1 resets it.
     tokio::time::sleep(Duration::from_millis(6200)).await;
+    let mut buf = [0u8; 1];
+    for s in &halves {
+        let read = s.try_read(&mut buf).map_err(|e| e.kind());
+        assert_eq!(read, Err(std::io::ErrorKind::WouldBlock), "open after 6 s");
+    }
+    for s in &mut halves {
+        let read = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await;
+        let kind = read.expect("the stall ends it").map_err(|e| e.kind());
+        assert_eq!(kind, Err(std::io::ErrorKind::ConnectionReset));
+    }
+    let scraped = scrape(&metrics);
+    let count = |name: &str| {
+        let prefix = format!("mimic_mesh_tls_{name}\"}}");
+        counter_value(&scraped, &prefix)
+    };
     assert_eq!(
-        counter_value(
-            &scrape(&metrics),
-            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"timeout\"}"
-        ),
-        0
+        count("connections_total{direction=\"inbound\",result=\"plain"),
+        1000
     );
     assert_eq!(
-        counter_value(
-            &scrape(&metrics),
-            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"limit\"}"
-        ),
+        count("connections_total{direction=\"inbound\",result=\"failed"),
         0
     );
+    peak_below_the_limit();
     drop(halves);
     app.abort();
     shared.shutdown();
@@ -1099,6 +1129,7 @@ async fn mtl_22_ten_ip_whole_hello_flood_serves_valid_peer_under_limit() {
     assert!(resp.starts_with(b"HTTP/1.1 200 OK"));
     assert!(t0.elapsed() < Duration::from_secs(1));
     drop(tls);
+    peak_below_the_limit();
     drop(held);
     app.abort();
     shared.shutdown();
