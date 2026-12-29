@@ -901,7 +901,13 @@ impl MeshState {
             } else if view.format == FORMAT
                 && let Some(prev_v2) = tls.last_v2.as_ref()
             {
-                Arc::new(merge_format1_onto_format2(&view, prev_v2))
+                let whole = if view.mesh { &view } else { prev_v2 }.services.len();
+                let merged = merge_format1_onto_format2(&view, prev_v2, &self.0.limits);
+                let left_out = whole - merged.services.len();
+                if left_out > 0 {
+                    tracing::warn!(target: "mesh", left_out, etag, "mesh view truncated");
+                }
+                Arc::new(merged)
             } else {
                 view
             }
@@ -1175,16 +1181,22 @@ impl MeshState {
         }
     }
 
-    /// Writes the view held to the state file; a failure is a warning and nothing else.
+    /// Writes the view held to the state file; a failure is a warning and nothing else. The next
+    /// start reads the file with the same bounds: a view that it would refuse does not replace the
+    /// last one, which holds the mode (spec §7.13 "Saved view").
     pub(crate) async fn save(&self, view: &View) {
         let path = self.0.state_file.clone();
         if path.as_os_str().is_empty() {
             return;
         }
         let json = view.to_json();
-        let written = tokio::task::spawn_blocking(move || store::write(&path, unix_now(), &json))
-            .await
-            .unwrap_or_else(|_| Err("write task failed".to_string()));
+        let limits = self.0.limits.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            View::from_json(&json, &limits)?;
+            store::write(&path, unix_now(), &json)
+        })
+        .await
+        .unwrap_or_else(|_| Err("write task failed".to_string()));
         if let Err(reason) = written {
             tracing::warn!(target: "mesh", reason, "mesh state not saved");
         }

@@ -12,11 +12,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use common::capture_logs;
 use mesh_api::{MeshApi, Reply, mesh_api, view_json};
 use mimic_core::Mode;
+use mimic_core::mesh::view::Limits;
 use mimic_runtime::config::Env;
 use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::discovery::Target;
 use mimic_sidecar::mesh::{Follower, MeshConfig, MeshState};
 use mimic_sidecar::mode::{ModeConfig, ModeState};
+use serde_json::Value;
 
 const TOKEN: &str = "canary-token-7e31b2";
 
@@ -898,5 +900,98 @@ async fn mtl_40_format2_negotiation_fallback_60s_probe_and_state_persistence() {
         value(&metrics, "mimic_mesh_view_services"),
         1.0,
         "legacy format-1 state/mesh.json must restore cleanly"
+    );
+}
+
+/// The state file after `v1` follows the view of format 2 that [`two_v2`] gives in `strict`, and
+/// the mode that a sidecar with the same bounds restores from it.
+async fn saved_after(
+    v1: String,
+    limits: Limits,
+) -> (String, mimic_core::mesh::tls::TlsMode, Vec<String>) {
+    let logs = capture_logs();
+    let vars = [
+        ("MIMIC_MESH_MAX_ENDPOINTS", limits.max_endpoints.to_string()),
+        (
+            "MIMIC_MESH_MAX_VIEW_BYTES",
+            limits.max_view_bytes.to_string(),
+        ),
+    ];
+    let rig = Rig::with(
+        vec![
+            Reply::View(two_v2("strict"), "\"2-v2\""),
+            Reply::Status(400),
+            Reply::View(v1, "\"1-after\""),
+        ],
+        Reply::Hold,
+        |cfg| cfg.limits = limits,
+    )
+    .await;
+    // The request after the view of format 1: this view is applied, and saved or not.
+    wait("four requests", || rig.api.count() >= 4).await;
+    let saved = std::fs::read_to_string(rig.state_file()).unwrap();
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (state, _) = restored(rig.dir.path(), &vars).await;
+    let mode = state.current_tls_mode();
+    rig.stop().await;
+    logs.settled().await;
+    let lines = logs.text().lines().map(str::to_string).collect();
+    (saved, mode, lines)
+}
+
+#[tokio::test]
+async fn mtl_40_a_grown_view_of_format_1_does_not_lose_the_saved_mode() {
+    // One identity, one pending address, and one endpoint: a second Service has no room.
+    let mut v1: Value = serde_json::from_str(&two()).unwrap();
+    v1["generations"]["mimicconfig/shop/cart@u1"] = serde_json::json!(4);
+    for (key, ip) in [("shop/cart", "10.1.0.7"), ("shop/pay", "10.1.0.9")] {
+        v1["services"][key]["endpoints"] =
+            serde_json::json!({"80": [{"ip": ip, "port": 80, "ready": true}]});
+    }
+    let limits = Limits {
+        max_endpoints: 3,
+        ..Limits::default()
+    };
+    let (saved, mode, logs) = saved_after(v1.to_string(), limits).await;
+    assert_eq!(mode, mimic_core::mesh::tls::TlsMode::Strict, "{saved}");
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(
+        saved["view"]["services"].as_object().unwrap().len(),
+        1,
+        "{saved}"
+    );
+    assert_eq!(
+        saved["view"]["generations"], v1["generations"],
+        "the file holds the merged view"
+    );
+    let truncated: Vec<&String> = logs
+        .iter()
+        .filter(|l| l.contains("mesh view truncated"))
+        .collect();
+    assert_eq!(truncated.len(), 1, "{truncated:?}");
+    assert!(truncated[0].contains("\"left_out\":1"), "{truncated:?}");
+}
+
+#[tokio::test]
+async fn mtl_40_a_view_that_the_next_start_would_refuse_does_not_replace_the_file() {
+    // Alone the two views fit. The generations of the one and the identities of the other do not.
+    let keys: Vec<String> = (0..2000)
+        .map(|i| format!("mimicconfig/shop/a-config-{i}@u"))
+        .collect();
+    let generations: Vec<(&str, i64)> = keys.iter().map(|k| (k.as_str(), 1)).collect();
+    let v1 = view_json(&[], "discovery", true, &generations);
+    let limits = Limits {
+        max_view_bytes: v1.len(),
+        ..Limits::default()
+    };
+    let (saved, mode, logs) = saved_after(v1, limits).await;
+    assert_eq!(mode, mimic_core::mesh::tls::TlsMode::Strict, "{saved}");
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    let last: Value = serde_json::from_str(&two_v2("strict")).unwrap();
+    assert_eq!(saved["view"], last, "the previous file stays");
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("mesh state not saved") && l.contains("view over")),
+        "{logs:?}"
     );
 }

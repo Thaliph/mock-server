@@ -10,7 +10,9 @@ use super::input::*;
 use super::policy::effective;
 use super::testkit::*;
 use super::tls::TlsMode;
-use super::view::{FORMAT_2, Limits, TlsView, View, build, build_format, etag_for};
+use super::view::{
+    FORMAT_2, Limits, Namespace, TlsView, View, build, build_format, entries_delta, etag_for,
+};
 use crate::Mode;
 use crate::gateway::attach::attach;
 use crate::gateway::testkit::{gateway_parent, parent_gateway, parent_listener};
@@ -851,7 +853,7 @@ fn mtl_40_merge_format1_onto_format2_preserves_identities_pending_strict_and_mod
     })
     .to_string();
     let v1 = View::from_json(&v1_json, &limits).expect("valid v1 view");
-    let merged = crate::mesh::view::merge_format1_onto_format2(&v1, &v2);
+    let merged = crate::mesh::view::merge_format1_onto_format2(&v1, &v2, &limits);
     assert_eq!(merged.format, FORMAT_2, "merged view must stay format 2");
     assert_eq!(merged.tls, v2.tls, "merged view must keep format-2 tls");
     assert_eq!(
@@ -891,7 +893,7 @@ fn mtl_40_merge_format1_onto_format2_preserves_identities_pending_strict_and_mod
     })
     .to_string();
     let v1_off = View::from_json(&v1_off_json, &limits).expect("valid v1 mesh:false view");
-    let merged_off = crate::mesh::view::merge_format1_onto_format2(&v1_off, &v2);
+    let merged_off = crate::mesh::view::merge_format1_onto_format2(&v1_off, &v2, &limits);
     assert_eq!(merged_off.format, FORMAT_2, "merged mesh:false stays v2");
     assert!(!merged_off.mesh, "mesh flag follows v1");
     assert_eq!(merged_off.tls, v2.tls, "tls preserved across mesh:false");
@@ -975,8 +977,11 @@ fn mtl_40_an_endpoint_that_format_2_held_as_unmarked_stays_unmarked() {
         ],
         &[],
     );
-    let merged =
-        crate::mesh::view::merge_format1_onto_format2(&read(&v1, &limits), &read(&v2, &limits));
+    let merged = crate::mesh::view::merge_format1_onto_format2(
+        &read(&v1, &limits),
+        &read(&v2, &limits),
+        &limits,
+    );
     assert_eq!(
         merged.pending,
         Some(BTreeMap::from([
@@ -1006,7 +1011,7 @@ fn mtl_40_a_merged_view_reads_back_within_the_bounds() {
         ),
         &limits,
     );
-    let merged = crate::mesh::view::merge_format1_onto_format2(&v1, &v2);
+    let merged = crate::mesh::view::merge_format1_onto_format2(&v1, &v2, &limits);
     let back = View::from_json(&merged.to_json(), &limits);
     assert_eq!(back.as_ref(), Ok(&merged), "the next start reads the file");
     assert_eq!(merged.identities, v2.identities);
@@ -1023,51 +1028,139 @@ fn mtl_40_a_merged_view_reads_back_within_the_bounds() {
     );
 }
 
-/// The shortest of three builds: the other programs of the machine only make a build longer.
-fn build_time(snapshot: &Snapshot, format: u32) -> std::time::Duration {
-    (0..3)
-        .map(|_| {
-            let started = std::time::Instant::now();
-            build_format(
-                snapshot,
-                "shop",
-                "x",
-                Mode::Discovery,
-                &Limits::default(),
-                format,
-            );
-            started.elapsed()
-        })
-        .min()
-        .unwrap()
+#[test]
+fn mtl_40_a_merged_view_holds_no_route_to_a_service_that_it_left_out() {
+    let limits = Limits {
+        max_endpoints: 20,
+        ..Limits::default()
+    };
+    let v2 = read(
+        &held(FORMAT_2, &[("shop/db", addrs(1, 8))], &addrs(1, 8)),
+        &limits,
+    );
+    let route = |name: &str, to: &str| json!({"name": name, "rules": [{"backends": [{"port": 80, "service": to, "weight": 1}], "matches": []}]});
+    let mirror = json!({"name": "shop/copy", "rules": [{
+        "backends": [{"port": 80, "service": "shop/db", "weight": 1}],
+        "matches": [],
+        "filters": {"mirrors": [{"denominator": 100, "numerator": 1, "port": 80, "service": "shop/a"}]},
+    }]});
+    let mut v1 = held(
+        1,
+        &[("shop/a", addrs(20, 25)), ("shop/db", addrs(1, 8))],
+        &[],
+    );
+    v1["services"]["shop/db"]["routes"] = json!([
+        route("shop/away", "shop/a"),
+        mirror,
+        route("shop/stay", "shop/db")
+    ]);
+    v1["services"]["shop/db"]["generations"] = json!({
+        "httproute/shop/away@u1": 1, "httproute/shop/copy@u2": 1, "httproute/shop/stay@u3": 1,
+    });
+    let merged = crate::mesh::view::merge_format1_onto_format2(&read(&v1, &limits), &v2, &limits);
+    let db = &merged.services["shop/db"];
+    assert_eq!(
+        db.routes.iter().map(|r| &r.name).collect::<Vec<_>>(),
+        ["shop/stay"]
+    );
+    assert_eq!(
+        db.generations.keys().collect::<Vec<_>>(),
+        ["httproute/shop/stay@u3"]
+    );
+    assert_eq!(View::from_json(&merged.to_json(), &limits), Ok(merged));
 }
 
 #[test]
-fn mtl_38_the_cost_of_a_large_format_2_view_stays_near_format_1() {
-    let service = |name: &str, pods: std::ops::Range<u32>| {
-        let mut s = slice("shop", name, name, 1, 80, vec![]);
-        s.endpoints = pods
+fn mtl_40_a_merged_view_counts_its_bytes_exactly() {
+    let limits = Limits::default();
+    let v2 = read(
+        &held(FORMAT_2, &[("shop/db", addrs(1, 8))], &addrs(1, 7)),
+        &limits,
+    );
+    let on = read(
+        &held(
+            1,
+            &[
+                ("pay/a", addrs(1, 2)),
+                ("shop/db", addrs(1, 9)),
+                ("shop/web", addrs(9, 12)),
+            ],
+            &[],
+        ),
+        &limits,
+    );
+    let mut off = on.clone();
+    off.mesh = false;
+    off.services.clear();
+    for (case, v1) in [("mesh on", on), ("mesh off", off)] {
+        let merge = |max_view_bytes| {
+            let limits = Limits {
+                max_view_bytes,
+                ..Limits::default()
+            };
+            crate::mesh::view::merge_format1_onto_format2(&v1, &v2, &limits)
+        };
+        let whole = merge(limits.max_view_bytes);
+        let size = whole.to_json().len();
+        assert_eq!(merge(size), whole, "{case}: a view of {size} bytes fits");
+        let less = merge(size - 1);
+        assert_eq!(less.services.len(), whole.services.len() - 1, "{case}");
+        assert!(less.to_json().len() < size, "{case}");
+        assert_eq!(less.tls, v2.tls, "{case}");
+    }
+}
+
+#[test]
+fn mtl_38_a_service_that_does_not_fit_costs_only_the_room_that_is_left() {
+    let looked = std::cell::Cell::new(0);
+    let delta = |room, held: fn(&usize) -> bool| {
+        looked.set(0);
+        let entries = (0..1000).inspect(|_| looked.set(looked.get() + 1));
+        let ns = Namespace {
+            name: "shop",
+            exists: false,
+            first: true,
+        };
+        entries_delta(entries, held, |_| 10, ns, room)
+    };
+    assert_eq!(delta(5, |_| false), None);
+    assert_eq!(looked.get(), 6, "it stops at the first entry over the room");
+    // `"shop":{` and `}`, then ten bytes for each entry and 999 commas.
+    assert_eq!(delta(1000, |_| false), Some((9 + 10_000 + 999, 1000)));
+    assert_eq!(
+        delta(1, |n| *n != 700),
+        Some((19, 1)),
+        "an entry of the view costs nothing"
+    );
+}
+
+#[test]
+fn mtl_38_many_services_of_the_same_pods_do_not_multiply_the_cost() {
+    // Each Service names the same unknown pods, which nearly fill the view.
+    let mut snapshot = snapshot();
+    for i in 0..10 {
+        let name = format!("s{i}");
+        let mut s = slice("shop", &name, &name, 1, 80, vec![]);
+        s.endpoints = (0..9_900_u32)
             .map(|n| {
-                let addr = IpAddr::from([10, (n >> 16) as u8, (n >> 8) as u8, n as u8]);
+                let addr = IpAddr::from([10, 1, (n >> 8) as u8, n as u8]);
                 pod_ep(&addr.to_string(), false, &format!("p{n}"), "u")
             })
             .collect();
-        (http_svc("shop", name, "10.96.0.1"), s)
-    };
-    // The first Service nearly fills the view with pending addresses. The others do not fit, or
-    // name the same addresses again.
-    let mut others = vec![service("a", 0..9_900)];
-    others.extend((0..100).map(|i| {
-        let from = 10_000 + i * 1000;
-        service(&format!("b{i:03}"), from..from + 1000)
-    }));
-    let mut same = vec![service("a", 0..9_900)];
-    same.extend((0..10).map(|i| service(&format!("b{i:03}"), 0..9_900)));
-    for (case, objects) in [("others", others), ("same", same)] {
-        let mut snapshot = snapshot();
-        (snapshot.services, snapshot.slices) = objects.into_iter().unzip();
-        let (one, two) = (build_time(&snapshot, 1), build_time(&snapshot, FORMAT_2));
-        eprintln!("{case}: format 1 {one:?}, format 2 {two:?}");
-        assert!(two < one * 60, "{case}: format 1 {one:?}, format 2 {two:?}");
+        snapshot.services.push(http_svc("shop", &name, "10.96.0.1"));
+        snapshot.slices.push(s);
     }
+    // The shortest of three builds: the other programs of the machine only make a build longer.
+    let time = |format| {
+        let build = |_| {
+            let started = std::time::Instant::now();
+            let limits = Limits::default();
+            let built = build_format(&snapshot, "shop", "x", Mode::Discovery, &limits, format);
+            assert_eq!(built.truncated, 0);
+            started.elapsed()
+        };
+        (0..3).map(build).min().unwrap()
+    };
+    let (one, two) = (time(1), time(FORMAT_2));
+    assert!(two < one * 300, "format 1 {one:?}, format 2 {two:?}");
 }

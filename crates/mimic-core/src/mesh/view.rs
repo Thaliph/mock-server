@@ -839,13 +839,9 @@ pub fn build_format(
         Vec::new()
     };
 
-    let empty = view.to_json().len();
     let mut fit = Fit {
-        bytes: empty,
-        endpoints: 0,
-        skipped: Vec::new(),
-        truncated: 0,
-        identities_truncated: 0,
+        bytes: view.to_json().len(),
+        ..Fit::default()
     };
     let mut in_scope = BTreeSet::new();
     for service in &candidates {
@@ -895,6 +891,10 @@ pub fn build_format(
                 join_ctx.as_ref(),
             );
         }
+    }
+
+    if is_v2 {
+        view.pending = Some(fit.take_pending());
     }
 
     // A route that names a Service the view does not hold is left out of its Service.
@@ -1002,9 +1002,11 @@ fn merge_ip_state<'a>(cur: IpState<'a>, next: IpState<'a>) -> IpState<'a> {
     }
 }
 
-pub(crate) struct ServiceJoin {
-    pub(crate) identities: Vec<(String, IpAddr, String)>,
-    pub(crate) pending: Vec<(String, IpAddr)>,
+/// The entries of format 2 for one Service, all of the namespace of this Service.
+pub(crate) struct ServiceJoin<'a> {
+    namespace: &'a str,
+    identities: Vec<(IpAddr, &'a str)>,
+    pending: Vec<IpAddr>,
     pub(crate) marked_pods: usize,
     pub(crate) strict: bool,
 }
@@ -1103,7 +1105,11 @@ impl<'a> JoinContext<'a> {
         }
     }
 
-    pub(crate) fn join_service(&self, lookup: &Lookup<'_>, service: &Service) -> ServiceJoin {
+    pub(crate) fn join_service<'s>(
+        &'s self,
+        lookup: &Lookup<'_>,
+        service: &'s Service,
+    ) -> ServiceJoin<'s> {
         let slices = lookup
             .slices
             .get(&(service.namespace.as_str(), service.name.as_str()))
@@ -1154,15 +1160,16 @@ impl<'a> JoinContext<'a> {
         for ip in ips {
             match self.resolved.get(&(ns, ip)) {
                 Some(IpState::Marked { app, .. }) => {
-                    identities.push((ns.to_string(), ip, (*app).to_string()));
+                    identities.push((ip, *app));
                 }
                 Some(IpState::Pending) => {
-                    pending.push((ns.to_string(), ip));
+                    pending.push(ip);
                 }
                 _ => {}
             }
         }
         ServiceJoin {
+            namespace: ns,
             identities,
             pending,
             marked_pods: marked_pods.len(),
@@ -1205,94 +1212,118 @@ fn pod_matches_any(
     })
 }
 
+/// What the entries of one namespace add to a map of namespaces: its bytes and their number. It
+/// skips an entry that the map `held`, and stops with `None` once the number passes `room`: each
+/// Service that does not fit a full view must not cost all its entries.
+pub(super) fn entries_delta<T>(
+    entries: impl Iterator<Item = T>,
+    held: impl Fn(&T) -> bool,
+    bytes_of: impl Fn(&T) -> usize,
+    namespace: Namespace<'_>,
+    room: usize,
+) -> Option<(usize, usize)> {
+    let (mut bytes, mut count) = (0, 0);
+    for entry in entries {
+        if held(&entry) {
+            continue;
+        }
+        if count == room {
+            return None;
+        }
+        // `"<namespace>":{}` once, then the entries with their commas.
+        bytes += bytes_of(&entry)
+            + if count > 0 || namespace.exists {
+                1
+            } else {
+                json_len(namespace.name) + 3 + usize::from(!namespace.first)
+            };
+        count += 1;
+    }
+    Some((bytes, count))
+}
+
+/// The namespace of the entries, in a map of namespaces.
+pub(super) struct Namespace<'a> {
+    pub name: &'a str,
+    /// The map has it already.
+    pub exists: bool,
+    /// The map is empty.
+    pub first: bool,
+}
+
+fn json_len(value: impl Serialize) -> usize {
+    serde_json::to_string(&value).unwrap_or_default().len()
+}
+
 fn format2_delta(
     identities: &BTreeMap<String, BTreeMap<IpAddr, String>>,
-    pending: &BTreeMap<String, Vec<IpAddr>>,
-    join: &ServiceJoin,
-) -> (usize, usize) {
-    let mut bytes = 0usize;
-    let mut count = 0usize;
-    let mut id_map_empty = identities.is_empty();
-    let mut new_id_ns: BTreeMap<&str, bool> = BTreeMap::new();
-    for (ns, ip, app) in &join.identities {
-        if identities.get(ns).is_some_and(|m| m.contains_key(ip)) {
-            continue;
-        }
-        let ip_len = serde_json::to_string(ip).unwrap_or_default().len();
-        let app_len = serde_json::to_string(app).unwrap_or_default().len();
-        let entry_len = ip_len + 1 + app_len;
-        let first_in_ns = if let Some(seen) = new_id_ns.get_mut(ns.as_str()) {
-            let first = *seen;
-            *seen = false;
-            first
-        } else {
-            let exists = identities.contains_key(ns);
-            new_id_ns.insert(ns.as_str(), false);
-            !exists
-        };
-        if first_in_ns {
-            let ns_len = serde_json::to_string(ns).unwrap_or_default().len();
-            bytes += usize::from(!id_map_empty) + ns_len + 2 + entry_len + 1;
-            id_map_empty = false;
-        } else {
-            bytes += 1 + entry_len;
-        }
-        count += 1;
-    }
-    let mut pend_map_empty = pending.is_empty();
-    let mut new_pend_ns: BTreeMap<&str, bool> = BTreeMap::new();
-    for (ns, ip) in &join.pending {
-        if pending.get(ns).is_some_and(|v| v.contains(ip)) {
-            continue;
-        }
-        let ip_len = serde_json::to_string(ip).unwrap_or_default().len();
-        let first_in_ns = if let Some(seen) = new_pend_ns.get_mut(ns.as_str()) {
-            let first = *seen;
-            *seen = false;
-            first
-        } else {
-            let exists = pending.contains_key(ns);
-            new_pend_ns.insert(ns.as_str(), false);
-            !exists
-        };
-        if first_in_ns {
-            let ns_len = serde_json::to_string(ns).unwrap_or_default().len();
-            bytes += usize::from(!pend_map_empty) + ns_len + 2 + ip_len + 1;
-            pend_map_empty = false;
-        } else {
-            bytes += 1 + ip_len;
-        }
-        count += 1;
-    }
-    (bytes, count)
+    pending: &BTreeMap<String, BTreeSet<IpAddr>>,
+    join: &ServiceJoin<'_>,
+    room: usize,
+) -> Option<(usize, usize)> {
+    let ns = join.namespace;
+    let (ids, pend) = (identities.get(ns), pending.get(ns));
+    let (id_bytes, id_count) = entries_delta(
+        join.identities.iter(),
+        |(ip, _)| ids.is_some_and(|m| m.contains_key(ip)),
+        |(ip, app)| json_len(ip) + 1 + json_len(app),
+        Namespace {
+            name: ns,
+            exists: ids.is_some(),
+            first: identities.is_empty(),
+        },
+        room,
+    )?;
+    let (pend_bytes, pend_count) = entries_delta(
+        join.pending.iter(),
+        |ip| pend.is_some_and(|s| s.contains(ip)),
+        |ip| json_len(ip),
+        Namespace {
+            name: ns,
+            exists: pend.is_some(),
+            first: pending.is_empty(),
+        },
+        room - id_count,
+    )?;
+    Some((id_bytes + pend_bytes, id_count + pend_count))
 }
 
 fn apply_join(
     identities: &mut BTreeMap<String, BTreeMap<IpAddr, String>>,
-    pending: &mut BTreeMap<String, Vec<IpAddr>>,
-    join: ServiceJoin,
+    pending: &mut BTreeMap<String, BTreeSet<IpAddr>>,
+    join: ServiceJoin<'_>,
 ) {
-    for (ns, ip, app) in join.identities {
-        identities.entry(ns).or_default().insert(ip, app);
+    if !join.identities.is_empty() {
+        let ids = identities.entry(join.namespace.to_string()).or_default();
+        ids.extend(join.identities.iter().map(|(ip, a)| (*ip, a.to_string())));
     }
-    for (ns, ip) in join.pending {
-        let list = pending.entry(ns).or_default();
-        if let Err(pos) = list.binary_search(&ip) {
-            list.insert(pos, ip);
-        }
+    if !join.pending.is_empty() {
+        let pend = pending.entry(join.namespace.to_string()).or_default();
+        pend.extend(join.pending);
     }
 }
 
 /// The running totals of the bounds while Services are added in priority order.
+#[derive(Default)]
 pub(crate) struct Fit {
     pub bytes: usize,
     pub endpoints: usize,
+    /// `pending` of the view while Services enter it: [`Fit::take_pending`] gives the sorted lists.
+    pub pending: BTreeMap<String, BTreeSet<IpAddr>>,
     pub skipped: Vec<String>,
     pub truncated: usize,
     pub identities_truncated: usize,
 }
 
 impl Fit {
+    /// The `pending` of the view, when each Service was placed.
+    pub(crate) fn take_pending(&mut self) -> BTreeMap<String, Vec<IpAddr>> {
+        std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|(ns, ips)| (ns, ips.into_iter().collect()))
+            .collect()
+    }
+
     /// Adds `service` with its `routes` when it fits what is left of the bounds, else counts it
     /// as left out and tries the next one.
     #[allow(clippy::too_many_arguments)]
@@ -1339,9 +1370,8 @@ impl Fit {
             }
             sv
         });
-        if let (Some(ids), Some(pend), Some(join)) = (&mut view.identities, &mut view.pending, join)
-        {
-            self.place_v2(&mut view.services, ids, pend, limits, key, sv, join);
+        if let (Some(ids), Some(join)) = (&mut view.identities, join) {
+            self.place_v2(&mut view.services, ids, limits, key, sv, join);
         } else {
             self.place(&mut view.services, limits, key, sv);
         }
@@ -1387,24 +1417,24 @@ impl Fit {
         &mut self,
         services: &mut BTreeMap<String, ServiceView>,
         identities: &mut BTreeMap<String, BTreeMap<IpAddr, String>>,
-        pending: &mut BTreeMap<String, Vec<IpAddr>>,
         limits: &Limits,
         key: String,
         sv: Option<ServiceView>,
-        join: ServiceJoin,
+        join: ServiceJoin<'_>,
     ) {
         let marked_pods = join.marked_pods;
         let fitted = sv.and_then(|sv| {
+            let room = limits
+                .max_endpoints
+                .checked_sub(self.endpoints + sv.endpoint_count())?;
+            let (j_bytes, j_count) = format2_delta(identities, &self.pending, &join, room)?;
             let svc_bytes = serde_json::to_string(&key).unwrap_or_default().len()
                 + 1
                 + serde_json::to_string(&sv).unwrap_or_default().len()
                 + usize::from(!services.is_empty());
-            let (j_bytes, j_count) = format2_delta(identities, pending, &join);
             let entry = svc_bytes + j_bytes;
             let count = sv.endpoint_count() + j_count;
-            (services.len() < limits.max_services
-                && self.endpoints + count <= limits.max_endpoints
-                && self.bytes + entry <= limits.max_view_bytes)
+            (services.len() < limits.max_services && self.bytes + entry <= limits.max_view_bytes)
                 .then_some((sv, entry, count))
         });
         match fitted {
@@ -1412,7 +1442,7 @@ impl Fit {
                 self.bytes += entry;
                 self.endpoints += count;
                 services.insert(key, sv);
-                apply_join(identities, pending, join);
+                apply_join(identities, &mut self.pending, join);
             }
             None => {
                 self.truncated += 1;
@@ -1428,70 +1458,116 @@ impl Fit {
 /// Merges a format-1 view onto the last accepted format-2 view (spec §7.13 "A view of format 1
 /// after a view of format 2", MTL-40).
 ///
-/// Preserves `identities`, `pending`, `strict` Services, and `tls` from `prev_v2`. Unknown
-/// endpoint IPs in a `mesh: true` format-1 view are added to `pending` (sorted, deduplicated, never
-/// duplicating `identities`). On `mesh: false`, preserves `prev_v2` Services/ports/endpoints/strict
+/// Preserves `identities`, `pending`, `strict` Services, and `tls` from `prev_v2`. An endpoint of a
+/// `mesh: true` format-1 view that `prev_v2` does not hold is added to `pending`: one that it held
+/// without an entry is unmarked. On `mesh: false`, preserves `prev_v2` Services/ports/endpoints/strict
 /// with default policy and without routes or admission.
-pub fn merge_format1_onto_format2(v1: &View, prev_v2: &View) -> View {
-    let identities: BTreeMap<String, BTreeMap<IpAddr, String>> =
-        prev_v2.identities.clone().unwrap_or_default();
-    let mut pending_sets: BTreeMap<String, BTreeSet<IpAddr>> = prev_v2
-        .pending
-        .as_ref()
-        .map(|p| {
-            p.iter()
-                .map(|(ns, ips)| (ns.clone(), ips.iter().copied().collect()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let (services, admission) = if v1.mesh {
-        let mut services = BTreeMap::new();
-        for (key, svc) in &v1.services {
-            let mut merged_svc = svc.clone();
-            merged_svc.strict = prev_v2.services.get(key).is_some_and(|s| s.strict);
-            if let Some((ns, _)) = key.split_once('/') {
-                let ns_ids = identities.get(ns);
-                for ep in merged_svc.endpoints.values().flatten() {
-                    let known = ns_ids.is_some_and(|m| m.contains_key(&ep.ip));
-                    if !known {
-                        pending_sets
-                            .entry(ns.to_string())
-                            .or_default()
-                            .insert(ep.ip);
-                    }
-                }
-            }
-            services.insert(key.clone(), merged_svc);
-        }
-        (services, v1.admission)
-    } else {
-        let mut services = BTreeMap::new();
-        for (key, svc) in &prev_v2.services {
-            let mut merged_svc = svc.clone();
-            merged_svc.policy = super::policy::defaults();
-            merged_svc.routes = Vec::new();
-            services.insert(key.clone(), merged_svc);
-        }
-        (services, None)
+///
+/// The Services enter within `limits`, as in a view that the controller builds, those of `prev_v2`
+/// first. Else the next start could not read the saved view, and would lose the mode.
+pub fn merge_format1_onto_format2(v1: &View, prev_v2: &View, limits: &Limits) -> View {
+    let mut identities = prev_v2.identities.clone().unwrap_or_default();
+    let mut fit = Fit {
+        pending: prev_v2
+            .pending
+            .iter()
+            .flatten()
+            .filter(|(_, ips)| !ips.is_empty())
+            .map(|(ns, ips)| (ns.clone(), ips.iter().copied().collect()))
+            .collect(),
+        ..Fit::default()
     };
-
-    let pending: BTreeMap<String, Vec<IpAddr>> = pending_sets
-        .into_iter()
-        .filter(|(_, ips)| !ips.is_empty())
-        .map(|(ns, ips)| (ns, ips.into_iter().collect()))
-        .collect();
-
-    View {
-        admission,
+    let mut view = View {
+        admission: if v1.mesh { v1.admission } else { None },
         cluster: v1.cluster.clone(),
         format: FORMAT_2,
         generations: v1.generations.clone(),
-        identities: Some(identities),
+        identities: prev_v2.identities.clone(),
         mesh: v1.mesh,
         mode: v1.mode.clone(),
-        pending: Some(pending),
-        services,
+        pending: prev_v2.pending.clone(),
+        services: BTreeMap::new(),
         tls: prev_v2.tls.clone(),
+    };
+    fit.bytes = view.to_json().len();
+    fit.endpoints = view.endpoint_count();
+
+    let mut known: BTreeSet<(&str, IpAddr)> = BTreeSet::new();
+    for (ns, ips) in prev_v2.identities.iter().flatten() {
+        known.extend(ips.keys().map(|ip| (ns.as_str(), *ip)));
+    }
+    for (key, service) in &prev_v2.services {
+        let ns = namespace_of(key);
+        known.extend(service.endpoints.values().flatten().map(|e| (ns, e.ip)));
+    }
+
+    let from = if v1.mesh { v1 } else { prev_v2 };
+    let mut keys: Vec<&String> = from.services.keys().collect();
+    keys.sort_by_key(|key| !prev_v2.services.contains_key(*key));
+    for key in keys {
+        let mut service = from.services[key].clone();
+        service.strict = prev_v2.services.get(key).is_some_and(|s| s.strict);
+        if !v1.mesh {
+            service.policy = super::policy::defaults();
+            service.routes = Vec::new();
+        }
+        let ns = namespace_of(key);
+        let unknown: BTreeSet<IpAddr> = service
+            .endpoints
+            .values()
+            .flatten()
+            .map(|e| e.ip)
+            .filter(|ip| !known.contains(&(ns, *ip)))
+            .collect();
+        let join = ServiceJoin {
+            namespace: ns,
+            identities: Vec::new(),
+            pending: unknown.into_iter().collect(),
+            marked_pods: 0,
+            strict: service.strict,
+        };
+        fit.place_v2(
+            &mut view.services,
+            &mut identities,
+            limits,
+            key.clone(),
+            Some(service),
+            join,
+        );
+    }
+    view.identities = Some(identities);
+    view.pending = Some(fit.take_pending());
+    leave_out_incomplete_routes(&mut view.services);
+    view
+}
+
+fn namespace_of(key: &str) -> &str {
+    key.split_once('/').map_or(key, |(ns, _)| ns)
+}
+
+/// Leaves out each route that names a Service that `services` does not hold, with its generation.
+fn leave_out_incomplete_routes(services: &mut BTreeMap<String, ServiceView>) {
+    let held: BTreeSet<String> = services.keys().cloned().collect();
+    for service in services.values_mut() {
+        let ServiceView {
+            routes,
+            generations,
+            ..
+        } = service;
+        routes.retain(|route| {
+            let complete = route.rules.iter().all(|rule| {
+                let mirrors = rule.filters.iter().flat_map(|f| &f.mirrors);
+                rule.backends
+                    .iter()
+                    .filter_map(|b| b.service.as_ref())
+                    .chain(mirrors.map(|m| &m.service))
+                    .all(|name| held.contains(name))
+            });
+            if !complete {
+                let object = format!("httproute/{}@", route.name);
+                generations.retain(|key, _| !key.starts_with(&object));
+            }
+            complete
+        });
     }
 }
