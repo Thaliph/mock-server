@@ -2851,7 +2851,8 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   - `GET /ui/workloads/<ns>/<dep>` → the deployment page: the summary and pods of
     `/v1/workloads/<ns>/<dep>`, the endpoint list of `/endpoints` (direction, port or, from F8,
     authority, method, template, exchanges, statuses, latency quantiles, last seen), and one
-    link per document (from F8 with each outbound document's tunnel count);
+    link per document (from F8 with each outbound document's tunnel count). (#1027) When the list of
+    `/v1/workloads/<ns>/<dep>/missing` is not empty, the page shows it after the summary, as "Calls without a recording";
   - `GET /ui/workloads/<ns>/<dep>/openapi/<id>` → Swagger UI showing that document, with a
     link to the raw JSON (for import into other tools).
 
@@ -13670,6 +13671,7 @@ The spec text is §7.2, §7.3, §7.5 and §8 "Missing calls". Levels are as in �
 | MIS-06 | **I** (controller sidecar API, test Valkey). <ul><li>A second list of a pod replaces the first one. An empty list removes the field. A field expires after 24 h at most.</li><li>Each refusal of §7.2 has its status and stores nothing. A pod gets `403` for another deployment, also when its body is too large.</li><li>A secret in a template of a body is not in Valkey.</li><li>The local listener accepts the list of a workload of its file.</li></ul> |
 | MIS-07 | **I** (controller sidecar API, test Valkey). A new pod gets `507` when the hash has 64 pods. A pod that has a field can replace it. When Valkey does not answer, the answer is `503`. |
 | MIS-08 | **I** (controller read API, test Valkey). `GET /v1/workloads/<ns>/<dep>/missing` gives the union of the pods of MIS-03 in the form of §7.5, and an empty list for a deployment without a list. A field that does not parse does not hide the others. A name that is not DNS-1123 gets `400`, and `POST` gets `405`. |
+| MIS-09 | **I** (`mimic.js` read as text, UI-09 rules) and **D** (a browser, before a change of the page). The page of a deployment reads the `missing` route. When the list has a call, the page shows the block "Calls without a recording" after the summary, with one row for each call and a text for each reason. When the list is empty, the page has no such block. A deployment without a recording shows "No data" and then the block. |
 
 ## 13. Test strategy
 

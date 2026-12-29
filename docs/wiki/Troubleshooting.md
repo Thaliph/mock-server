@@ -80,7 +80,7 @@ are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` 
 [Restarts](Docker-Compose#restarts).
 
 **The service gets the status `599`.** It is in `mock`, and mimic has no recording of this request. To see
-the calls without a recording: `curl -s http://localhost:8080/v1/workloads/local/<service>/missing | jq`. See
+the calls without a recording: open `http://localhost:8080/ui/workloads/local/<service>`. See
 [Find the calls to record](Mock-mode#find-the-calls-to-record).
 
 **A database or a socket is closed in `mock`.** See

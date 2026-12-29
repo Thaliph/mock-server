@@ -68,3 +68,22 @@ async fn mis_08_the_route_gives_the_union_of_the_pods() {
     let written = call_host(&store, Method::POST, &path, "127.0.0.1", Some("localhost")).await;
     assert_eq!(written.status, 405);
 }
+
+/// The behaviour of the page itself is checked in a browser; this test holds its wiring.
+#[test]
+fn mis_09_the_deployment_page_reads_the_route_and_has_a_text_for_each_reason() {
+    let js = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/mimic.js")).unwrap();
+    for (case, needle) in [
+        (1, "api(apiPath(ns, dep, \"/missing\"))"),
+        (2, "missingBlock(results[4])"),
+        (3, "if (calls.length === 0) {\n      return [];"),
+        (4, "show([title, el(\"p\", \"No data\")].concat(missing));"),
+    ] {
+        assert!(js.contains(needle), "case {case}");
+    }
+    let texts = js.split("var MISSING_REASONS = {").nth(1).unwrap();
+    let texts = texts.split("};").next().unwrap();
+    for reason in ["authority", "endpoint", "no_match", "connect", "upgrade"] {
+        assert!(texts.contains(&format!("    {reason}: \"")), "{reason}");
+    }
+}

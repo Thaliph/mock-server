@@ -147,8 +147,9 @@ The sidecar answers from the **egress snapshot** of its own Deployment, and from
 
 ## Find the calls to record
 
-The controller keeps a list of the calls that got `599` because the recording does not have them. Open the port of the
-controller as in [Reading the API](Reading-the-API), then read the list:
+The controller keeps a list of the calls that got `599` because the recording does not have them. The page of the service
+in the UI shows it as "Calls without a recording". To read the list with `curl`, open the port of the controller as in
+[Reading the API](Reading-the-API), then do:
 
 ```bash
 curl -s localhost:8080/v1/workloads/demo/front/missing | jq
