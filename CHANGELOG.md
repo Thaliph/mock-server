@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Capped open-model load-test default and closed-loop refusal backoff (#992).** `MimicLoadTest` adds immutable
+  `spec.model` (`open` | `closed`, default `open`) and `spec.maxConsecutiveRefusals`. Omitting `spec.rate` in `open`
+  mode derives `min(MIMIC_LOAD_MAX_RATE, max(pods, concurrency * 10))` with `missed` tracking. Setting `spec.model: closed`
+  enables exponential refusal backoff (`10 ms` to `1000 ms`, reset on non-refused answers) and optional per-worker stop.
 - **Pre-run weighted traffic coverage for load tests (#990).** `plan::plan` and `MimicLoadTest.status.coverage` now
   report `totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, and
   `skippedByReason` alongside `status.skipped` before the Job starts and preserve it on terminal status.

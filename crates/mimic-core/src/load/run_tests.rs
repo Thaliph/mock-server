@@ -855,6 +855,7 @@ fn limits() -> Limits {
 
 fn params() -> Params {
     Params {
+        model: LoadModel::Open,
         concurrency: 10,
         rate: Some(200),
         duration_ms: 300_000,
@@ -862,6 +863,7 @@ fn params() -> Params {
         timeout_ms: 10_000,
         max_refusal_percent: None,
         max_error_percent: None,
+        max_consecutive_refusals: None,
     }
 }
 
@@ -976,6 +978,7 @@ mod validation_tests {
         );
         // The edges are valid; the closed model has no rate.
         let edge = Params {
+            model: LoadModel::Open,
             concurrency: 256,
             rate: Some(2000),
             duration_ms: 30 * 60_000,
@@ -983,11 +986,13 @@ mod validation_tests {
             timeout_ms: 100,
             max_refusal_percent: None,
             max_error_percent: None,
+            max_consecutive_refusals: None,
         };
         assert_eq!(validate(&edge, &limits()), Ok(()));
         assert_eq!(
             validate(
                 &Params {
+                    model: LoadModel::Closed,
                     rate: None,
                     ..params()
                 },
@@ -1141,7 +1146,11 @@ mod gate_tests {
         assert!(s.iter().all(|s| s.rate.is_some_and(|r| r >= 1)));
         assert_eq!(s.iter().filter_map(|s| s.rate).sum::<u64>(), 2);
         // Closed model has no such rule.
-        let closed = Params { rate: None, ..p(1) };
+        let closed = Params {
+            model: LoadModel::Closed,
+            rate: None,
+            ..p(1)
+        };
         assert_eq!(validate(&closed, &limits()), Ok(()));
     }
 
@@ -1734,7 +1743,11 @@ mod model_tests {
         );
         assert_eq!(
             effective_rate(LoadModel::Open, None, 256, 2000, 1),
-            Some(256),
+            Some(2000),
+            "default open-model rate is capped at max_rate and stays at least pod count"
+        );
+        assert!(
+            effective_rate(LoadModel::Open, None, 256, 2000, 1).is_some_and(|r| r >= pods(256, 1)),
             "default open-model rate must be at least the pod count"
         );
         assert_eq!(
@@ -1758,7 +1771,9 @@ mod model_tests {
             ..base
         };
         assert_eq!(
-            validate(&closed_with_rate, &limits()).err().map(|e| e.field),
+            validate(&closed_with_rate, &limits())
+                .err()
+                .map(|e| e.field),
             Some("spec.rate"),
             "closed model must reject explicit spec.rate"
         );
