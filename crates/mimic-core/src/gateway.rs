@@ -28,6 +28,8 @@ mod tests_attach;
 #[cfg(test)]
 mod tests_backend;
 #[cfg(test)]
+mod tests_diagnose;
+#[cfg(test)]
 mod tests_edge;
 #[cfg(test)]
 mod tests_host;
