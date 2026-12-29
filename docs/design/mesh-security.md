@@ -462,7 +462,7 @@ Each step is one pull request with one behaviour, below about 500 changed lines 
 | 13 | The common dial, with mesh connections for HTTP requests, pools and mirrors, and the own pod. After the handshake, it refuses a connection without the ALPN `mimic-mesh/1`: `rustls` accepts a receiver that selects none | MTL-23, MTL-29, MTL-31 |
 | 14 | The other paths of the common dial, and direct pod addresses | MTL-24, MTL-30 |
 | 15 | The failures of the caller: stale view, pending address, fallback, no endpoint, no view, no certificate | MTL-25, MTL-26, MTL-27, MTL-28 |
-| 16 | The gateway, then the load generator (two pull requests) | MTL-32, MTL-33, MTL-52 (gateway, load), and GW-52 |
+| 16 | The gateway, then the load generator (two pull requests). **To decide at this step:** the place of the renewal loop. A load run can last 24 h (`MIMIC_LOAD_MAX_DURATION`), as long as a certificate, so `mimic-load` must renew. The loop is in `mimic-sidecar` (`mesh/certificate.rs`), and `mimic-load` does not depend on this crate | MTL-32, MTL-33, MTL-52 (gateway, load), and GW-52 |
 | 17 | The header `Mimic-Mesh-Tls`, its store and `GET /v1/mesh/tls` | MTL-44, MTL-45 (read API) |
 | 18 | `permissive` is permitted: the changes of the mode in the caller, the metrics, the first e2e | MTL-12, MTL-34, MTL-49 (values), MTL-53 (`permissive`), MTL-54, MTL-55 |
 | 19 | `strict` is permitted: `MimicConfig.spec.mesh.tls`, the start value for one workload, the condition | MTL-38 (`MimicConfig`), MTL-43, MTL-45 (condition), MTL-47, MTL-49 (values), MTL-53 (`strict`) |
