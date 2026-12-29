@@ -11152,7 +11152,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: grafana
-          image: docker.io/grafana/grafana:13.3.2-distroless@sha256:d9425e704fa9dff189966b827fbc9b63befc5b443999c7b82193f1b1a73c74f7
+          image: docker.io/grafana/grafana:13.3.3-distroless@sha256:e4466e781be0f09ba040cf51b5d0c40e7eda18ba3680f3f296e76ff3fd8ca41d
           imagePullPolicy: IfNotPresent
           # No env: the admin password is read from the Secret's file by grafana.ini (security.admin_password, MON-19).
           ports:
@@ -11339,7 +11339,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: prometheus
-          image: quay.io/prometheus/prometheus:v3.16.0@sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd
+          image: quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438
           imagePullPolicy: IfNotPresent
           # The entrypoint of the image is the prometheus binary: these are its arguments (spec §10.7).
           args:

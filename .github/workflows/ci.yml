@@ -12,7 +12,7 @@ name: ci
 #            vm-archive ──▶ vm-boot   the amd64 archive in a booted VM, on its own path gate (#860)
 #   chart ─────────────────────▲   (e2e-load and e2e-autoscaling run with e2e)
 #   lint ──▶ codeql-rust
-#   hooks, docs, security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-actions)
+#   hooks, docs, security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, chart-images, codeql-actions)
 #   lint ──▶ fuzz (a matrix: HTTP/1 codec, held request head and connection detection `detect_diff`, spec
 #                 PRX-28, ADM-36, PRX-34; its gate is the codec, proxy.rs, proxy/tls.rs, mesh::refusal,
 #                 mesh::reason, load::answer and load::summary paths)
@@ -74,6 +74,7 @@ jobs:
       gate_docs: ${{ steps.plan.outputs.gate_docs }}
       gate_chart: ${{ steps.plan.outputs.gate_chart }}
       gate_trivy_config: ${{ steps.plan.outputs.gate_trivy_config }}
+      gate_chart_images: ${{ steps.plan.outputs.gate_chart_images }}
       gate_image: ${{ steps.plan.outputs.gate_image }}
       gate_e2e: ${{ steps.plan.outputs.gate_e2e }}
       gate_e2e_load: ${{ steps.plan.outputs.gate_e2e_load }}
@@ -393,6 +394,40 @@ jobs:
           scan-ref: Dockerfile
           trivyignores: .trivyignore.yaml
           severity: HIGH,CRITICAL
+          exit-code: "1"
+
+  chart-images:
+    # #1022: the images of other projects that the chart installs, as images/Dockerfile pins them (scripts/check-pins.sh keeps
+    # values.yaml equal). Runs when a pin or an exception changes, and each week. The job `image` scans Valkey.
+    name: chart-images (${{ matrix.stage }})
+    needs: changes
+    if: needs.changes.outputs.gate_chart_images == 'true'
+    strategy:
+      fail-fast: false # one run shows the CVEs of the four images
+      matrix:
+        stage: [prometheus, grafana, k8s-sidecar, redis-exporter]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pinned reference
+        env:
+          STAGE: ${{ matrix.stage }}
+        run: |
+          # Fail closed: a missing stage or an unexpected value never gives the scan an empty reference.
+          ref=$(scripts/pinned-image.sh "$STAGE")
+          [[ $ref =~ ^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected reference of $STAGE"; exit 1; }
+          echo "CHART_IMAGE=$ref" >> "$GITHUB_ENV"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.CHART_IMAGE }}
+          trivyignores: images/trivyignore.yaml
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
           exit-code: "1"
 
   # CodeQL for the Rust code (rust) and for the GitHub Actions workflows (workflows); findings go to
@@ -959,7 +994,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, lint, test, hooks, docs, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-rust, codeql-actions, image, vm-archive, vm-boot, e2e, e2e-load, e2e-autoscaling, e2e-journey, e2e-gateway, e2e-vm, e2e-compose, fuzz, fuzz-discovery]
+    needs: [changes, lint, test, hooks, docs, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, chart-images, codeql-rust, codeql-actions, image, vm-archive, vm-boot, e2e, e2e-load, e2e-autoscaling, e2e-journey, e2e-gateway, e2e-vm, e2e-compose, fuzz, fuzz-discovery]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -977,6 +1012,7 @@ jobs:
       DEPENDENCY_REVIEW: ${{ needs.dependency-review.result }}
       GITLEAKS: ${{ needs.gitleaks.result }}
       TRIVY_CONFIG: ${{ needs.trivy-config.result }}
+      CHART_IMAGES: ${{ needs.chart-images.result }}
       CODEQL_RUST: ${{ needs.codeql-rust.result }}
       CODEQL_ACTIONS: ${{ needs.codeql-actions.result }}
       IMAGE: ${{ needs.image.result }}
@@ -1001,6 +1037,7 @@ jobs:
       GATE_COOLDOWN: ${{ needs.changes.outputs.gate_cooldown }}
       GATE_VENDORED_UI: ${{ needs.changes.outputs.gate_vendored_ui }}
       GATE_TRIVY_CONFIG: ${{ needs.changes.outputs.gate_trivy_config }}
+      GATE_CHART_IMAGES: ${{ needs.changes.outputs.gate_chart_images }}
       GATE_CODEQL_RUST: ${{ needs.changes.outputs.gate_codeql_rust }}
       GATE_CODEQL_ACTIONS: ${{ needs.changes.outputs.gate_codeql_actions }}
       GATE_IMAGE: ${{ needs.changes.outputs.gate_image }}
@@ -1042,6 +1079,7 @@ jobs:
           check dependency-review "$DEPENDENCY_REVIEW" ""
           check gitleaks "$GITLEAKS" ""
           check trivy-config "$TRIVY_CONFIG" "$GATE_TRIVY_CONFIG"
+          check chart-images "$CHART_IMAGES" "$GATE_CHART_IMAGES"
           check codeql-rust "$CODEQL_RUST" "$GATE_CODEQL_RUST"
           check codeql-actions "$CODEQL_ACTIONS" "$GATE_CODEQL_ACTIONS"
           check image "$IMAGE" "$GATE_IMAGE"
@@ -1056,5 +1094,5 @@ jobs:
           check e2e-compose "$E2E_COMPOSE" "$GATE_E2E_COMPOSE"
           check fuzz "$FUZZ" "$GATE_FUZZ_HTTP1"
           check fuzz-discovery "$FUZZ_DISCOVERY" "$GATE_FUZZ_DISCOVERY"
-          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING e2e-compose=$GATE_E2E_COMPOSE vm-archive=$GATE_VM_ARCHIVE vm-boot=$GATE_VM_BOOT fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
+          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG chart-images=$GATE_CHART_IMAGES codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING e2e-compose=$GATE_E2E_COMPOSE vm-archive=$GATE_VM_ARCHIVE vm-boot=$GATE_VM_BOOT fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
           exit "$fail"
