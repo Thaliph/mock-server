@@ -73,13 +73,14 @@ This part comes from the example `examples/docker-compose/`, the spec §7.12 and
 
 **Do not open the UI to the network.** Keep `127.0.0.1` in the port of the controller. The UI has no password.
 
-Today, the example does not contain Prometheus and Grafana. #1026 adds them as an option, with the images of the chart. Then
+Today, the example does not contain Prometheus and Grafana. #1026 plans to add them as an option, with the images of the chart. Then
 #1022 also concerns Docker Compose.
 
 ## CVEs that mimic met
 
-The list comes from the issues, the pull requests and the exceptions of the repository. Updates of images that are used only in
-tests are not in it.
+The list comes from the issues, the pull requests and the exceptions of the repository. It leaves out the
+images that only tests use and the advisories for CI actions. CI stops only for a HIGH or CRITICAL CVE that has a fix. The base
+image also holds CVEs of a lower level with no fix, and only two of them are below.
 
 | CVE or advisory | Where | Can an attacker use it in mimic? | Answer | State |
 |---|---|---|---|---|
@@ -89,7 +90,7 @@ tests are not in it.
 | RUSTSEC-2026-0675 | `ecdsa` | No: it concerns P-521, and mimic uses P-256 | 0.17.1 | Fixed |
 | CVE-2026-107494, CVE-2026-124709 | OpenSSL in the base image and in Valkey | No: mimic uses `rustls` and no QUIC. Valkey uses no TLS | New images | Fixed (#626, #630, #702) |
 | CVE-2026-136270 | glibc in the base image | Low: the images run no setuid program | New base image | Fixed (#713) |
-| CVE-2026-38754 | The shell of busybox in Valkey | Low: the chart starts Valkey with this shell, but no text of a client reaches it | New image (#910) | Fixed on `main`. The release `v1.0.0-beta.1.rc.1` has the old image |
+| CVE-2026-38754 | The shell of busybox in Valkey | Low: with `valkey.ha.enabled`, the chart starts Valkey with this shell, but no text of a client reaches it | New image (#910) | Fixed on `main`. The release `v1.0.0-beta.1.rc.1` has the old image |
 | CVE-2026-124747 | `wget` of busybox in Valkey | Low: Valkey runs no `wget` | New image (#910) | Fixed on `main`. The release `v1.0.0-beta.1.rc.1` has the old image |
 | CVE-2026-130822 | Valkey | No: it needs `maxmemory-clients`, which mimic does not set | None yet: the image uses 9.1.3, and 9.1.4 has the fix (#1023) | **Open** |
 | CVE-2026-146838 | glibc in the base image | Low: only the locale `yi_US` uses this code, [says Debian](https://security-tracker.debian.org/tracker/CVE-2026-146838) | None: Debian 13 has no fix | **Open** |
@@ -102,7 +103,9 @@ tests are not in it.
 | RUSTSEC-2026-0383 | A root in `webpki-root-certs` | Not examined | 1.0.11 (#59) | Fixed |
 | RUSTSEC-2024-0449 | `unsafe-libyaml`, which nobody maintains | Not examined | Another YAML crate (#95) | Fixed |
 | CVE-2026-107561, CVE-2026-88960 | Grafana | Not examined | 13.3.2 (#752) | Fixed |
-| CVE-2026-77524 | KEDA, only in the example of autoscaling | Yes, in part: see #562 | 2.21.1, and a limit in §11.1 | Fixed for the service account tokens |
+| CVE-2026-77524 | KEDA, only in the example of autoscaling: its own token goes to an address that a user gives | No, from 2.21.0. The example uses 2.21.1 | 2.21.1. The same class of flaw for the token of an external Prometheus (#562) needs `deploy/autoscaling/keda-auth-policy.yaml` | Fixed |
+| CVE-2025-69720 | `libtinfo6` in `mimic-init` | No: the flaw is in the program `infocmp`, which the image does not have (#856) | None: Debian 13 has no fix | **Open** |
+| CVE-2026-95690 | OpenSSL in the base image | No: it concerns DTLS, and mimic uses `rustls` | None: Debian 13 has no fix | **Open** |
 | CVE-2021-25740 | Kubernetes, by design | Yes, for a user who can write EndpointSlices | The gateway refuses loopback, link-local and multicast addresses | Accepted (§11.1) |
 
 ## Flaws of other meshes
@@ -120,7 +123,7 @@ is a selection. "Read" means that a person or an agent read the code. Nobody tri
 | [CVE-2026-144419](https://istio.io/latest/news/security/istio-security-2026-007/): the method `post` is not stopped by a rule on `POST` | The spec of the access rules refuses it (AZP-02). Not delivered yet |
 | [GHSA-6v6w-3mxm-pq9g](https://istio.io/latest/news/security/istio-security-2026-011/): an empty selector turns a rule off | The spec closes the application if an enforced policy is not valid (AZP-06). Not delivered yet |
 | [CVE-2026-145370](https://istio.io/latest/news/security/istio-security-2026-010/): the control plane reads a URL that a user gives | Not present: mimic has no JWT check. Remember it when mimic gets one |
-| [CVE-2026-145240](https://istio.io/latest/news/security/istio-security-2026-009/): a reused connection avoids the sidecar | **Not known.** The rules of mimic do not have the rule at fault in Istio, but the kernel applies them to new connections only. A test must decide (#1023) |
+| [CVE-2026-145240](https://istio.io/latest/news/security/istio-security-2026-009/): a reused connection avoids the sidecar | **Not known.** A test must decide (#1023) |
 | [CVE-2026-73546](https://istio.io/latest/news/security/istio-security-2026-006/): a script in a page of statistics | The UI escapes the values and has a strict CSP (UI-06, UI-08) |
 
 ## What this review checked
