@@ -18,11 +18,11 @@ use mimic_core::asset::{AssetFile, Source};
 use mimic_core::discovery::egress::{EgressSet, FORMAT};
 use mimic_core::discovery::openapi;
 use mimic_core::discovery::redact::Redactor;
-use mimic_core::discovery::report::{Direction, Report};
+use mimic_core::discovery::report::Report;
 use mimic_core::load::summary::Summary as LoadSummary;
 use mimic_core::mock::{Merged, merge_missing, valid_asset_digest};
 use mimic_core::ui::authz::Principal;
-use mimic_core::ui::map::{Call as MapCall, Limits as MapLimits, Source as MapSource};
+use mimic_core::ui::map::{Limits as MapLimits, Source as MapSource};
 use mimic_runtime::config::{ConfigError, Env};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -884,50 +884,103 @@ async fn loadtest(
     Ok(Json(Value::Object(map)))
 }
 
-/// What the Map tab reads of one deployment: the exchanges and errors (5xx or non-zero gRPC
-/// status) it sent to each authority.
-fn calls_of(report: &Report) -> Vec<MapCall> {
-    let mut sums: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    for endpoint in report.endpoints() {
-        let (Direction::Outbound, Some(authority)) = (endpoint.direction, endpoint.authority)
-        else {
-            continue;
-        };
-        let ep_exchanges = endpoint
-            .stats
-            .statuses
-            .values()
-            .fold(0u64, |acc, n| acc.saturating_add(*n));
-        let http_5xx = endpoint
-            .stats
-            .statuses
-            .iter()
-            .filter(|(status, _)| **status >= 500)
-            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
-        let grpc_err = endpoint
-            .stats
-            .grpc_statuses
-            .iter()
-            .filter(|(code, _)| **code != 0)
-            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
-        let sum = sums.entry(authority).or_default();
-        sum.0 = sum.0.saturating_add(ep_exchanges);
-        sum.1 = sum
-            .1
-            .saturating_add(http_5xx.saturating_add(grpc_err).min(ep_exchanges));
+/// Supported time windows for `GET /v1/map` (#973).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapWindow {
+    Cumulative,
+    FiveMinutes,
+    FifteenMinutes,
+    OneHour,
+    TwentyFourHours,
+}
+
+impl MapWindow {
+    fn parse(raw: &str) -> Option<MapWindow> {
+        match raw {
+            "cumulative" => Some(MapWindow::Cumulative),
+            "5m" => Some(MapWindow::FiveMinutes),
+            "15m" => Some(MapWindow::FifteenMinutes),
+            "1h" => Some(MapWindow::OneHour),
+            "24h" => Some(MapWindow::TwentyFourHours),
+            _ => None,
+        }
     }
-    sums.into_iter()
-        .map(|(authority, (exchanges, errors))| MapCall {
-            authority: authority.to_string(),
-            exchanges,
-            errors,
-            dsts: report
-                .outbound_dsts(authority)
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        })
-        .collect()
+
+    fn as_str(self) -> &'static str {
+        match self {
+            MapWindow::Cumulative => "cumulative",
+            MapWindow::FiveMinutes => "5m",
+            MapWindow::FifteenMinutes => "15m",
+            MapWindow::OneHour => "1h",
+            MapWindow::TwentyFourHours => "24h",
+        }
+    }
+
+    fn data_source(self) -> &'static str {
+        match self {
+            MapWindow::Cumulative => "valkey_reports",
+            _ => "valkey_windowed_buckets",
+        }
+    }
+
+    fn duration_ms(self) -> Option<u64> {
+        match self {
+            MapWindow::Cumulative => None,
+            MapWindow::FiveMinutes => Some(5 * 60 * 1000),
+            MapWindow::FifteenMinutes => Some(15 * 60 * 1000),
+            MapWindow::OneHour => Some(60 * 60 * 1000),
+            MapWindow::TwentyFourHours => Some(24 * 60 * 60 * 1000),
+        }
+    }
+}
+
+struct MapQuery {
+    svg: bool,
+    namespace: Option<String>,
+    window: MapWindow,
+}
+
+/// Strictly parses `GET /v1/map` query params (`format=svg`, `namespace=<dns-1123>`,
+/// `window=cumulative|5m|15m|1h|24h`), rejecting unknown, empty, duplicate, or invalid values.
+fn parse_map_query(raw: Option<&str>) -> Option<MapQuery> {
+    let mut svg = false;
+    let mut seen_format = false;
+    let mut namespace = None;
+    let mut window = None;
+    let Some(raw) = raw else {
+        return Some(MapQuery {
+            svg: false,
+            namespace: None,
+            window: MapWindow::Cumulative,
+        });
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    for pair in raw.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if value.is_empty() {
+            return None;
+        }
+        match key {
+            "format" if !seen_format && value == "svg" => {
+                seen_format = true;
+                svg = true;
+            }
+            "namespace" if namespace.is_none() && crate::store::valid_name(value) => {
+                namespace = Some(value.to_string());
+            }
+            "window" if window.is_none() => {
+                window = Some(MapWindow::parse(value)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(MapQuery {
+        svg,
+        namespace,
+        window: window.unwrap_or(MapWindow::Cumulative),
+    })
 }
 
 /// One deployment with its calls: its `:outbound` half read and parsed under the render limit.
@@ -976,7 +1029,9 @@ async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> 
         .map_err(|_| ReadError::Unreadable)?;
     let parsed = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        stored.parse().map(|report| calls_of(&report))
+        stored
+            .parse()
+            .map(|report| crate::store::map_calls_of(&report))
     })
     .await;
     match parsed {
@@ -1001,6 +1056,29 @@ async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> 
     Ok(source)
 }
 
+async fn map_source_window(
+    ui: &Ui,
+    summary: &Summary,
+    since_ms: u64,
+    now_ms: u64,
+) -> Result<MapSource, ReadError> {
+    let calls = ui
+        .store
+        .read_map_window(&summary.namespace, &summary.deployment, since_ms, now_ms)
+        .await?;
+    let status = if calls.is_empty() {
+        mimic_core::ui::map::ReportStatus::Empty
+    } else {
+        mimic_core::ui::map::ReportStatus::Ok
+    };
+    Ok(MapSource {
+        namespace: summary.namespace.clone(),
+        deployment: summary.deployment.clone(),
+        calls,
+        status,
+    })
+}
+
 /// How many reports the Map tab reads at once.
 const MAP_READS: usize = 8;
 
@@ -1021,38 +1099,74 @@ async fn read_sources(
         .await
 }
 
-/// The Map tab (spec §7.5): the graph of the stored outbound counters and the hub's snapshot,
-/// as JSON or, with `?format=svg`, as SVG. No call to the API server.
+async fn read_sources_window(
+    ui: &Ui,
+    summaries: Vec<Summary>,
+    cap: usize,
+    since_ms: u64,
+    now_ms: u64,
+) -> Result<Vec<MapSource>, ReadError> {
+    futures::stream::iter(summaries.into_iter().take(cap))
+        .map(|summary| {
+            let ui = ui.clone();
+            async move { map_source_window(&ui, &summary, since_ms, now_ms).await }
+        })
+        .buffered(MAP_READS)
+        .try_collect()
+        .await
+}
+
+/// The Map tab (spec §7.5): the graph of the stored outbound counters (or bounded 1-minute
+/// buckets when `?window=` is set) and the hub's snapshot, as JSON or, with `?format=svg`, as SVG.
 async fn map(
     State(ui): State<Ui>,
     matched: MatchedPath,
     RawQuery(query): RawQuery,
     principal: Option<axum::Extension<Principal>>,
 ) -> Result<Response, ReadError> {
-    let svg = match query.as_deref() {
-        None => false,
-        Some("format=svg") => true,
-        Some(_) => return Err(ReadError::Name),
-    };
-    let started = Instant::now();
-    let (mut summaries, skipped) = ui.store.list().await?;
+    let parsed_query = parse_map_query(query.as_deref()).ok_or(ReadError::Name)?;
     let principal = principal.map(|axum::Extension(p)| p);
+    if let (Some(p), Some(ns)) = (principal.as_ref(), parsed_query.namespace.as_deref())
+        && !p.can_read(ns)
+    {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden_namespace" })),
+        )
+            .into_response());
+    }
+    let started = Instant::now();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let (mut summaries, skipped) = ui.store.list().await?;
     if let Some(ref p) = principal {
         summaries.retain(|s| p.can_read(&s.namespace));
     }
+    if let Some(ref ns) = parsed_query.namespace {
+        summaries.retain(|s| s.namespace == *ns);
+    }
+    let latest_push_ms = summaries.iter().map(|s| s.last_push_ms).max();
     ui.metrics
         .skipped
         .get_or_create(&labels(&[("reason", "meta-unreadable")]))
         .inc_by(skipped);
     let limits = ui.map_limits;
     let unread = summaries.len().saturating_sub(limits.max_deployments);
-    let sources = read_sources(&ui, summaries, limits.max_deployments).await?;
+    let sources = match parsed_query.window.duration_ms() {
+        None => read_sources(&ui, summaries, limits.max_deployments).await?,
+        Some(dur) => {
+            let since_ms = now_ms.saturating_sub(dur);
+            read_sources_window(&ui, summaries, limits.max_deployments, since_ms, now_ms).await?
+        }
+    };
     // The view of the hub counts only once every list is complete (spec §7.5, *Not declared*).
     let published = ui
         .mesh
         .as_ref()
         .map(|hub| hub.published())
         .filter(|p| p.synced);
+    let mesh_synced = published.is_some();
     let permit = ui
         .renders
         .clone()
@@ -1060,6 +1174,17 @@ async fn map(
         .await
         .map_err(|_| ReadError::Unreadable)?;
     let unreadable_meta = usize::try_from(skipped).unwrap_or(usize::MAX);
+    let svg = parsed_query.svg;
+    let ns_filter = parsed_query.namespace.clone();
+    let meta = mimic_core::ui::map::MapMeta {
+        window: parsed_query.window.as_str().to_string(),
+        data_source: parsed_query.window.data_source().to_string(),
+        namespace: parsed_query.namespace,
+        generated_at: Some(rfc3339(now_ms)),
+        latest_push_at: latest_push_ms.map(rfc3339),
+        age_seconds: latest_push_ms.map(|last| now_ms.saturating_sub(last) / 1000),
+        mesh_synced,
+    };
     let body = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut map = mimic_core::ui::map::build_with_diagnostics(
@@ -1069,6 +1194,9 @@ async fn map(
             unread,
             unreadable_meta,
         );
+        if let Some(ref ns) = ns_filter {
+            map.filter_namespace(ns);
+        }
         if let Some(ref p) = principal {
             let allowed_in_ns: BTreeSet<String> = map
                 .nodes
@@ -1095,7 +1223,9 @@ async fn map(
                     allowed_in_ns.contains(&n.id)
                 }
             });
+            map.relayout();
         }
+        map.meta = meta;
         if svg { map.to_svg() } else { map.to_json() }
     })
     .await

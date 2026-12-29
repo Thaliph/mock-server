@@ -2963,10 +2963,22 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     a read of a deployment that fails for any reason other than Valkey being unavailable leaves it
     a node with no edge and is logged at WARN with the deployment name only.
   - *Output.* `GET /v1/map` → `{"nodes": [{"id", "kind", "namespace", "name", "label", "layer",
-    "x", "y", "href"}], "edges": [{"from", "to", "exchanges", "errors", "error_permille",
-    "declared", "href"}], "dropped": {"nodes", "edges"}, "width", "height"}`, sorted by id
-    (edges by `from`, `to`), `application/json`; `?format=svg` → the SVG, `image/svg+xml`; any
-    other query is `400`; `503` while Valkey is unavailable. `href` of a deployment node is
+    "x", "y", "href", "report_status"}], "edges": [{"from", "to", "exchanges", "errors",
+    "error_permille", "declared", "resolution", "authorities", "origin_dsts", "href"}],
+    "dropped": {"nodes", "edges"}, "unreadable", "truncated", "window", "data_source",
+    "namespace", "freshness": {"generated_at", "latest_push_at", "age_seconds", "mesh_synced"},
+    "width", "height"}`, sorted by id (edges by `from`, `to`), `application/json`; `?format=svg` →
+    the SVG, `image/svg+xml`. Optional query parameters (#973):
+    - `namespace=<ns>`: a valid DNS-1123 name; keeps only deployment and Service nodes in `<ns>`,
+      edges from `<ns>` to `<ns>` or `ext:`, and external nodes referenced by those edges, then
+      recomputes the layout. When UI authorization is enabled, an unauthorized `<ns>` returns `403`.
+    - `window=cumulative|5m|15m|1h|24h`: defaults to `cumulative` (`data_source`:
+      `valkey_reports`, reading stored `:outbound` reports). A windowed value selects
+      `data_source`: `valkey_windowed_buckets`, summing bounded 1-minute outbound call buckets
+      stored per deployment in Valkey (`:map_buckets`, 25-hour field TTL, at most 256 authorities
+      and 64 KiB per minute bucket).
+    Any unknown key, empty value, duplicate key, invalid `namespace`, invalid `window`, or `format`
+    other than `svg` returns `400`; `503` while Valkey is unavailable. `href` of a deployment node is
     `/ui/workloads/<ns>/<dep>` (the deployment page of the Workloads tab) and of an edge
     `/ui/endpoints?deployment=<ns>%2F<dep>` of its caller (the Endpoints tab); the other nodes
     have none. Every label is XML-escaped (`&`, `<`, `>`, `"`, `'`, and the characters XML 1.0
@@ -11626,6 +11638,7 @@ The Map tab of §7.5 (*Map tab*); design `docs/design/mimic-mesh.md` §4.4, §17
 | EXP-24 | **I.** `mimic.js` (read as text, UI-09 rules): the Map tab no longer shows the placeholder text; it reads `/v1/map?format=svg`, parses with `DOMParser`, copies allowlisted elements and attributes, accepts an `href` only under `/ui/` and rejects `..`, `.` (also percent-encoded), empty segments and backslashes, checks that the parsed root is an `svg` of the SVG namespace, has the text `No calls recorded`, and contains no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write` or `eval`, and no `http://` or `https://` (the SVG namespace is written in two parts; the namespace of the copied elements is the one of the parsed document). The rules are read as text: the page needs a DOM, and the repository has no browser-less DOM; EXP-25 runs them in Chromium. |
 | EXP-25 | **E.** Browser (the Chromium of UI-12), after EGR-19 on the cluster of `scripts/e2e.sh`: `/ui/map` shows a node `front` of `egr-19` and a node `users` of `disc-22`, the edge between them with its exchange count, a link on `front` to its deployment page and a link on the edge to `/ui/endpoints?deployment=egr-19%2Ffront&authority=<encoded>` (#974); no CSP violation, no request outside the port-forward. |
 | EXP-26 | **D** (review). `docs/wiki/Reading-the-API.md` describes the Map tab, its edges (totals, 5xx share), the resolution rules, the "not declared" flag and the bounds; `CHANGELOG.md` `[Unreleased]` names the tab; the security review of #468 finds every label escaped and bounded, the SVG rebuilt from an allowlist in the browser, the graph bounded, and no new permission or Kubernetes call. |
+| EXP-27 | **U/I** (#973). `GET /v1/map` accepts optional `namespace=<ns>` (DNS-1123 name) and `window=cumulative\|5m\|15m\|1h\|24h`, rejecting unknown keys, empty values, duplicates, invalid `namespace`, invalid `window`, or `format` other than `svg` with `400`. Filtering by `namespace` returns only deployment and Service nodes in `<ns>`, edges from `<ns>` to `<ns>` or `ext:`, and external nodes referenced by those edges, with recomputed layout; under UI authorization, requesting an unauthorized namespace returns `403`. Ten calls recorded 20 minutes ago do not appear in `?window=5m` (which reads `:map_buckets` and sets `data_source` to `"valkey_windowed_buckets"`), while they appear in cumulative mode (`data_source` `"valkey_reports"`). JSON includes `window`, `data_source`, `namespace`, and `freshness` (`generated_at`, `latest_push_at`, `age_seconds`, `mesh_synced`). `mimic.js` exposes namespace and window controls and a freshness/source line while keeping all `EXP-24` invariants. |
 
 ### 12.18 Production values (#438)
 
