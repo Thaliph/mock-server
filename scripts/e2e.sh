@@ -4726,7 +4726,7 @@ done
 dash_exprs=$(for f in "$dash_dir"/*.json; do
   jq -c --arg d "$(basename "$f" .json)" --arg c "$RELEASE-controller" --arg ns "$mon21_ns" --arg rel "$NS" --arg dep mon21-app '
     [.. | objects | select((.expr? | type) == "string") | .expr]
-    | map(gsub("\\$__rate_interval"; "2m") | gsub("\\$__range"; "1h") | gsub("\\$controller"; $c)
+    | map(gsub("\\$__rate_interval"; "2m") | gsub("\\$__range"; "1h") | gsub("\\$cluster"; ".*") | gsub("\\$controller"; $c)
         | gsub("\\$namespace"; (if $d == "mimic-valkey" then $rel else $ns end)) | gsub("\\$deployment"; $dep)
         | gsub("\\$load_test"; ""))
     | map({d: $d, e: .})[]' "$f"
@@ -4774,7 +4774,7 @@ PY
 )
 panel_expr=$(jq -r --arg ns "$mon21_ns" --arg dep mon21-app '
   .panels[] | select(.title == "Requests by direction and authority") | .targets[0].expr
-  | gsub("\\$__rate_interval"; "2m") | gsub("\\$namespace"; $ns) | gsub("\\$deployment"; $dep)' "$dash_dir/mimic-sidecar.json")
+  | gsub("\\$__rate_interval"; "2m") | gsub("\\$cluster"; ".*") | gsub("\\$namespace"; $ns) | gsub("\\$deployment"; $dep)' "$dash_dir/mimic-sidecar.json")
 [[ -n $panel_expr ]] || fail "mon_21: the mimic-sidecar panel Requests by direction and authority has no query"
 ds_body=$(jq -n -c --arg e "$panel_expr" '{queries: [{refId: "A", datasource: {type: "prometheus", uid: "mimic-prometheus"},
   expr: $e, range: true, instant: false, intervalMs: 15000, maxDataPoints: 100}], from: "now-10m", to: "now"}')
