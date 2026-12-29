@@ -334,7 +334,10 @@ pub fn table_view(attached: &Attached, gateway: &str) -> GatewayView {
         format: 1,
         gateway: gateway.into(),
         generations: BTreeMap::new(),
+        identities: None,
         listeners,
+        pending: None,
         services: BTreeMap::new(),
+        tls: None,
     }
 }

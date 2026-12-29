@@ -98,6 +98,8 @@ spec:
                     && (has(self.rate) ? dyn(self.rate) : dyn(null)) == (has(oldSelf.rate) ? dyn(oldSelf.rate) : dyn(null))
                     && (has(self.endpoints) ? dyn(self.endpoints) : dyn(null)) == (has(oldSelf.endpoints) ? dyn(oldSelf.endpoints) : dyn(null))
                     && (has(self.credentials) ? dyn(self.credentials) : dyn(null)) == (has(oldSelf.credentials) ? dyn(oldSelf.credentials) : dyn(null))
+                    && (has(self.thresholds) ? dyn(self.thresholds) : dyn(null)) == (has(oldSelf.thresholds) ? dyn(oldSelf.thresholds) : dyn(null))
+                    && (has(self.isolation) ? dyn(self.isolation) : dyn(null)) == (has(oldSelf.isolation) ? dyn(oldSelf.isolation) : dyn(null))
                     && (!oldSelf.stop || self.stop)
                   message: "spec is immutable except stop, which may only go from false to true"
               properties:
@@ -191,6 +193,43 @@ spec:
                             minLength: 1
                             maxLength: 253
                             pattern: '^[-._a-zA-Z0-9]+$'
+                thresholds:
+                  description: Optional failure thresholds evaluated when a run finishes Completed (spec §7.8, #970).
+                  type: object
+                  properties:
+                    maxRefusalPercent:
+                      description: Maximum allowed refusal share of sent requests (0 to 100, exact integer comparison).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      maximum: 100
+                    maxErrorPercent:
+                      description: Maximum allowed error share of sent requests (non-refused errors plus 5xx, 0 to 100).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      maximum: 100
+                isolation:
+                  description: Optional immutable egress isolation profile enforced before and during a run (spec §7.8, #967).
+                  type: object
+                  properties:
+                    mode:
+                      description: default keeps existing behaviour; strict blocks relay TCP, unapproved passthrough, and active mirrors.
+                      type: string
+                      enum: [default, strict]
+                      default: default
+                    allowedPassthrough:
+                      description: Exact passthrough entries approved in strict mode (at most 32, trimmed case-insensitive match).
+                      type: array
+                      maxItems: 32
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 256
+                    allowMirrors:
+                      description: Allow active mesh HTTPRoute mirrors in the namespace when mode is strict.
+                      type: boolean
+                      default: false
                 stop:
                   description: Ends the run with reason Stopped; the results stay. May only go from false to true.
                   type: boolean

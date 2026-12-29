@@ -4,7 +4,7 @@ Read this page after [`AGENTS.md`](../../AGENTS.md). It replaces the memory of t
 2026-10-31 to 2026-12-24. Correct it in the pull request that makes a line wrong. GitHub is the truth for the state of an
 issue or a pull request: check it before you act.
 
-## 1. Where we are (2026-12-24)
+## 1. Where we are (2026-12-28)
 
 mimic is feature complete for its first beta. It runs in three places:
 
@@ -14,9 +14,13 @@ mimic is feature complete for its first beta. It runs in three places:
 | A Linux virtual machine, with systemd | The sidecar. The controller stays in a cluster | [VM](../wiki/VM.md) |
 | Docker Compose on a laptop | Discovery and mock, with no cluster | [Docker Compose](../wiki/Docker-Compose.md) |
 
-**The release `v1.0.0-beta.1.rc.1`** is prepared: its commit is `1421edfd` (#903). The handover
-[`874-release-rc--2026-12-24.md`](handovers/874-release-rc--2026-12-24.md) gives the last steps. To know if it is out:
+**The release `v1.0.0-beta.1.rc.1`** is prepared (`1421edfd`, #903) and was tested in real use on OpenTelemetry Demo. The handover
+[`874-release-rc--2026-12-24.md`](handovers/874-release-rc--2026-12-24.md) tracks the release checklist; to check if it is out:
 `gh release view v1.0.0-beta.1.rc.1 --repo Thaliph/mock-server`.
+
+**Active session handover (2026-12-28):** see [`v1-target--2026-12-28.md`](handovers/v1-target--2026-12-28.md) for the exact state
+of `main` (`b191d4c`), the 6 open PRs in strict merge order (`#1012` → `#1013` → `#1014` / `#1015` / `#1016` / `#951`), and the next P0
+items (`#1003`, `#927` Steps 13–25).
 
 **The next version is `1.0.0-beta.1.rc.2` or `1.0.0-beta.2`, never `1.0.0-beta.1`:** in the SemVer order, `beta.1` comes
 before `beta.1.rc.1`.
@@ -89,6 +93,9 @@ Do not ask these questions again. A newer decision on an issue wins.
 - Act and answer only on issues and comments of `Thaliph` ([`feedback.md`](feedback.md)).
 - Claude agents run on Opus 5.6 or Sonnet 5.6. Never 5.5, never Fable. A resumed agent keeps its old model: start a new one.
 - At most three agents that write code at the same time, each in its own clone or worktree.
+- Parallel providers (Claude Code and Antigravity / Gemini) claim tickets with the GitHub labels `agent:claude` and `agent:gemini`
+  (plus a step comment on multi-step epics such as `#927`–`#930`) before starting, never work on an issue holding the other
+  provider's label, and remove the label when closing or handing off.
 - The documentation for users must be easy for a junior, with a clear warning for each change that mimic makes to a system.
 
 ## 4. How a change reaches a user
@@ -99,7 +106,11 @@ Do not ask these questions again. A newer decision on an issue wins.
 3. A failing test with the name of the criterion, committed red. Then the code.
 4. A pull request to `main`, from a branch. No stacked pull requests.
 5. One review, with the marker `mimic-review`. A security audit when [`policy.md`](../../.claude/skills/deliver-feature/references/policy.md) asks for it.
-6. `bash .claude/skills/deliver-feature/ship.sh <pr>`: green `ci-ok` and an `APPROVE` newer than the head. CI takes about 35 minutes.
+6. `bash .claude/skills/deliver-feature/ship.sh <pr>`: green `ci-ok` and an `APPROVE` newer than the head. Routine pull
+   requests run compile, tests, chart, fuzz, and security checks; cluster, VM, and Compose e2e suites run on pull requests
+   with the `run-e2e` label, on `push` to `main` touching `CHANGELOG.md` (release prep), on workflow/unknown changes,
+   and on the weekly and manual CI runs. For documentation, `changes` compares the commands and tables that tests read
+   with those at the base of the change. See the log of **Classify the change** for the selected jobs.
 7. A release, in this order. Each step needs the one before:
    1. The pull request with the version and the CHANGELOG section. Merge it.
    2. Wait until the CI of `main` is green **on that commit**. The release gates check it.

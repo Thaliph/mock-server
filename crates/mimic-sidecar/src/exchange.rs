@@ -43,6 +43,10 @@ pub struct Ctx {
     pub dst: SocketAddr,
     /// The exchanges are decrypted by interception (spec §5).
     pub tls: bool,
+    /// The exchanges are decrypted by mesh mTLS (spec §7.13).
+    pub mesh_tls: bool,
+    /// Application identity of the mesh peer (`<namespace>/<application>`), when `mesh_tls`.
+    pub peer: Option<String>,
     /// The normalised SNI of the connection, when there is one.
     pub sni: Option<String>,
     pub proxy: ProxyMetrics,
@@ -50,6 +54,8 @@ pub struct Ctx {
     pub aborted: tokio::sync::watch::Receiver<bool>,
     /// The limit of the refusal lines of the sidecar or gateway instance.
     pub refusals: Refusals,
+    /// Outbound routing decision when relaying outside the mesh HTTP server (#969).
+    pub decision: Option<access::RouteDecision>,
 }
 
 /// The limit of the access lines of refusals (spec §9 "Refusal lines"): one per sidecar or
@@ -378,6 +384,8 @@ pub(crate) struct Tracker {
     /// Mesh-routed: the fault injected (spec §4.1 `fault`) and the delay of a `delay`.
     fault: Option<&'static str>,
     fault_delay_ms: Option<u64>,
+    /// Outbound HTTP routing decision (spec §4.1, #969).
+    decision: Option<access::RouteDecision>,
 }
 
 /// A head as the HTTP/1 text the recorder parses: the HTTP/2 message has none.
@@ -489,6 +497,7 @@ impl Tracker {
             redirected: false,
             fault: None,
             fault_delay_ms: None,
+            decision: None,
         };
         let (parts, inner) = req.into_parts();
         let mut tee = capture.as_ref().map(|c| Tee::new(c, true));
@@ -518,6 +527,26 @@ impl Tracker {
         self.backend = Some(backend.clone());
         self.upstream = Some(upstream);
         self.attempts = Some(attempts);
+    }
+
+    /// Records the mesh view snapshot used for an outbound routing decision (#969).
+    pub(crate) fn view(&mut self, etag: Option<Arc<str>>, age_ms: Option<u64>) {
+        if self.ctx.direction != Direction::Outbound {
+            return;
+        }
+        let d = self.decision.get_or_insert_with(Default::default);
+        d.view_etag = etag;
+        d.view_age_ms = age_ms;
+    }
+
+    /// Records the outbound routing decision while preserving any view snapshot (#969).
+    pub(crate) fn decision(&mut self, path_kind: &'static str, decision_reason: &'static str) {
+        if self.ctx.direction != Direction::Outbound {
+            return;
+        }
+        let d = self.decision.get_or_insert_with(Default::default);
+        d.path_kind = Some(path_kind);
+        d.decision_reason = Some(decision_reason);
     }
 
     /// The request goes to a pod now.
@@ -770,6 +799,8 @@ impl Tracker {
             grpc_status: self.grpc_status,
             upgrade: false,
             tls: self.ctx.tls,
+            mesh_tls: self.ctx.mesh_tls,
+            peer: self.ctx.peer.clone(),
             sni: (self.ctx.direction == Direction::Gateway)
                 .then(|| self.ctx.sni.clone())
                 .flatten(),
@@ -793,6 +824,7 @@ impl Tracker {
             reason: self.reason,
             fault: self.fault,
             fault_delay_ms: self.fault_delay_ms,
+            decision: self.decision.clone().or_else(|| self.ctx.decision.clone()),
         });
     }
 }
@@ -922,6 +954,8 @@ pub(crate) fn rejected(ctx: &Ctx) {
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
+        mesh_tls: ctx.mesh_tls,
+        peer: ctx.peer.clone(),
         sni: (ctx.direction == Direction::Gateway)
             .then(|| ctx.sni.clone())
             .flatten(),
@@ -945,6 +979,7 @@ pub(crate) fn rejected(ctx: &Ctx) {
         reason: None,
         fault: None,
         fault_delay_ms: None,
+        decision: ctx.decision.clone(),
     });
 }
 
@@ -987,6 +1022,8 @@ pub(crate) fn refused_status(ctx: &Ctx, request: Option<&RequestHead>, status: u
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
+        mesh_tls: ctx.mesh_tls,
+        peer: ctx.peer.clone(),
         sni: (ctx.direction == Direction::Gateway)
             .then(|| ctx.sni.clone())
             .flatten(),
@@ -1010,6 +1047,7 @@ pub(crate) fn refused_status(ctx: &Ctx, request: Option<&RequestHead>, status: u
         reason: Some(Reason::InvalidRequest),
         fault: None,
         fault_delay_ms: None,
+        decision: ctx.decision.clone(),
     });
 }
 
@@ -1063,6 +1101,8 @@ pub(crate) fn admission_refused(
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
+        mesh_tls: ctx.mesh_tls,
+        peer: ctx.peer.clone(),
         sni: (ctx.direction == Direction::Gateway)
             .then(|| ctx.sni.clone())
             .flatten(),
@@ -1086,6 +1126,7 @@ pub(crate) fn admission_refused(
         reason: Some(reason.reason()),
         fault: None,
         fault_delay_ms: None,
+        decision: ctx.decision.clone(),
     });
 }
 
@@ -1427,6 +1468,8 @@ impl Http1Tracker {
             grpc_status: None,
             upgrade: open.tunnel,
             tls: self.ctx.tls,
+            mesh_tls: self.ctx.mesh_tls,
+            peer: self.ctx.peer.clone(),
             sni: None,
             outcome,
             duration: timed.then(|| open.started.elapsed()),
@@ -1448,6 +1491,7 @@ impl Http1Tracker {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: self.ctx.decision.clone(),
         });
     }
 }

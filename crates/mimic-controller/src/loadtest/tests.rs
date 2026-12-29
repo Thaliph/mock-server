@@ -247,6 +247,7 @@ fn fx_on(client: redis::Client, edit: impl FnOnce(&mut Config)) -> Fx {
         runs: Arc::new(RunIndex::default()),
         slices: Arc::new(SliceCache::default()),
         cluster: cluster.clone(),
+        mirrors: None,
         seed,
         cert,
         metrics: LoadMetrics::register(metrics.registry_mut()),
@@ -366,6 +367,11 @@ impl Fx {
                 exclude: BTreeSet::new(),
                 credentials: vec![],
                 secret_name: None,
+                max_refusal_percent: None,
+                max_error_percent: None,
+                isolation: mimic_core::load::isolation::IsolationSpec::default(),
+                isolation_mode_raw: None,
+                allowed_passthrough_raw: Vec::new(),
             },
             stop: false,
             status: Value::Null,
@@ -898,6 +904,96 @@ async fn adm_60_posts_with_mimic_errors_merge_into_the_status_and_the_stored_sum
     let row =
         r#""errors":{},"mimicErrors":{"connect-failed":1,"overloaded":3,"queue-timeout":2},"rps""#;
     assert_eq!(stored.matches(row).count(), 2, "{stored}");
+}
+
+#[tokio::test]
+async fn ldt_21_finished_run_with_80_percent_refusals_fails_configured_1_percent_threshold() {
+    let make_stats = || {
+        let mut s = Stats::default();
+        for _ in 0..2 {
+            s.response(200, 1_500);
+        }
+        for _ in 0..8 {
+            s.refusal(MimicError::new(Reason::Overloaded).unwrap());
+        }
+        s.missed(3);
+        s
+    };
+
+    // With maxRefusalPercent=1, 80% refusals (8/10) must fail with ThresholdExceeded.
+    let f = fx(None, |c| c.status_interval = Duration::from_secs(1)).await;
+    let ns = running_fixture_ns();
+    f.deployment(&ns, "pay", true).await;
+    let t0 = now_ms();
+    let mut test = f.test(&ns, "t-fail", "pay", t0);
+    test.spec.max_refusal_percent = Some(1);
+    f.rec.tests.apply(test.clone());
+    f.pass(t0 + 1_000).await;
+    f.post_stats(&test, 0, true, Some("Completed"), make_stats())
+        .await;
+    f.pass(t0 + 11_000).await;
+    let status = f.status(&test);
+    assert_eq!(
+        (status["phase"].as_str(), status["reason"].as_str()),
+        (Some("Failed"), Some("ThresholdExceeded")),
+        "80% refusals with 1% threshold must fail with ThresholdExceeded: {status}"
+    );
+    assert_eq!(
+        status["results"]["total"]["offered"], 13,
+        "total offered must equal requests (10) + missed (3): {status}"
+    );
+    assert_eq!(
+        status["results"]["total"]["useful2xx"], 2,
+        "total useful2xx must equal 2: {status}"
+    );
+    assert_eq!(
+        status["results"]["total"]["refusals"], 8,
+        "total refusals must equal 8: {status}"
+    );
+    assert_eq!(
+        status["results"]["total"]["timedResponses"], 2,
+        "total timedResponses must equal 2: {status}"
+    );
+    assert!(
+        status["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("maxRefusalPercent"),
+        "failure message must name maxRefusalPercent: {status}"
+    );
+
+    // Without thresholds, the same traffic still finishes Succeeded/Completed.
+    let f2 = fx(None, |c| c.status_interval = Duration::from_secs(1)).await;
+    let ns2 = running_fixture_ns();
+    f2.deployment(&ns2, "pay", true).await;
+    let t1 = now_ms();
+    let test2 = f2.test(&ns2, "t-ok", "pay", t1);
+    f2.pass(t1 + 1_000).await;
+    f2.post_stats(&test2, 0, true, Some("Completed"), make_stats())
+        .await;
+    f2.pass(t1 + 11_000).await;
+    assert_eq!(
+        f2.phase(&test2),
+        ("Succeeded".into(), "Completed".into()),
+        "absent thresholds must preserve Succeeded/Completed"
+    );
+}
+
+#[tokio::test]
+async fn ldt_21_invalid_threshold_above_100_fails_invalid() {
+    let f = fx(None, |_| {}).await;
+    let ns = running_fixture_ns();
+    f.deployment(&ns, "pay", true).await;
+    let t0 = now_ms();
+    let mut test = f.test(&ns, "t-bad", "pay", t0);
+    test.spec.max_refusal_percent = Some(101);
+    f.rec.tests.apply(test.clone());
+    f.pass(t0 + 1_000).await;
+    assert_eq!(
+        f.phase(&test),
+        ("Failed".into(), "Invalid".into()),
+        "maxRefusalPercent above 100 must fail Invalid"
+    );
 }
 
 #[tokio::test]
@@ -1555,4 +1651,185 @@ async fn ldt_09_unreadable_pods_results_log_once_per_outage() {
         2
     );
     assert_eq!(f.phase(&test).0, "Running");
+}
+
+#[derive(Default)]
+struct FakeMirrors(Mutex<BTreeMap<String, Vec<String>>>);
+
+impl FakeMirrors {
+    fn set(&self, ns: &str, mirrors: Vec<String>) {
+        self.0.lock().unwrap().insert(ns.to_string(), mirrors);
+    }
+}
+
+impl MirrorSource for FakeMirrors {
+    fn active_mirrors(&self, namespace: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(namespace)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn ldt_22_strict_isolation_preflight_blocks_tcp_relay_unapproved_passthrough_and_mirrors() {
+    use mimic_core::load::isolation::{IsolationMode, IsolationSpec};
+    use mimic_core::traffic::TcpPolicy;
+
+    let mut f = fx(None, |_| {}).await;
+    let mirrors = Arc::new(FakeMirrors::default());
+    f.rec.mirrors = Some(mirrors.clone());
+    let ns = unique("iso-ns");
+    let dep = "api";
+    let t0 = now_ms();
+    f.deployment(&ns, dep, true).await;
+
+    let strict_test = |name: &str, allowed: &[&str]| {
+        let mut t = f.test(&ns, name, dep, t0);
+        t.spec.isolation = IsolationSpec {
+            mode: IsolationMode::Strict,
+            allowed_passthrough: allowed.iter().map(|s| (*s).to_string()).collect(),
+            allow_mirrors: false,
+        };
+        t.spec.isolation_mode_raw = Some("strict".to_string());
+        t.spec.allowed_passthrough_raw = allowed.iter().map(|s| (*s).to_string()).collect();
+        t
+    };
+
+    // 1. Default tcp: relay fails IsolationViolation with no Job created.
+    let wname = format!("{dep}-w");
+    let t1 = strict_test("iso-tcp", &[]);
+    f.rec.tests.apply(t1.clone());
+    f.pass(t0 + 500).await;
+    assert_eq!(
+        f.phase(&t1),
+        ("Failed".into(), "IsolationViolation".into()),
+        "strict preflight must reject tcp relay"
+    );
+    assert!(
+        f.cluster.objects.lock().unwrap().is_empty(),
+        "no Job or NetworkPolicy may be created on preflight failure"
+    );
+    f.rec.tests.remove(&ns, "iso-tcp");
+
+    // 2. tcp: refuse + unapproved passthrough fails IsolationViolation.
+    f.rec.workloads.set_mock(
+        &ns,
+        &wname,
+        MockSettings {
+            mock: true,
+            tcp: TcpPolicy::Refuse,
+            passthrough: vec!["db.internal:5432".to_string()],
+            ..MockSettings::default()
+        },
+    );
+    let t2 = strict_test("iso-pass", &["otel.internal:4317"]);
+    f.rec.tests.apply(t2.clone());
+    f.pass(t0 + 1000).await;
+    assert_eq!(
+        f.phase(&t2),
+        ("Failed".into(), "IsolationViolation".into()),
+        "strict preflight must reject unapproved passthrough"
+    );
+    assert!(
+        f.cluster.objects.lock().unwrap().is_empty(),
+        "no Job or NetworkPolicy may be created on passthrough violation"
+    );
+    f.rec.tests.remove(&ns, "iso-pass");
+
+    // 3. Approved passthrough + active mirror fails IsolationViolation.
+    f.rec.workloads.set_mock(
+        &ns,
+        &wname,
+        MockSettings {
+            mock: true,
+            tcp: TcpPolicy::Refuse,
+            passthrough: vec!["otel.internal:4317".to_string()],
+            ..MockSettings::default()
+        },
+    );
+    mirrors.set(&ns, vec![format!("{ns}/r->{ns}/canary")]);
+    let t3 = strict_test("iso-mir", &["otel.internal:4317"]);
+    f.rec.tests.apply(t3.clone());
+    f.pass(t0 + 1500).await;
+    assert_eq!(
+        f.phase(&t3),
+        ("Failed".into(), "IsolationViolation".into()),
+        "strict preflight must reject active mirrors when allowMirrors is false"
+    );
+    assert!(
+        f.cluster.objects.lock().unwrap().is_empty(),
+        "no Job or NetworkPolicy may be created on mirror violation"
+    );
+    f.rec.tests.remove(&ns, "iso-mir");
+
+    // 4. Clean strict profile (refuse tcp, approved passthrough, no mirrors) is admitted.
+    mirrors.set(&ns, vec![]);
+    let t4 = strict_test("iso-ok", &["otel.internal:4317"]);
+    f.rec.tests.apply(t4.clone());
+    f.pass(t0 + 2000).await;
+    assert_eq!(
+        f.phase(&t4).0,
+        "Running",
+        "clean strict isolation run must be admitted to Running"
+    );
+}
+
+#[tokio::test]
+async fn ldt_22_strict_isolation_aborts_running_test_on_egress_violation() {
+    use mimic_core::load::isolation::{IsolationMode, IsolationSpec};
+    use mimic_core::traffic::TcpPolicy;
+
+    let mut f = fx(None, |_| {}).await;
+    let mirrors = Arc::new(FakeMirrors::default());
+    f.rec.mirrors = Some(mirrors.clone());
+    let ns = unique("iso-run");
+    let dep = "api";
+    let wname = format!("{dep}-w");
+    let t0 = now_ms();
+    f.deployment(&ns, dep, true).await;
+    f.rec.workloads.set_mock(
+        &ns,
+        &wname,
+        MockSettings {
+            mock: true,
+            tcp: TcpPolicy::Refuse,
+            ..MockSettings::default()
+        },
+    );
+
+    let mut test = f.test(&ns, "iso-live", dep, t0);
+    test.spec.isolation = IsolationSpec {
+        mode: IsolationMode::Strict,
+        allowed_passthrough: BTreeSet::new(),
+        allow_mirrors: false,
+    };
+    test.spec.isolation_mode_raw = Some("strict".to_string());
+    f.rec.tests.apply(test.clone());
+    f.pass(t0 + 500).await;
+    assert_eq!(f.phase(&test).0, "Running");
+
+    // Mid-run mutation: tcp changes to relay -> Aborted/IsolationViolation, Job deleted.
+    f.rec.workloads.set_mock(
+        &ns,
+        &wname,
+        MockSettings {
+            mock: true,
+            tcp: TcpPolicy::Relay,
+            ..MockSettings::default()
+        },
+    );
+    f.pass(t0 + 1000).await;
+    assert_eq!(
+        f.phase(&test),
+        ("Aborted".into(), "IsolationViolation".into()),
+        "running strict isolation test must abort when tcp switches to relay"
+    );
+    let job = (ns.clone(), "Job", job_name(&test.uid));
+    assert!(
+        f.cluster.deleted.lock().unwrap().contains(&job),
+        "generator Job must be deleted on IsolationViolation abort"
+    );
 }

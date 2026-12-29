@@ -319,6 +319,7 @@ impl Admission {
             latency_factor: effective.factor_text(),
             mock_passthrough: effective.passthrough,
             mock_tcp: effective.tcp,
+            mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
         })
     }
 
@@ -1579,17 +1580,38 @@ pub(crate) mod tests {
     async fn mtl_56_the_webhook_writes_the_mark_and_a_second_call_changes_nothing() {
         let path = "/inject/namespace";
         let (_, first) = marks_of(path, &with_marks(pod()), true, true).await;
-        assert_eq!(first["metadata"]["annotations"][MARK], "shop");
-        assert_eq!(first["metadata"]["labels"].get(RECEIVER), None);
-        assert_eq!(marks_of(path, &first, true, true).await.0, json!([]));
+        assert_eq!(
+            first["metadata"]["annotations"][MARK], "shop",
+            "webhook writes application mark"
+        );
+        assert_eq!(
+            first["metadata"]["labels"][RECEIVER], "1",
+            "webhook writes receiver mark"
+        );
+        assert_eq!(
+            marks_of(path, &first, true, true).await.0,
+            json!([]),
+            "second call changes nothing"
+        );
         // Another webhook changes the label after the first call.
         let mut changed = first.clone();
         changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("pay");
         let (ops, second) = marks_of(path, &changed, true, true).await;
-        assert_eq!(ops.as_array().unwrap().len(), 1);
-        assert_eq!(second["metadata"]["annotations"][MARK], "pay");
+        assert_eq!(
+            ops.as_array().unwrap().len(),
+            1,
+            "only the application mark changes"
+        );
+        assert_eq!(
+            second["metadata"]["annotations"][MARK], "pay",
+            "updated application mark"
+        );
+        assert_eq!(
+            second["metadata"]["labels"][RECEIVER], "1",
+            "receiver mark stays 1"
+        );
         changed["metadata"]["annotations"][MARK] = json!("pay");
-        assert_eq!(second, changed);
+        assert_eq!(second, changed, "rest of pod stays identical");
     }
 
     #[tokio::test]
@@ -1618,14 +1640,22 @@ pub(crate) mod tests {
         let (ops, _) = marks_with(cache, "/inject/workload", &object, true, true).await;
         assert_eq!(
             ops,
-            json!([{
-                "op": "add",
-                "path": "/metadata/annotations",
-                "value": {
-                    "mimic.platform.io/mesh-application": "shop",
-                    "mimic.platform.io/skipped": "unavailable",
+            json!([
+                {
+                    "op": "add",
+                    "path": "/metadata/annotations",
+                    "value": {
+                        "mimic.platform.io/mesh-application": "shop",
+                        "mimic.platform.io/skipped": "unavailable",
+                    },
                 },
-            }])
+                {
+                    "op": "add",
+                    "path": "/metadata/labels/mimic.platform.io~1mesh-tls",
+                    "value": "1",
+                },
+            ]),
+            "fallback adds both annotations and receiver mark"
         );
     }
 
@@ -1638,16 +1668,81 @@ pub(crate) mod tests {
         changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("Pay");
         let (_, wrong) = marks_of(path, &changed, true, true).await;
         assert_eq!(
-            wrong["metadata"]["annotations"][SKIPPED],
-            "invalid-application"
+            wrong["metadata"]["annotations"][SKIPPED], "invalid-application",
+            "invalid label sets mesh-skipped"
         );
-        assert_eq!(wrong["metadata"]["annotations"].get(MARK), None);
-        assert_eq!(marks_of(path, &wrong, true, true).await.0, json!([]));
+        assert_eq!(
+            wrong["metadata"]["annotations"].get(MARK),
+            None,
+            "invalid label removes application mark"
+        );
+        assert_eq!(
+            wrong["metadata"]["labels"].get(RECEIVER),
+            None,
+            "invalid label removes receiver mark"
+        );
+        assert_eq!(
+            marks_of(path, &wrong, true, true).await.0,
+            json!([]),
+            "second call on invalid label is empty"
+        );
         let mut changed = wrong.clone();
         changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("pay");
         let (_, right) = marks_of(path, &changed, true, true).await;
-        assert_eq!(right["metadata"]["annotations"][MARK], "pay");
-        assert_eq!(right["metadata"]["annotations"].get(SKIPPED), None);
+        assert_eq!(
+            right["metadata"]["annotations"][MARK], "pay",
+            "valid label restores application mark"
+        );
+        assert_eq!(
+            right["metadata"]["labels"][RECEIVER], "1",
+            "valid label restores receiver mark"
+        );
+        assert_eq!(
+            right["metadata"]["annotations"].get(SKIPPED),
+            None,
+            "valid label removes mesh-skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn mtl_35_webhook_sets_receiver_mark_env_readiness_probe_and_plain_probes() {
+        let mut object = pod();
+        object["spec"]["containers"][0]["readinessProbe"] = json!({
+            "tcpSocket": {"port": "missing"}
+        });
+        object["spec"]["containers"][0]["lifecycle"] = json!({
+            "postStart": {"httpGet": {"port": 8080, "path": "/ok"}}
+        });
+        let (_, patched) = marks_of("/inject/namespace", &object, true, true).await;
+        assert_eq!(
+            patched["metadata"]["annotations"][MARK], "shop",
+            "application mark present"
+        );
+        assert_eq!(
+            patched["metadata"]["labels"][RECEIVER], "1",
+            "receiver mark present"
+        );
+        assert_eq!(
+            patched["metadata"]["annotations"]["mimic.platform.io/plain-probes"],
+            "app/postStart,app/readiness",
+            "plain-probes lists unresolved probe and hook"
+        );
+        let sidecar = &patched["spec"]["initContainers"][1];
+        assert!(
+            sidecar["env"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"name": "MIMIC_MESH_TLS", "value": "off"})),
+            "sidecar gets MIMIC_MESH_TLS"
+        );
+        assert_eq!(
+            sidecar["readinessProbe"],
+            json!({
+                "httpGet": {"path": "/readyz/mesh", "port": 15100},
+                "periodSeconds": 2,
+            }),
+            "sidecar gets /readyz/mesh readinessProbe"
+        );
     }
 
     #[tokio::test]
@@ -1664,11 +1759,18 @@ pub(crate) mod tests {
             let (_, patched) = marks_of(path, &one, true, true).await;
             assert_eq!(patched["metadata"][map].get(key), None, "{key}");
         }
-        // A copy that kept its sidecar gets the mark of its own application.
+        // A copy that kept its sidecar gets both marks of its own application.
         let mut copy = with_marks(pod());
         copy["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
         let (_, patched) = marks_of(path, &copy, true, true).await;
-        assert_eq!(patched["metadata"]["annotations"][MARK], "shop");
+        assert_eq!(
+            patched["metadata"]["annotations"][MARK], "shop",
+            "copy gets its application mark"
+        );
+        assert_eq!(
+            patched["metadata"]["labels"][RECEIVER], "1",
+            "copy keeps receiver mark 1"
+        );
         // Without a mark, the webhook does not write one: the pod is out of scope.
         let mut unmarked = pod();
         unmarked["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);

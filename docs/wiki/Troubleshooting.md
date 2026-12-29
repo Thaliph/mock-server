@@ -178,6 +178,18 @@ the sidecar (`mimic_mesh_fallbacks_total` rises). Check the controller pods, the
 `mesh view pull failed` lines (`kubectl logs <pod> -c mimic-sidecar`) and any NetworkPolicy towards the
 controller's sidecar API port. The sidecar goes back to pod IPs by itself at the next successful pull.
 
+**Log line `mesh certificate request failed`.** The sidecar did not get its certificate for the
+[encryption between pods](Mesh#what-is-coming). Nothing uses this certificate yet, so your traffic does not change. The
+sidecar tries again after at most 60 s, or after the time that the controller gives. The field `error` gives the cause:
+
+- `status 403 Forbidden`: the pod has no application. Look at its annotation `mimic.platform.io/mesh-skipped`.
+- `status 404 Not Found`: the controller is older than the sidecar, or it has `mesh.enabled: false`.
+- `status 503 Service Unavailable`: the authority is not ready. Look for `mesh authority not ready` in the logs of the controller.
+- `answer refused: expired`: the clock of the node and the clock of the controller differ.
+
+When the certificate arrives, the sidecar writes `mesh certificate loaded`. If you see `mesh certificate expired`, the sidecar
+got no new certificate for 16 h or more, or the clock of the node changed.
+
 **`503 watch_limit` in the controller logs.** A pod holds more than 2 view long-polls, or a namespace
 more than 25 % of the watch budget (`MIMIC_SIDECAR_API_MAX_WATCHES_PER_POD`,
 `MIMIC_SIDECAR_API_WATCH_NAMESPACE_PERCENT`). Sidecars retry after `Retry-After: 1`; pushes and

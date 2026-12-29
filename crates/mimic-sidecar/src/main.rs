@@ -19,6 +19,7 @@ use mimic_sidecar::limits;
 use mimic_sidecar::listen_fds::{self, Passed};
 use mimic_sidecar::listener::{self, Direction, Shared, TunnelConfig, TunnelMetrics};
 use mimic_sidecar::load::{LoadConfig, Marker};
+use mimic_sidecar::mesh::certificate::{self, CertificateClient, CertificateState};
 use mimic_sidecar::mesh::{Follower, MeshConfig, MeshState};
 use mimic_sidecar::mock::Mock;
 use mimic_sidecar::mode::{ModeConfig, ModeState};
@@ -234,6 +235,25 @@ async fn run(
     } else {
         None
     };
+    let mesh_tls = mesh_state
+        .as_ref()
+        .map_or(mesh.tls, |state| state.current_tls_mode());
+    let certificate = mesh.enabled.then(|| {
+        let state = CertificateState::new(mesh_tls);
+        state.register(&mut metrics);
+        state
+    });
+    let receiver = mesh.enabled.then(|| {
+        let state = mimic_sidecar::mesh::receiver::ReceiverState::new();
+        state.register(&mut metrics);
+        state
+    });
+    let certificates = match &certificate {
+        Some(state) => {
+            CertificateClient::new(&mesh, state.clone()).map_err(std::io::Error::other)?
+        }
+        None => None,
+    };
     let follower = match &mesh_state {
         Some(state) => {
             Follower::new(mesh, state.clone(), mode.clone()).map_err(std::io::Error::other)?
@@ -314,6 +334,14 @@ async fn run(
     if let Some(state) = &mesh_state {
         shared = shared.with_mesh(state.clone());
     }
+    if let Some(cert) = &certificate {
+        shared = shared
+            .with_mesh_certificate(cert.clone())
+            .with_mesh_tls(mesh_tls);
+    }
+    if let Some(receiver) = &receiver {
+        shared = shared.with_mesh_receiver(receiver.clone());
+    }
     let shared = Arc::new(shared);
     // The listeners stop accepting and the relays wind down on the signal.
     tokio::spawn({
@@ -341,6 +369,10 @@ async fn run(
     if let Some(follower) = follower {
         let stop = shutdown.clone();
         tokio::spawn(follower.run(async move { stop.wait().await }));
+    }
+    if let Some(certificates) = certificates {
+        let stop = shutdown.clone();
+        tokio::spawn(certificates.run(async move { stop.wait().await }));
     }
     if let Some(state) = mesh_state.clone() {
         let stop = shutdown.clone();
@@ -408,7 +440,8 @@ async fn run(
     let mut admin_router = admin::router(metrics, readiness)
         .merge(probes::router(Arc::new(probes)))
         .merge(discovery.router())
-        .merge(snapshot.router());
+        .merge(snapshot.router())
+        .merge(certificate::router(certificate));
     if let Some(load) = &load {
         admin_router = admin_router.merge(load.router());
     }

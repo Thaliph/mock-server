@@ -764,6 +764,46 @@ async fn gw_12_objects_of_an_older_gateway_are_adopted() {
     assert_eq!(count(&rig.metrics[0], "conflict"), 0);
 }
 
+/// The watch leaves out an object that it cannot read. The read by name still finds it.
+#[tokio::test]
+async fn gw_12_a_deployment_that_the_watch_leaves_out_is_found_by_its_name() {
+    let left_out = |rig: &Rig| {
+        rig.read(0);
+        let event = Event::Delete(key("shop", "web-mimic"));
+        rig.replicas[0].feed_deployments(event);
+    };
+    // Managed by mimic: it is applied again, and it stays the same object.
+    let rig = fixture(1);
+    rig.round(0).await;
+    let uid = |rig: &Rig| {
+        let held = rig.api.get("Deployment", "shop", "web-mimic").unwrap();
+        held["metadata"]["uid"].clone()
+    };
+    let first = uid(&rig);
+    rig.api.clear();
+    left_out(&rig);
+    rig.pass(0).await;
+    let want = [
+        "get Deployment shop/web-mimic",
+        "apply Deployment shop/web-mimic",
+    ];
+    assert_eq!(applies(&rig), want);
+    assert_eq!(deletes(&rig), Vec::<String>::new());
+    assert_eq!(uid(&rig), first);
+    assert_eq!(count(&rig.metrics[0], "conflict"), 0);
+
+    // Not managed by mimic: nothing is written.
+    let rig = fixture(1);
+    squatter(&rig, "web-mimic");
+    left_out(&rig);
+    rig.pass(0).await;
+    assert_eq!(applies(&rig), ["get Deployment shop/web-mimic"]);
+    assert_eq!(
+        programmed_of(&rig, "shop/web")["message"],
+        "Deployment web-mimic exists and is not managed by mimic"
+    );
+}
+
 /// The deletes of the three objects `name` of `shop`, with their UIDs.
 fn deletes_of(rig: &Rig, name: &str) -> Vec<String> {
     ["Deployment", "Service", "PodDisruptionBudget"]

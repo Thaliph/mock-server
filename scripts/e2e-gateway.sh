@@ -217,7 +217,8 @@ kubectl label --overwrite namespace gw-e2e \
   mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=restricted >/dev/null
 
 GW_VALUES=(--set image.digest="$digest" --set gateway.enabled=true --set 'gateway.namespaces={gw-e2e}'
-  --set-json 'gateway.admittedAnnotations=["example.com/neg"]')
+  --set-json 'gateway.admittedAnnotations=["example.com/neg"]'
+  --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false)
 
 log "gw_27: the API server admits the rendered policy (server dry run)"
 helm template "$RELEASE" deploy/helm/mimic -n "$NS" --show-only templates/gateway.yaml \

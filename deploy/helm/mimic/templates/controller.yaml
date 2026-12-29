@@ -116,6 +116,8 @@ spec:
               value: {{ include "mimic.meshCaSecret" . | quote }}
             - name: MIMIC_MESH_TLS
               value: {{ include "mimic.meshTlsMode" . | quote }}
+            - name: MIMIC_MESH_TRUST_DOMAIN
+              value: {{ include "mimic.meshTrustDomain" . | quote }}
             - name: MIMIC_CLUSTER_NAME
               value: {{ .Values.mesh.clusterName | quote }}
             - name: MIMIC_MESH_WATCH_TIMEOUT

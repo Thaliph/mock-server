@@ -9,6 +9,11 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Receiver of the mesh (step 7).** The inbound side of the sidecar now recognises mesh TLS 1.3 connections with ALPN
+  `mimic-mesh/1`, checks the caller certificate and negotiated ALPN, logs `mesh_tls: true` and `peer` on access lines,
+  treats a missing `close_notify` as a reset, and serves `503` `connect-failed` inside the encrypted stream when the
+  app refuses the connection. **The traffic between pods stays plain:** no pod carries the receiver mark yet, and callers
+  do not open mesh connections yet.
 - **Gateway.** An `HTTPRoute` rule can have the filter `RequestRedirect`, for example to send HTTP to HTTPS. The gateway
   answers the client itself. The sidecars still refuse a route with this filter.
 - **Gateway (#816).** The `HTTPS` listeners serve HTTP/2, so browsers and gRPC clients can use them. A backend that knows
@@ -49,6 +54,18 @@ All notable changes to mimic are documented in this file. The format follows
     namespace. RBAC cannot limit this to the metadata, so a stolen token of the controller can read whole pods. With
     `mesh.enabled: false`, there is no rule and no request. If the rule is absent, the controller works as before, and
     writes a WARN `mesh watch error` each 10 s.
+- **Certificates of the mesh.** The fourth part of the encryption between pods. **The traffic between pods stays plain.**
+  The sidecar API has the new route `POST /v1/mesh/certificate`: a pod gets a certificate of 24 h for its own application, and no field of the request can change the name. New metric: `mimic_mesh_certificates_total`.
+  The new chart value `mesh.tls.trustDomain` (`MIMIC_MESH_TRUST_DOMAIN`, default `cluster.local`) is the first part of each
+  identity.
+  - **Upgrade:** nothing to do. With `mesh.enabled: false`, the route answers `404`.
+- **Each new sidecar gets a certificate.** The fifth part of the encryption between pods. **The traffic between pods stays plain,**
+  and nothing uses the certificate yet. With the mesh on, a sidecar asks the controller for a certificate at start and after 7 to
+  8 hours. The private key stays in its memory. Without a certificate, the pod starts, becomes Ready and serves its traffic as
+  before. New metrics of the sidecar: `mimic_mesh_certificate_requests_total`, `mimic_mesh_certificate_expiry_timestamp_seconds` and
+  `mimic_mesh_trust_root`. New path on its admin port: `/readyz/mesh`, which no probe uses yet.
+  - **Upgrade:** a running pod changes only when you restart it. A sidecar that gets no certificate writes one WARN
+    `mesh certificate request failed`, and tries again after at most 60 s. The wiki page Troubleshooting gives the causes.
 
 ### Fixed
 
@@ -84,6 +101,9 @@ All notable changes to mimic are documented in this file. The format follows
 - **Watches of the controller.** The controller does not read the field `managedFields` of the objects that it watches. One
   object that it cannot read does not stop the list of the others: the controller leaves it out, and writes the WARN
   `object not readable, skipped` with its kind, its namespace and its name.
+  An object that is left out has no effect: the application of a `MimicWorkload` that is left out is no longer mocked.
+- **Gateway.** The end of a `GatewayClass` reaches the controller at once. Before, the controller continued to serve the
+  Gateways of a deleted class until its next full list.
 - **Logs.** The lines of the Kubernetes client under `ERROR` do not reach the log, with each value of `MIMIC_LOG`. They
   can hold whole objects of the cluster. The controller writes its own line for a watch that fails.
 

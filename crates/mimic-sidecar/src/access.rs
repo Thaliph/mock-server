@@ -47,6 +47,15 @@ impl Outcome {
     }
 }
 
+/// Outbound routing decision logged on HTTP exchanges (spec §4.1, #969).
+#[derive(Debug, Clone, Default)]
+pub struct RouteDecision {
+    pub path_kind: Option<&'static str>,
+    pub decision_reason: Option<&'static str>,
+    pub view_etag: Option<Arc<str>>,
+    pub view_age_ms: Option<u64>,
+}
+
 /// One finished HTTP exchange.
 pub struct Exchange {
     pub direction: Direction,
@@ -61,6 +70,10 @@ pub struct Exchange {
     pub upgrade: bool,
     /// Decrypted by interception or gateway TLS termination.
     pub tls: bool,
+    /// Decrypted by mesh mTLS (§7.13).
+    pub mesh_tls: bool,
+    /// Application identity of the mesh peer (`<namespace>/<application>`), when `mesh_tls`.
+    pub peer: Option<String>,
     /// Normalised SNI of a gateway HTTPS connection, absent without SNI (`GW-108`).
     pub sni: Option<String>,
     pub outcome: Outcome,
@@ -98,6 +111,8 @@ pub struct Exchange {
     /// "Fault injection"): `abort` or `delay`, and the delay of a `delay`.
     pub fault: Option<&'static str>,
     pub fault_delay_ms: Option<u64>,
+    /// Outbound HTTP routing decision (spec §4.1, #969).
+    pub decision: Option<RouteDecision>,
 }
 
 /// One finished opaque or TLS connection.
@@ -106,6 +121,10 @@ pub struct Connection {
     pub protocol: &'static str,
     pub dst: SocketAddr,
     pub sni: Option<String>,
+    /// Decrypted by mesh mTLS (§7.13).
+    pub mesh_tls: bool,
+    /// Application identity of the mesh peer (`<namespace>/<application>`), when `mesh_tls`.
+    pub peer: Option<String>,
     /// Outbound TLS only: why the connection was not intercepted.
     pub interception: Option<&'static str>,
     pub outcome: Outcome,
@@ -153,6 +172,8 @@ pub fn exchange(e: &Exchange) {
         grpc_status = e.grpc_status,
         upgrade = e.upgrade,
         tls = e.tls.then_some(true),
+        mesh_tls = e.mesh_tls.then_some(true),
+        peer = e.peer.as_deref(),
         sni = e.sni.as_deref(),
         result = e.outcome.as_str(),
         duration_ms = e.duration.map(millis),
@@ -174,6 +195,10 @@ pub fn exchange(e: &Exchange) {
         reason = e.reason.map(Reason::as_str),
         fault = e.fault,
         fault_delay_ms = e.fault_delay_ms,
+        path_kind = e.decision.as_ref().and_then(|d| d.path_kind),
+        decision_reason = e.decision.as_ref().and_then(|d| d.decision_reason),
+        view_etag = e.decision.as_ref().and_then(|d| d.view_etag.as_deref()),
+        view_age_ms = e.decision.as_ref().and_then(|d| d.view_age_ms),
         "http exchange"
     );
 }
@@ -185,6 +210,8 @@ pub fn connection(c: &Connection) {
         protocol = c.protocol,
         dst = %c.dst,
         sni = c.sni.as_deref(),
+        mesh_tls = c.mesh_tls.then_some(true),
+        peer = c.peer.as_deref(),
         interception = c.interception,
         result = c.outcome.as_str(),
         duration_ms = millis(c.duration),

@@ -232,10 +232,13 @@ fn ctx(dst: std::net::SocketAddr) -> Ctx {
         direction: Direction::Outbound,
         dst,
         tls: true,
+        mesh_tls: false,
+        peer: None,
         sni: None,
         proxy,
         aborted,
         refusals: Default::default(),
+        decision: None,
     }
 }
 

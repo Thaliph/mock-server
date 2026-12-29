@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+use mimic_core::load::isolation::{IsolationMode, IsolationSpec};
 use mimic_core::load::plan::{CredentialField, plan_limit};
 use mimic_core::load::validate::Limits;
 use mimic_runtime::config::{ConfigError, Env, parse_duration};
@@ -185,6 +186,11 @@ pub struct TestSpec {
     pub exclude: BTreeSet<String>,
     pub credentials: Vec<CredentialField>,
     pub secret_name: Option<String>,
+    pub max_refusal_percent: Option<u64>,
+    pub max_error_percent: Option<u64>,
+    pub isolation: IsolationSpec,
+    pub isolation_mode_raw: Option<String>,
+    pub allowed_passthrough_raw: Vec<String>,
 }
 
 /// A `MimicLoadTest` as the reconciler sees it.
@@ -227,7 +233,24 @@ struct RawSpec {
     timeout: Option<String>,
     endpoints: Option<RawEndpoints>,
     credentials: Option<RawCredentials>,
+    thresholds: Option<RawThresholds>,
+    isolation: Option<RawIsolation>,
     stop: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawIsolation {
+    mode: Option<String>,
+    allowed_passthrough: Option<Vec<String>>,
+    allow_mirrors: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThresholds {
+    max_refusal_percent: Option<u64>,
+    max_error_percent: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +279,27 @@ pub fn parse(object: &Object) -> Option<Test> {
     let (secret_name, credentials) = match spec.credentials {
         Some(c) => (Some(c.secret_name), c.fields),
         None => (None, Vec::new()),
+    };
+    let (max_refusal_percent, max_error_percent) = match spec.thresholds {
+        Some(t) => (t.max_refusal_percent, t.max_error_percent),
+        None => (None, None),
+    };
+    let (isolation, isolation_mode_raw, allowed_passthrough_raw) = match spec.isolation {
+        Some(iso) => {
+            let mode_raw = iso.mode.clone();
+            let allowed_raw = iso.allowed_passthrough.clone().unwrap_or_default();
+            let parsed = IsolationSpec {
+                mode: iso
+                    .mode
+                    .as_deref()
+                    .and_then(IsolationMode::parse)
+                    .unwrap_or_default(),
+                allowed_passthrough: allowed_raw.iter().cloned().collect(),
+                allow_mirrors: iso.allow_mirrors.unwrap_or(false),
+            };
+            (parsed, mode_raw, allowed_raw)
+        }
+        None => (IsolationSpec::default(), None, Vec::new()),
     };
     Some(Test {
         namespace: object.metadata.namespace.clone()?,
@@ -288,6 +332,11 @@ pub fn parse(object: &Object) -> Option<Test> {
                 .collect(),
             credentials,
             secret_name,
+            max_refusal_percent,
+            max_error_percent,
+            isolation,
+            isolation_mode_raw,
+            allowed_passthrough_raw,
         },
         stop: spec.stop.unwrap_or(false),
         status: object.data.get("status").cloned().unwrap_or(Value::Null),
@@ -443,6 +492,18 @@ pub struct Built {
     pub skipped: BTreeMap<String, u64>,
 }
 
+/// Reports active mesh `HTTPRoute` mirrors affecting a namespace for strict load isolation
+/// (spec §7.8, `LDT-22`, #967).
+pub trait MirrorSource: Send + Sync {
+    fn active_mirrors(&self, namespace: &str) -> Vec<String>;
+}
+
+impl MirrorSource for crate::mesh::Hub {
+    fn active_mirrors(&self, namespace: &str) -> Vec<String> {
+        crate::mesh::Hub::active_mirrors(self, namespace)
+    }
+}
+
 /// The reconciler.
 pub struct Reconciler {
     pub config: Config,
@@ -452,6 +513,7 @@ pub struct Reconciler {
     pub runs: Arc<RunIndex>,
     pub slices: Arc<SliceCache>,
     pub cluster: Arc<dyn Cluster>,
+    pub mirrors: Option<Arc<dyn MirrorSource>>,
     pub seed: Arc<SeedSlot>,
     pub cert: Arc<CertSlot>,
     pub metrics: LoadMetrics,

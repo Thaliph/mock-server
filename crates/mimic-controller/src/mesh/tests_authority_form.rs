@@ -13,6 +13,7 @@ use rcgen::{
 };
 use time::OffsetDateTime;
 use x509_parser::certificate::X509Certificate;
+use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::FromDer;
 
 use super::authority::Authority;
@@ -21,12 +22,12 @@ use crate::store::sha256_hex;
 
 const YEAR: Duration = Duration::from_secs(365 * 24 * 3600);
 
-pub(super) fn at(time: SystemTime) -> OffsetDateTime {
+pub(crate) fn at(time: SystemTime) -> OffsetDateTime {
     crate::certs::datetime(time)
 }
 
 /// An authority that an operator made.
-pub(super) struct Pki {
+pub(crate) struct Pki {
     pub pem: String,
     der: Vec<u8>,
     key: String,
@@ -69,7 +70,7 @@ impl Pki {
 }
 
 /// The data of a Secret with the signing root `ca` and the trusted `roots`.
-pub(super) fn data(ca: &Pki, roots: &[&Pki]) -> BTreeMap<String, ByteString> {
+pub(crate) fn data(ca: &Pki, roots: &[&Pki]) -> BTreeMap<String, ByteString> {
     let roots: String = roots.iter().map(|root| root.pem.as_str()).collect();
     secret(&ca.pem, &ca.key, &roots)
 }
@@ -78,6 +79,25 @@ fn secret(ca: &str, key: &str, roots: &str) -> BTreeMap<String, ByteString> {
     [("ca.crt", ca), ("ca.key", key), ("roots.pem", roots)]
         .map(|(name, pem)| (name.to_string(), ByteString(pem.as_bytes().to_vec())))
         .into()
+}
+
+/// The Subject Key Identifier of a certificate, empty if it has none, and the key identifier of its
+/// Authority Key Identifier. None of the two extensions is critical.
+pub(crate) fn key_ids(pem: &str) -> (Vec<u8>, Option<Vec<u8>>) {
+    let der = mimic_mesh_tls::certificates(pem, 1).unwrap();
+    let (_, cert) = X509Certificate::from_der(&der[0]).unwrap();
+    let (mut subject, mut authority) = (Vec::new(), None);
+    for extension in cert.extensions() {
+        match extension.parsed_extension() {
+            ParsedExtension::SubjectKeyIdentifier(id) => subject = id.0.to_vec(),
+            ParsedExtension::AuthorityKeyIdentifier(id) => {
+                authority = id.key_identifier.as_ref().map(|id| id.0.to_vec());
+            }
+            _ => continue,
+        }
+        assert!(!extension.critical);
+    }
+    (subject, authority)
 }
 
 fn refusal(data: &BTreeMap<String, ByteString>) -> &'static str {
@@ -147,6 +167,30 @@ fn mtl_05_a_leaf_has_the_form_of_the_spec() {
     for other in [&p384.subject_public_key_info()[..], b"junk"] {
         assert!(authority.sign(other, &identity, now()).is_err());
     }
+}
+
+#[test]
+fn mtl_02_a_leaf_names_the_key_of_a_root_without_a_key_identifier() {
+    let own = Pki::new();
+    // `rcgen` writes the identifier in each root: here, another OID hides it. The change breaks the
+    // signature of the root, which nobody checks.
+    let oid = [0x06, 0x03, 0x55, 0x1d, 0x0e];
+    let hidden = with_oid(&own.der, &oid, &[0x06, 0x03, 0x55, 0x1d, 0x7f], 1);
+    let root = pem(&hidden);
+    assert_eq!(key_ids(&root), (Vec::new(), None));
+    let read = Authority::from_data(&secret(&root, &own.key, &root), now());
+    let authority = read.unwrap_or_else(|error| panic!("{error}"));
+    assert_signs(&authority, &root);
+    let identity = Identity::parse("spiffe://cluster.local/ns/shop/app/cart").unwrap();
+    let key = MeshKey::generate().unwrap();
+    let leaf = authority.sign(key.public_key(), &identity, now()).unwrap();
+    // The first 20 bytes of the SHA-256 of the `SubjectPublicKeyInfo` (RFC 7093, method 1).
+    let derived = |spki: &[u8]| sha256_hex(spki)[..40].to_string();
+    let hex = |id: &[u8]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let (_, cert) = X509Certificate::from_der(&own.der).unwrap();
+    let (subject, issuer) = key_ids(&leaf.pem());
+    assert_eq!(hex(&issuer.unwrap()), derived(cert.public_key().raw));
+    assert_eq!(hex(&subject), derived(key.public_key()));
 }
 
 #[test]
@@ -223,6 +267,7 @@ fn mtl_06_an_authority_that_a_sidecar_refuses_is_not_valid() {
         &two.der,
         &organization,
         &[0x06, 0x03, 0x55, 0x04, 0x03],
+        2,
     ));
     assert_eq!(
         refusal(&secret(&pem, &two.key, &pem)),
@@ -230,8 +275,9 @@ fn mtl_06_an_authority_that_a_sidecar_refuses_is_not_valid() {
     );
 }
 
-/// The DER `der` with each `from` replaced with `to`. Both have the same length.
-fn with_oid(der: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+/// The DER `der` with each of the `times` occurrences of `from` replaced with `to`. Both have the
+/// same length.
+fn with_oid(der: &[u8], from: &[u8], to: &[u8], times: usize) -> Vec<u8> {
     let mut der = der.to_vec();
     let mut found = 0;
     for start in 0..der.len() - from.len() {
@@ -240,7 +286,7 @@ fn with_oid(der: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
             found += 1;
         }
     }
-    assert_eq!(found, 2, "the issuer and the subject");
+    assert_eq!(found, times);
     der
 }
 
@@ -267,7 +313,7 @@ fn mtl_06_a_subject_that_the_controller_cannot_write_is_refused() {
         ),
         ([0x06, 0x03, 0xff, 0xff, 0x7f], "a large second arc"),
     ] {
-        let pem = pem(&with_oid(&own.der, &name, &oid));
+        let pem = pem(&with_oid(&own.der, &name, &oid, 2));
         assert_eq!(
             refusal(&secret(&pem, &own.key, &pem)),
             "ca.crt has a subject that the controller cannot write as an issuer",
@@ -278,7 +324,7 @@ fn mtl_06_a_subject_that_the_controller_cannot_write_is_refused() {
     for (oid, value) in [(vec![0x06, 0x01, 0x00], "0"), (vec![0x06, 0x00], "none")] {
         let subject = [&oid[..], &[0x0c, 0x08 - oid.len() as u8 - 2], b"operators"].concat();
         let start = [&name[..], &[0x0c, 0x03], b"ops"].concat();
-        let pem = pem(&with_oid(&own.der, &start, &subject[..start.len()]));
+        let pem = pem(&with_oid(&own.der, &start, &subject[..start.len()], 2));
         assert_eq!(
             refusal(&secret(&pem, &own.key, &pem)),
             "ca.crt has a subject that the controller cannot write as an issuer",
@@ -322,6 +368,8 @@ fn mtl_06_other_text_in_the_secret_is_not_an_error() {
     let mixed = secret(&own.pem, &own.key, &roots);
     let authority = Authority::from_data(&mixed, now()).ok().unwrap();
     assert_eq!(authority.record(), own.sha256());
+    // The answer of the certificate route has the certificate only.
+    assert_eq!(authority.roots(), own.pem);
     // A root that is there twice is in the record once.
     let twice = Authority::from_data(&data(&own, &[&own, &own]), now())
         .ok()

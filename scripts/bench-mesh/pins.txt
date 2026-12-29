@@ -1,0 +1,37 @@
+# Everything scripts/bench-mesh.sh runs besides the images of images/Dockerfile, pinned (#844). Every version was at
+# least 14 days old on 2026-12-23. Not in images/Dockerfile: a bump there would change the comparison silently.
+#
+#   file  <name> <url> <sha256>
+#   image <group> <name:tag> <digest>     group: base (every configuration), app, istio, ambient, linkerd, traefik, load
+#
+# Istio 1.32.1, published 2026-12-02. The charts come from the release archive.
+file istio.tgz https://github.com/istio/istio/releases/download/1.32.1/istio-1.32.1-linux-amd64.tar.gz 8bacf029d2aa34503d0af3ed90e4fb1d2721d461840aa4557c0e858a0e3abb50
+# Distroless images everywhere: the ambient profile of the charts uses them, so the sidecar configuration does too.
+image istio docker.io/istio/pilot:1.32.1-distroless sha256:15caa91e49ec980a1af89548969ca910463b4741a8877577eb4505e431dd03a5
+image istio docker.io/istio/proxyv2:1.32.1-distroless sha256:5976dcf69ffe7e8881d940e26ff9db8d7f293db1beb9a97ad29c64956a40ca67
+image ambient docker.io/istio/install-cni:1.32.1-distroless sha256:ffe623c9d4742a4694fa248b03341f533ad9e038debe78e289213d1bcbe9cd3a
+image ambient docker.io/istio/ztunnel:1.32.1-distroless sha256:9a372db65e04b6c864673db960f43855c18556aa662f88011dd04a99af63749e
+# Linkerd edge-26.12.1, published 2026-12-04. The project publishes no open source stable release, only edge ones.
+file linkerd-crds.tgz https://helm.linkerd.io/edge/linkerd-crds-2026.12.1.tgz a16b3ef3a81c5b2c545ab5319e79e78107f02dfa6cf91fe7185eb545c250c889
+file linkerd-control-plane.tgz https://helm.linkerd.io/edge/linkerd-control-plane-2026.12.1.tgz 9c0c74ee86841a296ec8a27cca96b6f516b28977dc6385a830aec75d3744818f
+image linkerd cr.l5d.io/linkerd/controller:edge-26.12.1 sha256:f8d63eef9e698f780810808f276180906d5adc6021abf2b723cfe61aa527c2dc
+image linkerd cr.l5d.io/linkerd/proxy:edge-26.12.1 sha256:d4e216159cbf826d0f475ced182a93c21ce667214c311d251a988bfa0a40608f
+# Online Boutique v0.10.7, published 2026-09-18; its redis:alpine floats, so an exact Redis replaces it (2026-12-08).
+file boutique.yaml https://raw.githubusercontent.com/GoogleCloudPlatform/microservices-demo/v0.10.7/release/kubernetes-manifests.yaml ae3c20181c051048e6a5cae51fa530681affa4043ba60ae95d4f39e1262f2744
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/adservice:v0.10.7 sha256:7b26b5ea1a6472ca62b3c20c6f6ac12dd1fbcf18ba596a2c174982bcccdfc0c8
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/cartservice:v0.10.7 sha256:e5310c2aa45732e351c55c88051700d958dc7ed2693e66405fc6c70cf080109e
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/checkoutservice:v0.10.7 sha256:f0e72ff7b438dd2e8776fb142d5132cfa5ba02c523466f1491270c576412d33f
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/currencyservice:v0.10.7 sha256:c581681bbf9abec8563e520aac3f3dbe3e7498853b6eb263193bc80c87e42f74
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/emailservice:v0.10.7 sha256:1142813191b50f7e74bd1d8957d3b272496e9648b745d2c9914752b94356eade
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/frontend:v0.10.7 sha256:e1cbd4561d3c9d27497dc0e8b1c12da194c4bf2ea82648f58bf38f073698f483
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/paymentservice:v0.10.7 sha256:e1ff27c553f7e0c31f4a10f1950ec0ee34cd41d77dd819b1fcfa139273891602
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/productcatalogservice:v0.10.7 sha256:ba573405e9b03ea29970185eeaf0a9de9db7400b9104695e39d4dfc0fb651cb5
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/recommendationservice:v0.10.7 sha256:69291992f5511e9199d08c24a3ceb6470b39461933304fbdad1c7ddfc7358fd9
+image app us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/shippingservice:v0.10.7 sha256:3984397422ef1b45bd8a7c6736f935f4b6a41a1724ea39f9563b26733ed633e4
+image app docker.io/library/redis:8.4.10-alpine sha256:0c0e8ac24792a847348f32f0f319315f450ce05b497cc5ca73aaaa60021e3b45
+# node_exporter v1.13.1, published 2026-11-19; k6 v2.4.0, published 2026-11-12 (k6 runs in Docker, outside the cluster).
+image base quay.io/prometheus/node-exporter:v1.13.1 sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7
+image load docker.io/grafana/k6:2.4.0 sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276
+# Traefik v3.8.0 (2026-11-23) with its chart 43.1.0 (2026-12-04): the gateway without a mesh and with Linkerd.
+file traefik.tgz https://traefik.github.io/charts/traefik/traefik-43.1.0.tgz 301a57a778c4ad7130dfe6bd13a5ed6c546551b9a22df45cc90a3fb206acf53f
+image traefik docker.io/library/traefik:v3.8.0 sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17

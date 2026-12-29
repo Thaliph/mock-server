@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use mimic_core::mesh::view::{Limits, View, etag};
+use mimic_core::mesh::view::{Limits, View, etag_for};
 use serde::Deserialize;
 
 /// What the file holds besides the view.
@@ -28,7 +28,7 @@ pub(super) fn read(path: &Path, limits: &Limits) -> Result<Option<(u64, View, St
     let json = file.view.to_string();
     let view = View::from_json(&json, limits)?;
     // The canonical bytes of the view are what its `ETag` names.
-    let etag = etag(&view.to_json());
+    let etag = etag_for(view.format, &view.to_json());
     Ok(Some((file.fetched_at, view, etag)))
 }
 

@@ -238,6 +238,7 @@ fn harness(use_real_valkey: bool) -> Harness {
         load: None,
         mesh: None,
         gateway_enabled: false,
+        certificates: None,
     });
     let vm_api = Arc::new(SidecarApi {
         seed: seed.clone(),
@@ -257,6 +258,7 @@ fn harness(use_real_valkey: bool) -> Harness {
         load: None,
         mesh: None,
         gateway_enabled: false,
+        certificates: None,
     });
     Harness {
         ns,

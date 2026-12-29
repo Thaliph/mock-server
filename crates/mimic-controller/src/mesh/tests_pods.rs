@@ -14,10 +14,12 @@ use serde_json::{Value, json};
 
 use super::pods::{Owner, OwnerKind, PLAIN_PROBES_MAX, Pod, convert};
 use super::tests::{Lines, hub, key, put_service, svc, synced};
-use super::tests_watch::{Body, json as answer};
+use super::tests_watch::{Body, event, json as answer};
 use super::{Answer, Event, Hub, MeshConfig, watch as reflectors};
 
 const CANARY: &str = "canary-51f0be7a";
+/// The namespace of the controller.
+const OWN: &str = "mimic-system";
 
 /// The metadata of a marked pod of the Deployment `cart`, as the API server gives it.
 fn metadata(name: &str, uid: &str) -> Value {
@@ -51,13 +53,13 @@ fn metadata(name: &str, uid: &str) -> Value {
 
 fn converted(metadata: Value) -> Pod {
     let meta: ObjectMeta = serde_json::from_value(metadata).unwrap();
-    convert(&meta).expect("a pod").1
+    convert(&meta, OWN).expect("a pod").1
 }
 
 #[test]
 fn mtl_58_the_cache_holds_only_the_fields_of_the_spec() {
     let meta: ObjectMeta = serde_json::from_value(metadata("cart-7d9f-x", "u1")).unwrap();
-    let (found, pod) = convert(&meta).unwrap();
+    let (found, pod) = convert(&meta, OWN).unwrap();
     assert_eq!(found, key("shop", "cart-7d9f-x"));
     let want = Pod {
         uid: "u1".into(),
@@ -72,6 +74,8 @@ fn mtl_58_the_cache_holds_only_the_fields_of_the_spec() {
         template_hash: Some("7d9f".into()),
         rollout_hash: Some("5c4b".into()),
         gateway: Some("web".into()),
+        injected: false,
+        deployment: Some("cart".into()),
     };
     assert_eq!(pod, want);
     assert!(!format!("{pod:?}").contains(CANARY));
@@ -88,13 +92,15 @@ fn mtl_58_the_cache_holds_only_the_fields_of_the_spec() {
         template_hash: None,
         rollout_hash: None,
         gateway: None,
+        injected: false,
+        deployment: None,
     };
     assert_eq!(bare, nothing);
     for absent in ["namespace", "name", "uid"] {
         let mut meta = metadata("p", "u3");
         meta[absent] = json!("");
         let meta: ObjectMeta = serde_json::from_value(meta).unwrap();
-        assert_eq!(convert(&meta), None, "{absent}");
+        assert_eq!(convert(&meta, OWN), None, "{absent}");
     }
 }
 
@@ -147,6 +153,28 @@ fn mtl_58_a_value_that_a_user_writes_has_a_bound_in_the_cache() {
     // A character of 2 bytes over the bound is left out whole.
     let wide = format!("{}é", "p".repeat(PLAIN_PROBES_MAX - 1));
     assert_eq!(probes(&wide), "p".repeat(PLAIN_PROBES_MAX - 1));
+}
+
+#[test]
+fn mtl_57_the_cache_holds_no_mark_of_an_excluded_namespace() {
+    let marks = |namespace: &str| {
+        let mut meta = metadata("p", "u");
+        meta["namespace"] = json!(namespace);
+        let pod = converted(meta);
+        // Only the marks are absent. The rule of a gateway pod does not read them.
+        let mut rest = pod.clone();
+        (rest.application, rest.receiver) = (Some("cart".into()), Some("1".into()));
+        assert_eq!(rest, converted(metadata("p", "u")), "{namespace}");
+        (pod.application, pod.receiver)
+    };
+    // The policy does not check the marks of these namespaces.
+    for namespace in [OWN, "kube-system", "kube-public", "kube-node-lease"] {
+        assert_eq!(marks(namespace), (None, None), "{namespace}");
+    }
+    for namespace in ["shop", "mimic", "mimic-system-2"] {
+        let both = (Some("cart".to_string()), Some("1".to_string()));
+        assert_eq!(marks(namespace), both, "{namespace}");
+    }
 }
 
 /// The rows of MTL-56, which give the mark that the webhook writes.
@@ -288,7 +316,7 @@ fn client(cluster: &Shared) -> kube::Client {
 
 /// Sends one event on the open watch, and gives the hub the time to read it.
 async fn send(cluster: &Shared, kind: &str, object: Value) {
-    let line = format!("{}\n", json!({"type": kind, "object": object}));
+    let line = event(kind, &object);
     let sender = cluster.lock().unwrap().events.clone().expect("a watch");
     sender.unbounded_send(line.into()).unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -299,7 +327,11 @@ async fn mtl_58_the_watch_asks_for_metadata_and_a_pod_that_ends_leaves_the_cache
     let cluster = Shared::default();
     cluster.lock().unwrap().pods = vec![metadata("a", "a1"), metadata("b", "b1")];
     let hub = hub(MeshConfig::default());
-    let watching = tokio::spawn(reflectors::pods(client(&cluster), hub.clone()));
+    let watching = tokio::spawn(reflectors::pods(
+        client(&cluster),
+        hub.clone(),
+        OWN.to_string(),
+    ));
     tokio::time::sleep(Duration::from_secs(1)).await;
     let get = |name: &str, uid: &str| hub.pod("shop", name, uid).is_some();
     assert!(get("a", "a1") && get("b", "b1"));
@@ -365,17 +397,37 @@ async fn mtl_58_a_refused_watch_stops_no_view_and_starts_again_with_the_permissi
     cluster.lock().unwrap().refused = true;
     cluster.lock().unwrap().pods = vec![metadata("a", "a1")];
     let hub = hub(MeshConfig::default());
-    synced(&hub);
+    // Sync all watches except pods so the refused pod watch is the only missing list.
+    hub.feed_services(Event::Init);
+    hub.feed_services(Event::InitDone);
+    hub.feed_slices(Event::Init);
+    hub.feed_slices(Event::InitDone);
+    hub.feed_configs(Event::Init);
+    hub.feed_configs(Event::InitDone);
+    hub.feed_deployments(Event::Init);
+    hub.feed_deployments(Event::InitDone);
+    hub.feed_grants(Event::Init);
+    hub.feed_grants(Event::InitDone);
+    hub.feed_routes(Event::Init);
+    hub.feed_routes(Event::InitDone);
     put_service(&hub, svc("shop", "cart", "10.0.0.1"));
-    tokio::spawn(reflectors::pods(client(&cluster), hub.clone()));
+    tokio::spawn(reflectors::pods(
+        client(&cluster),
+        hub.clone(),
+        OWN.to_string(),
+    ));
     tokio::time::sleep(Duration::from_secs(300)).await;
     hub.publish_now();
     let mode = || Mode::Mock;
-    let view = hub.answer("shop", "p", "cart", &mode, &[], &|| ()).await;
-    let Answer::View(entry) = view else {
-        panic!("the views must not wait for the pods");
-    };
-    assert!(entry.json.contains("10.0.0.1"), "{}", entry.json);
+    for fmt in [1, 2] {
+        let view = hub
+            .answer_format("shop", "p", "cart", fmt, &mode, &[], &|| ())
+            .await;
+        assert!(
+            matches!(view, Answer::NotReady),
+            "from step 11, format={fmt} must wait for pods"
+        );
+    }
     assert_eq!(gauge(&hub), None);
     // One request and one line each 10 s.
     let tries = cluster.lock().unwrap().seen.len();
@@ -390,10 +442,18 @@ async fn mtl_58_a_refused_watch_stops_no_view_and_starts_again_with_the_permissi
     tokio::time::sleep(Duration::from_secs(11)).await;
     assert!(hub.pod("shop", "a", "a1").is_some());
     assert_eq!(gauge(&hub), Some(1));
+    hub.publish_now();
+    let view = hub
+        .answer_format("shop", "p", "cart", 2, &mode, &[], &|| ())
+        .await;
+    let Answer::View(entry) = view else {
+        panic!("expected view after pod watch recovers");
+    };
+    assert!(entry.json.contains("10.0.0.1"), "{}", entry.json);
 }
 
 #[tokio::test(start_paused = true)]
-async fn mtl_58_a_change_of_a_pod_builds_no_view() {
+async fn mtl_58_a_change_of_a_pod_publishes_a_new_epoch() {
     let hub = hub(MeshConfig::default());
     synced(&hub);
     tokio::spawn(hub.clone().run());
@@ -402,10 +462,75 @@ async fn mtl_58_a_change_of_a_pod_builds_no_view() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let epoch = hub.published().epoch;
     assert!(epoch > 0 && hub.published().synced);
-    hub.feed_pods(Event::Init);
-    hub.feed_pods(Event::InitDone);
     hub.feed_pods(Event::Apply(key("shop", "a"), pod("a1")));
-    hub.feed_pods(Event::Delete(key("shop", "a")));
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(hub.published().epoch, epoch);
+    assert!(hub.published().epoch > epoch);
+}
+
+#[test]
+fn mwc_05_pod_cache_tracks_injected_and_deployment_for_expected_pods() {
+    let mut injected_meta = metadata("cart-7d9f-a", "u-inj");
+    injected_meta["annotations"]["mimic.platform.io/injected"] = json!("1.0.0");
+    let injected_pod = converted(injected_meta);
+    assert!(
+        injected_pod.injected,
+        "non-empty injected annotation marks pod injected"
+    );
+    assert_eq!(
+        injected_pod.deployment.as_deref(),
+        Some("cart"),
+        "deployment should be derived from ReplicaSet owner and pod-template-hash"
+    );
+
+    let mut fail_open_meta = metadata("cart-7d9f-b", "u-open");
+    fail_open_meta["annotations"]["mimic.platform.io/injected"] = json!("");
+    let fail_open_pod = converted(fail_open_meta);
+    assert!(
+        !fail_open_pod.injected,
+        "empty injected annotation must count as uninjected"
+    );
+    assert_eq!(
+        fail_open_pod.deployment.as_deref(),
+        Some("cart"),
+        "fail-open pod still belongs to Deployment cart"
+    );
+
+    let bare_pod = converted(json!({"namespace": "shop", "name": "bare", "uid": "u-bare"}));
+    assert!(!bare_pod.injected, "pod without annotation is not injected");
+    assert_eq!(
+        bare_pod.deployment, None,
+        "pod without ReplicaSet owner has no deployment"
+    );
+
+    let hub = hub(MeshConfig::default());
+    let (unsynced, list) = hub.expected_pods("shop", "cart");
+    assert!(!unsynced, "pod cache must report unsynced before InitDone");
+    assert!(
+        list.is_empty(),
+        "unsynced cache must return empty expected list"
+    );
+
+    hub.feed_pods(Event::Init);
+    hub.feed_pods(Event::InitApply(key("shop", "cart-7d9f-a"), injected_pod));
+    hub.feed_pods(Event::InitApply(key("shop", "cart-7d9f-b"), fail_open_pod));
+    hub.feed_pods(Event::InitApply(key("shop", "bare"), bare_pod));
+    hub.feed_pods(Event::InitDone);
+
+    let (synced_ok, list) = hub.expected_pods("shop", "cart");
+    assert!(synced_ok, "pod cache must report synced after InitDone");
+    assert_eq!(
+        list.len(),
+        2,
+        "only the two cart Deployment pods should be returned"
+    );
+    assert_eq!(
+        list[0].name, "cart-7d9f-a",
+        "expected pods should be ordered deterministically"
+    );
+    assert!(list[0].injected, "cart-7d9f-a should be marked injected");
+    assert_eq!(
+        list[1].name, "cart-7d9f-b",
+        "second pod should be cart-7d9f-b"
+    );
+    assert!(!list[1].injected, "cart-7d9f-b should be marked uninjected");
 }

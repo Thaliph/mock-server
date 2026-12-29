@@ -78,8 +78,11 @@ fn view(listeners: Vec<(u16, ListenerView)>) -> GatewayView {
         format: 1,
         gateway: "shop/web".into(),
         generations: BTreeMap::new(),
+        identities: None,
         listeners: by_port,
+        pending: None,
         services: BTreeMap::new(),
+        tls: None,
     }
 }
 

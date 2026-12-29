@@ -54,12 +54,14 @@ impl Reviewer for Fake {
                     authenticated: false,
                     username: String::new(),
                     pod: None,
+                    pod_uid: None,
                 });
             }
             Ok(Review {
                 authenticated: true,
                 username: format!("system:serviceaccount:{}:default", parts[0]),
                 pod: Some(parts[1].to_string()),
+                pod_uid: None,
             })
         })
     }
@@ -165,6 +167,7 @@ async fn setup(rate: u32) -> Setup {
         }),
         mesh: None,
         gateway_enabled: false,
+        certificates: None,
     });
     Setup {
         router: router(api.clone()),

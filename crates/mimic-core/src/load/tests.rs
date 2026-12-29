@@ -1131,4 +1131,87 @@ mod follow_ups {
         assert!(Plan::from_json(&json, MIN_PLAN).is_ok());
         assert!(p.skipped.is_empty());
     }
+
+    #[test]
+    fn ldt_22_default_isolation_allows_all_and_strict_rejects_unapproved_egress() {
+        use std::collections::BTreeSet;
+
+        use crate::load::isolation::{
+            IsolationInput, IsolationMode, IsolationSpec, IsolationViolation, check_isolation,
+            format_violations,
+        };
+        use crate::traffic::TcpPolicy;
+
+        let passthrough = vec![
+            "OTEL.internal:4317".to_string(),
+            "db.internal:5432".to_string(),
+        ];
+        let mirrors = vec!["demo/r->demo/canary".to_string()];
+        let default_spec = IsolationSpec::default();
+        assert_eq!(default_spec.mode, IsolationMode::Default);
+        assert!(
+            check_isolation(
+                &default_spec,
+                &IsolationInput {
+                    mock: false,
+                    tcp: TcpPolicy::Relay,
+                    passthrough: &passthrough,
+                    active_mirrors: &mirrors,
+                },
+            )
+            .is_empty(),
+            "default isolation must preserve existing behaviour"
+        );
+
+        let strict_spec = IsolationSpec {
+            mode: IsolationMode::Strict,
+            allowed_passthrough: BTreeSet::from([" otel.internal:4317 ".to_string()]),
+            allow_mirrors: false,
+        };
+        let violations = check_isolation(
+            &strict_spec,
+            &IsolationInput {
+                mock: false,
+                tcp: TcpPolicy::Relay,
+                passthrough: &passthrough,
+                active_mirrors: &mirrors,
+            },
+        );
+        assert_eq!(
+            violations,
+            vec![
+                IsolationViolation::NotMock,
+                IsolationViolation::TcpRelayAllowed,
+                IsolationViolation::UnapprovedPassthrough(vec!["db.internal:5432".to_string()]),
+                IsolationViolation::ActiveMirrors(vec!["demo/r->demo/canary".to_string()]),
+            ],
+            "strict isolation must report every violation deterministically"
+        );
+        let msg = format_violations(&violations);
+        assert!(
+            msg.contains("mock")
+                && msg.contains("tcp")
+                && msg.contains("passthrough")
+                && msg.contains("mirror"),
+            "formatted message must describe all violation classes: {msg}"
+        );
+
+        let clean = check_isolation(
+            &IsolationSpec {
+                mode: IsolationMode::Strict,
+                allowed_passthrough: BTreeSet::from(["otel.internal:4317".to_string()]),
+                allow_mirrors: true,
+            },
+            &IsolationInput {
+                mock: true,
+                tcp: TcpPolicy::Refuse,
+                passthrough: &["OTEL.internal:4317".to_string()],
+                active_mirrors: &mirrors,
+            },
+        );
+        assert!(
+            clean.is_empty(),
+            "strict isolation must allow refuse tcp, approved passthrough (case-insensitive), and opted-in mirrors: {clean:?}"
+        );
+    }
 }

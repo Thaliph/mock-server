@@ -41,6 +41,7 @@ use crate::discovery::CaptureBudget;
 use crate::discovery::decode::decode;
 use crate::egress::Snapshot;
 use crate::exchange::Ctx;
+use crate::listener::Direction;
 use crate::transport::Stream;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -587,6 +588,8 @@ impl Flight {
             grpc_status,
             upgrade: false,
             tls: ctx.tls,
+            mesh_tls: false,
+            peer: None,
             sni: None,
             outcome: Outcome::Ok,
             duration: Some(head),
@@ -608,6 +611,12 @@ impl Flight {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: (ctx.direction == Direction::Outbound).then_some(access::RouteDecision {
+                path_kind: Some("mock"),
+                decision_reason: Some("mock_mode"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
         });
         if let Some(clock) = &self.conn.clock {
             clock.owed.store(true, Ordering::Release);
@@ -638,6 +647,8 @@ impl Drop for Flight {
             grpc_status: None,
             upgrade: false,
             tls: ctx.tls,
+            mesh_tls: false,
+            peer: None,
             sni: None,
             outcome: Outcome::ClientAbort,
             duration: Some(self.started.elapsed()),
@@ -659,6 +670,12 @@ impl Drop for Flight {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: (ctx.direction == Direction::Outbound).then_some(access::RouteDecision {
+                path_kind: Some("mock"),
+                decision_reason: Some("mock_mode"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
         });
         if let Some(clock) = &self.conn.clock {
             clock.release();
@@ -940,6 +957,8 @@ impl Mock {
             grpc_status: None,
             upgrade: false,
             tls: ctx.tls,
+            mesh_tls: false,
+            peer: None,
             sni: None,
             outcome: Outcome::Unframed,
             duration: None,
@@ -961,6 +980,12 @@ impl Mock {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: (ctx.direction == Direction::Outbound).then_some(access::RouteDecision {
+                path_kind: Some("mock"),
+                decision_reason: Some("mock_mode"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
         });
     }
 }

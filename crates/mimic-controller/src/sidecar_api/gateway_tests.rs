@@ -120,6 +120,7 @@ fn build_setup(mesh: Option<MeshConfig>, gateway_enabled: bool, rate: u32, feed:
         load: None,
         mesh: hub.clone(),
         gateway_enabled,
+        certificates: None,
     });
     if let Some(hub) = hub.as_ref().filter(|_| feed) {
         synced(hub);
@@ -249,7 +250,7 @@ async fn gw_49_method_not_allowed_returns_405_allow_get_and_bad_format_returns_4
     }
     for bad in [
         "/v1/gateways/web/view",
-        "/v1/gateways/web/view?format=2",
+        "/v1/gateways/web/view?format=3",
         "/v1/gateways/web/view?format=abc",
     ] {
         let r = send_req(&s.router, Method::GET, bad, None, &[]).await;
@@ -611,4 +612,119 @@ async fn gw_49_logs_gateway_field_not_deployment_and_never_logs_credential_or_ho
 
     assert!(!logged.contains(&bearer_val));
     assert!(!logged.contains("secret-host.internal"));
+}
+
+#[tokio::test]
+async fn mtl_39_gateway_format_1_golden_format_2_etag_and_format_3_400() {
+    let s = setup();
+    put_route(&s.hub, route_for("shop", "web-route", "web", "api"));
+    s.hub.feed_pods(Event::Init);
+    s.hub.feed_pods(Event::InitApply(
+        ("shop".into(), "api-7d9f8b6c4d-x2k9p".into()),
+        crate::mesh::Pod::of(serde_json::json!({
+            "namespace": "shop",
+            "name": "api-7d9f8b6c4d-x2k9p",
+            "uid": "u-api",
+            "creationTimestamp": "2026-12-27T00:00:00Z",
+            "annotations": {"mimic.platform.io/mesh-application": "api"},
+            "labels": {"mimic.platform.io/mesh-tls": "1"}
+        })),
+    ));
+    s.hub.feed_pods(Event::InitDone);
+    let mut sl = slice("shop", "api", "api-a", &["10.244.0.1"]);
+    sl.endpoints[0].pod = Some(mimic_core::mesh::input::EndpointPod {
+        name: "api-7d9f8b6c4d-x2k9p".into(),
+        uid: "u-api".into(),
+    });
+    put_slice(&s.hub, sl);
+    s.hub.publish_now();
+
+    let bearer = gw_bearer("shop", "web");
+    let v1 = send_req(
+        &s.router,
+        Method::GET,
+        "/v1/gateways/web/view?format=1",
+        Some(&bearer),
+        &[],
+    )
+    .await;
+    assert_eq!(v1.status, 200);
+    assert!(v1.etag().starts_with("\"1-"), "{}", v1.etag());
+    assert_eq!(v1.body_str(), include_str!("fixtures/gateway_view_v1.json"));
+
+    let v2 = send_req(
+        &s.router,
+        Method::GET,
+        "/v1/gateways/web/view?format=2",
+        Some(&bearer),
+        &[],
+    )
+    .await;
+    assert_eq!(v2.status, 200);
+    assert!(v2.etag().starts_with("\"2-"), "{}", v2.etag());
+    let parsed = GatewayView::from_json(&v2.body_str()).expect("valid gateway format 2 view");
+    assert_eq!(parsed.format, 2);
+    assert_eq!(
+        parsed.identities.as_ref().unwrap()["shop"][&"10.244.0.1".parse().unwrap()],
+        "api"
+    );
+    assert_eq!(parsed.tls.as_ref().unwrap().mode, "off");
+
+    let v3 = send_req(
+        &s.router,
+        Method::GET,
+        "/v1/gateways/web/view?format=3",
+        Some(&bearer),
+        &[],
+    )
+    .await;
+    assert_eq!(v3.status, 400);
+}
+
+#[tokio::test]
+async fn mtl_39_gateway_both_formats_return_503_until_pods_synced() {
+    let s = build_setup(Some(gw_config(400, 100, 0)), true, 10_000, false);
+    s.hub.feed_services(Event::Init);
+    s.hub.feed_services(Event::InitDone);
+    s.hub.feed_slices(Event::Init);
+    s.hub.feed_slices(Event::InitDone);
+    s.hub.feed_configs(Event::Init);
+    s.hub.feed_configs(Event::InitDone);
+    s.hub.feed_deployments(Event::Init);
+    s.hub.feed_deployments(Event::InitDone);
+    s.hub.feed_grants(Event::Init);
+    s.hub.feed_grants(Event::InitDone);
+    s.hub.feed_routes(Event::Init);
+    s.hub.feed_routes(Event::InitDone);
+    s.hub
+        .set_gateways(vec![parent_gw("shop", "web", true, None)]);
+    s.hub.publish_now();
+
+    let bearer = gw_bearer("shop", "web");
+    for fmt in [1, 2] {
+        let r = send_req(
+            &s.router,
+            Method::GET,
+            &format!("/v1/gateways/web/view?format={fmt}"),
+            Some(&bearer),
+            &[],
+        )
+        .await;
+        assert_eq!(r.status, 503, "format={fmt}");
+        assert_eq!(r.headers["retry-after"], "1");
+    }
+    s.hub.feed_pods(Event::Init);
+    s.hub.feed_pods(Event::InitDone);
+    s.hub.publish_now();
+    for fmt in [1, 2] {
+        let r = send_req(
+            &s.router,
+            Method::GET,
+            &format!("/v1/gateways/web/view?format={fmt}"),
+            Some(&bearer),
+            &[],
+        )
+        .await;
+        assert_eq!(r.status, 200, "format={fmt}");
+    }
 }

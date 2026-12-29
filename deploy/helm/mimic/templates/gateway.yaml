@@ -8,6 +8,12 @@
 {{- if empty .Values.gateway.namespaces }}
 {{- fail "gateway.enabled needs at least one namespace in gateway.namespaces (spec §7.10)" }}
 {{- end }}
+{{- $excluded := include "mimic.excludedNamespaces" . | fromJsonArray }}
+{{- range .Values.gateway.namespaces }}
+{{- if has (toString .) $excluded }}
+{{- fail (printf "gateway.namespaces: %q is excluded by the webhook and cannot host mimic gateways (#933)" (toString .)) }}
+{{- end }}
+{{- end }}
 {{- if not (and (.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1/Gateway") (.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1/GatewayClass")) }}
 {{- fail "gateway.enabled needs the Gateway API CRDs (gateway.networking.k8s.io/v1 Gateway and GatewayClass) at install (spec §2)" }}
 {{- end }}

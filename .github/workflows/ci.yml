@@ -3,7 +3,7 @@ name: ci
 # Dependent stages (spec FND-10):
 #   changes ──▶ classifies the change (scripts/ci_plan.py, tested first); a job below runs only when a gate
 #               of its categories is set. Every other event, an unknown path, a change under .github/ (except
-#               dependabot.yml and scorecard.yml) or to scripts/ci_plan.py, a push without a valid ancestor
+#               templates, dependabot.yml and scorecard.yml) or to scripts/ci_plan.py, a push without a valid ancestor
 #               commit, and an empty diff set every gate.
 #   lint ──▶ test                (in parallel:)
 #   lint ──▶ image ──▶ e2e        e2e waits for the image and the chart stage, not for the tests
@@ -31,6 +31,7 @@ name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
   schedule:
@@ -77,6 +78,7 @@ jobs:
       gate_e2e: ${{ steps.plan.outputs.gate_e2e }}
       gate_e2e_load: ${{ steps.plan.outputs.gate_e2e_load }}
       gate_e2e_autoscaling: ${{ steps.plan.outputs.gate_e2e_autoscaling }}
+      gate_vm_archive: ${{ steps.plan.outputs.gate_vm_archive }}
       gate_vm_boot: ${{ steps.plan.outputs.gate_vm_boot }}
       gate_e2e_compose: ${{ steps.plan.outputs.gate_e2e_compose }}
       gate_fuzz_http1: ${{ steps.plan.outputs.gate_fuzz_http1 }}
@@ -96,6 +98,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
+          RUN_E2E: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-e2e') }}
         run: |
           changed="$RUNNER_TEMP/changed.z"
           # --no-renames lists both sides of a rename; -z keeps every name intact.
@@ -104,11 +107,16 @@ jobs:
           elif [ "$EVENT" = push ] && [[ -n $BEFORE && ! $BEFORE =~ ^0+$ ]] \
             && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
             && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
-            git diff -z --name-only --no-renames "$BEFORE" HEAD > "$changed"
+            BASE=$BEFORE
+            git diff -z --name-only --no-renames "$BASE" HEAD > "$changed"
           else
             : > "$changed" # empty list: forces full=true
           fi
-          python3 -I scripts/ci_plan.py --event "$EVENT" --changed "$changed" >> "$GITHUB_OUTPUT"
+          extra=()
+          if [ "$RUN_E2E" = true ]; then
+            extra+=(--run-e2e)
+          fi
+          python3 -I scripts/ci_plan.py --event "$EVENT" --changed "$changed" --base "$BASE" "${extra[@]}" >> "$GITHUB_OUTPUT"
 
   lint:
     needs: changes
@@ -412,7 +420,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: rust
           build-mode: none
@@ -420,7 +428,7 @@ jobs:
           config: |
             paths-ignore:
               - vendor
-      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: /language:rust
 
@@ -437,11 +445,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: actions
           build-mode: none
-      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: /language:actions
 
@@ -531,7 +539,7 @@ jobs:
     # the static musl binaries and the units, checked by scripts/check-external-archive.sh. It is built
     # here and never signed: only the publish job of release.yml signs it.
     needs: [changes, lint]
-    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_image == 'true' }}
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_vm_archive == 'true' }}
     strategy:
       fail-fast: true
       matrix:
@@ -864,7 +872,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-10-16, the toolchain is set by `with`
         with:
           toolchain: nightly-2026-10-24
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-fuzz@0.13.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -915,7 +923,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        target: [discovery, egress, asset, mock, load, grpc, mesh, mesh_head, mesh_strip, mesh_certificate, gateway, workloads]
+        target: [discovery, egress, asset, mock, load, grpc, mesh, mesh_head, mesh_strip, mesh_certificate, mesh_receiver, gateway, workloads]
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
       TARGET: ${{ matrix.target }}
@@ -926,7 +934,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-10-16, the toolchain is set by `with`
         with:
           toolchain: nightly-2026-10-24
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-fuzz@0.13.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1014,6 +1022,7 @@ jobs:
       GATE_E2E_LOAD: ${{ needs.changes.outputs.gate_e2e_load }}
       GATE_E2E_COMPOSE: ${{ needs.changes.outputs.gate_e2e_compose }}
       GATE_E2E_AUTOSCALING: ${{ needs.changes.outputs.gate_e2e_autoscaling }}
+      GATE_VM_ARCHIVE: ${{ needs.changes.outputs.gate_vm_archive }}
       GATE_VM_BOOT: ${{ needs.changes.outputs.gate_vm_boot }}
       GATE_FUZZ_HTTP1: ${{ needs.changes.outputs.gate_fuzz_http1 }}
       GATE_FUZZ_DISCOVERY: ${{ needs.changes.outputs.gate_fuzz_discovery }}
@@ -1050,7 +1059,7 @@ jobs:
           check codeql-rust "$CODEQL_RUST" "$GATE_CODEQL_RUST"
           check codeql-actions "$CODEQL_ACTIONS" "$GATE_CODEQL_ACTIONS"
           check image "$IMAGE" "$GATE_IMAGE"
-          check vm-archive "$VM_ARCHIVE" "$GATE_IMAGE"
+          check vm-archive "$VM_ARCHIVE" "$GATE_VM_ARCHIVE"
           check vm-boot "$VM_BOOT" "$GATE_VM_BOOT"
           check e2e "$E2E" "$GATE_E2E"
           check e2e-load "$E2E_LOAD" "$GATE_E2E_LOAD"
@@ -1061,5 +1070,5 @@ jobs:
           check e2e-compose "$E2E_COMPOSE" "$GATE_E2E_COMPOSE"
           check fuzz "$FUZZ" "$GATE_FUZZ_HTTP1"
           check fuzz-discovery "$FUZZ_DISCOVERY" "$GATE_FUZZ_DISCOVERY"
-          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING e2e-compose=$GATE_E2E_COMPOSE vm-boot=$GATE_VM_BOOT fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
+          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING e2e-compose=$GATE_E2E_COMPOSE vm-archive=$GATE_VM_ARCHIVE vm-boot=$GATE_VM_BOOT fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
           exit "$fail"

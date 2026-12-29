@@ -8,9 +8,9 @@
 {{ .Values.monitoring.grafana.sidecarImage.repository }}:{{ .Values.monitoring.grafana.sidecarImage.tag }}{{ with .Values.monitoring.grafana.sidecarImage.digest }}@{{ . }}{{ end }}
 {{- end -}}
 
-{{/* The Secret of the admin password (spec §10.7, MON-19): kept across upgrades by lookup, as the Valkey one is. */}}
+{{/* The Secret of the admin password (spec §10.7, MON-19): existingSecret, else kept across upgrades by lookup. */}}
 {{- define "mimic.grafanaAdminSecret" -}}
-{{ .Release.Name }}-grafana-admin
+{{ .Values.monitoring.grafana.existingSecret | default (printf "%s-grafana-admin" .Release.Name) }}
 {{- end -}}
 
 {{/* The URL of the provisioned Prometheus datasource (spec §10.7): the value, else the bundled Prometheus. */}}
@@ -18,6 +18,9 @@
 {{- with .Values.monitoring.grafana.datasourceUrl -}}
 {{ . }}
 {{- else -}}
+{{- if not .Values.monitoring.prometheus.enabled -}}
+{{- fail "monitoring.grafana.enabled=true requires either monitoring.prometheus.enabled=true or a non-empty monitoring.grafana.datasourceUrl" -}}
+{{- end -}}
 http://{{ .Release.Name }}-prometheus:9090
 {{- end -}}
 {{- end -}}

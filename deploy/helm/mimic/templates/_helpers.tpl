@@ -86,6 +86,15 @@ false. The check does not depend on mesh.enabled.
 off
 {{- end -}}
 
+{{/* MIMIC_MESH_TRUST_DOMAIN (spec §10.2): the names that the controller accepts. */}}
+{{- define "mimic.meshTrustDomain" -}}
+{{- $name := toString .Values.mesh.tls.trustDomain -}}
+{{- if not (regexMatch "^[a-z0-9._-]{1,253}$" $name) -}}
+{{- fail (printf "mesh.tls.trustDomain must be 1 to 253 characters of a-z, 0-9, ., - and _, not %q" $name) -}}
+{{- end -}}
+{{ $name }}
+{{- end -}}
+
 {{/*
 CEL projection of the webhooks of the injector configuration without clientConfig.caBundle
 (spec §11). The argument is the root variable, "object" or "oldObject". Optional fields are
@@ -177,7 +186,7 @@ peer of networkPolicy.metricsNamespaceSelector (the release namespace when that 
 {{- define "mimic.loadMetricsFrom" -}}
 {{- if .Values.loadTest.metricsFrom -}}
 {{- toJson .Values.loadTest.metricsFrom -}}
-{{- else if or .Values.metrics.podMonitor.enabled .Values.monitoring.prometheus.enabled -}}
+{{- else if or (include "mimic.podMonitorEnabled" .) .Values.monitoring.prometheus.enabled -}}
 {{- $sel := .Values.networkPolicy.metricsNamespaceSelector | default (dict "matchLabels" (dict "kubernetes.io/metadata.name" .Release.Namespace)) -}}
 {{- toJson (list (dict "namespaceSelector" $sel)) -}}
 {{- else -}}

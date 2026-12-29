@@ -7,24 +7,37 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use k8s_openapi::ByteString;
 use mimic_core::mesh::identity::Identity;
 use mimic_mesh_tls::{Credentials, MAX_ROOTS, MeshKey, certificates};
+use p256::pkcs8::der::pem::{LineEnding, encode_string};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
     PublicKeyData, SanType,
 };
+use time::OffsetDateTime;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
 
-use crate::certs::{CA_LIFETIME, p256_key, serial, validity};
+use super::EXPIRED;
+use crate::certs::{CA_LIFETIME, datetime, p256_key, serial, validity};
 use crate::store::sha256_hex;
 
 /// Lifetime of a leaf after its issuance.
 const LEAF_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 /// The identity of the certificate that checks an authority. No process gets this certificate.
 const CHECK_ID: &str = "spiffe://cluster.local/ns/mimic/app/check";
+const CANNOT: &str = "the authority cannot sign a certificate";
 const SUBJECT: &str = "ca.crt has a subject that the controller cannot write as an issuer";
 
 pub(crate) type Data = BTreeMap<String, ByteString>;
+
+/// Why there is no certificate for a request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SignError {
+    /// The key of the request is not one to certify.
+    Key,
+    /// The authority cannot sign. The text is one of a fixed list.
+    Authority(&'static str),
+}
 
 /// A valid Secret. This type has no `Debug`: it holds the private key.
 pub(crate) struct Authority {
@@ -35,6 +48,8 @@ pub(crate) struct Authority {
     not_after: u64,
     /// The SHA-256 of each trusted root.
     trusted: BTreeSet<String>,
+    /// The PEM of each trusted root, and no other text of the Secret.
+    roots: String,
 }
 
 impl Authority {
@@ -92,23 +107,22 @@ impl Authority {
             root: sha256_hex(&ca),
             not_after: u64::try_from(cert.validity().not_after.timestamp()).unwrap_or(0),
             trusted: roots.iter().map(|root| sha256_hex(root)).collect(),
+            roots: roots
+                .iter()
+                .map(|root| encode_string("CERTIFICATE", LineEnding::LF, root))
+                .collect::<Result<_, _>>()
+                .map_err(|_| "roots.pem cannot be written again")?,
         };
         if authority.expired(now) {
-            return Err("ca.crt expired");
+            return Err(EXPIRED);
         }
-        authority.check(&cert, text("roots.pem"), now)?;
+        authority.check(&cert, now)?;
         Ok(authority)
     }
 
-    /// Signs a certificate and does the check of a sidecar on it, with the trusted `roots`. Thus an
+    /// Signs a certificate and does the check of a sidecar on it, with the trusted roots. Thus an
     /// authority that the sidecars refuse is never in use.
-    fn check(
-        &self,
-        ca: &X509Certificate,
-        roots: &str,
-        now: SystemTime,
-    ) -> Result<(), &'static str> {
-        const CANNOT: &str = "the authority cannot sign a certificate";
+    fn check(&self, ca: &X509Certificate, now: SystemTime) -> Result<(), &'static str> {
         let key = MeshKey::generate().map_err(|_| CANNOT)?;
         let identity = Identity::parse(CHECK_ID).ok_or(CANNOT)?;
         let leaf = self
@@ -119,19 +133,23 @@ impl Authority {
         if cert.issuer().as_raw() != ca.subject().as_raw() {
             return Err(SUBJECT);
         }
-        Credentials::accept(&key, &leaf.pem(), roots, unix(now)).map(|_| ())
+        Credentials::accept(&key, &leaf.pem(), &self.roots, unix(now)).map(|_| ())
     }
 
     /// Certifies the key `public_key` (SubjectPublicKeyInfo, DER) for `identity`, in the form of
-    /// §7.13 "Leaf certificate".
+    /// §7.13 "Leaf certificate". The certificate never ends after the root. The root is checked
+    /// here again: it can expire between two reads of the Secret.
     pub fn sign(
         &self,
         public_key: &[u8],
         identity: &Identity,
         now: SystemTime,
-    ) -> Result<Certificate, String> {
-        let subject = p256_key(public_key)?;
-        let failed = |e: rcgen::Error| format!("certificate: {e}");
+    ) -> Result<Certificate, SignError> {
+        if self.expired(now) {
+            return Err(SignError::Authority(EXPIRED));
+        }
+        let subject = p256_key(public_key).map_err(|_| SignError::Key)?;
+        let failed = |_| SignError::Authority(CANNOT);
         let mut bytes = [0_u8; 16];
         rand::fill(&mut bytes);
         let mut params = CertificateParams::default();
@@ -147,10 +165,22 @@ impl Authority {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        // Not done here yet: §7.13 limits `notAfter` to the end of the root (MTL-02). No route
-        // signs a certificate for a pod before that step.
+        // The leaf always has a Subject Key Identifier. For a root without one, `rcgen` derives the
+        // identifier from the key of the root.
+        params.use_authority_key_identifier_extension = true;
         validity(&mut params, now, LEAF_LIFETIME);
+        params.not_after = params.not_after.min(self.end());
         params.signed_by(&subject, &self.issuer).map_err(failed)
+    }
+
+    /// The end of the signing root.
+    fn end(&self) -> OffsetDateTime {
+        datetime(UNIX_EPOCH + Duration::from_secs(self.not_after))
+    }
+
+    /// The PEM of each trusted root.
+    pub fn roots(&self) -> &str {
+        &self.roots
     }
 
     pub fn expired(&self, now: SystemTime) -> bool {

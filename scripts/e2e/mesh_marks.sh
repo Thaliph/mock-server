@@ -29,7 +29,9 @@ mtl_36_pods() {
          ($row.application | values
           | attempt("own"; true; {($mark): .}; {}; true),
             attempt("no-sidecar"; false; {($mark): .}; {}; false),
-            attempt("receiver"; false; {($mark): .}; {($receiver): "1"}; true)),
+            attempt("receiver"; true; {($mark): .}; {($receiver): "1"}; true),
+            attempt("bad-receiver"; false; {($mark): .}; {($receiver): "2"}; true),
+            attempt("receiver-no-sidecar"; false; {($mark): .}; {($receiver): "1"}; false)),
          attempt("only-receiver"; false; {}; {($receiver): "1"}; true),
          ($row.others | to_entries[] | .value as $other | attempt("other-\(.key)"; false; {($mark): $other}; {}; true)),
          attempt("empty"; false; {($mark): ""}; {}; true)),
@@ -59,7 +61,7 @@ $(sort "$err" | uniq | grep -v "ValidatingAdmissionPolicy '$RELEASE-mesh-marks'"
 }
 
 # mtl_36_webhook <namespace>: the same pods in a namespace `enabled` while the webhook answers. Each one is admitted. A pod with the
-# sidecar has the mark of its application, and a pod without it has none. No pod has the receiver mark.
+# sidecar and a valid application has both marks, and a pod without them has none.
 mtl_36_webhook() {
   local tries out bad
   tries=$(mtl_36_pods) || fail "mtl_36: cannot make the pods"
@@ -71,10 +73,11 @@ mtl_36_webhook() {
     | any($pod.spec.initContainers[]?; .name == "mimic-sidecar") as $sidecar
     | {name, row, sidecar: $sidecar, want: (if $sidecar then .application else null end),
        got: $annotations[$key + "/mesh-application"], receiver: $pod.metadata.labels[$key + "/mesh-tls"],
+       wantReceiver: (if $sidecar and .application != null then "1" else null end),
        # A pod with a sidecar and no mark tells why.
        reason: $annotations[$key + "/mesh-skipped"],
        wantReason: (if $try.invalid and $sidecar then "invalid-application" else null end)}
-    | select(.want != .got or .receiver != null or .reason != .wantReason)') || fail "mtl_36: cannot read the pods of $1"
+    | select(.want != .got or .receiver != .wantReceiver or .reason != .wantReason)') || fail "mtl_36: cannot read the pods of $1"
   [[ -z $bad ]] || fail "mtl_36: with the webhook up, these pods of $1 do not have the right marks: $bad"
   # At least one row of each kind: else the checks above prove nothing.
   jq -se --arg key "$MTL_36_KEY" 'map(.metadata.annotations // {}) | any(.[$key + "/mesh-skipped"] != null) and any(.[$key + "/mesh-application"] == "pay")
@@ -108,8 +111,12 @@ mtl_36_changes() {
     mtl_36_patch refused "$marked" "a removal of the application label" "{\"labels\":{\"$MTL_36_KEY/application\":null}}"
     mtl_36_patch refused "$gateway" "a change of the gateway label" "{\"labels\":{\"$MTL_36_KEY/gateway\":\"other\"}}"
     mtl_36_patch refused "$gateway" "a removal of the gateway label" "{\"labels\":{\"$MTL_36_KEY/gateway\":null}}"
-    for how in "$marked" "$plain" "$gateway"; do
+    mtl_36_patch refused "$marked" "a change of the receiver mark" "{\"labels\":{\"$MTL_36_KEY/mesh-tls\":\"2\"}}"
+    mtl_36_patch refused "$marked" "a removal of the receiver mark" "{\"labels\":{\"$MTL_36_KEY/mesh-tls\":null}}"
+    for how in "$plain" "$gateway"; do
       mtl_36_patch refused "$how" "an addition of the receiver mark" "{\"labels\":{\"$MTL_36_KEY/mesh-tls\":\"1\"}}"
+    done
+    for how in "$marked" "$plain" "$gateway"; do
       mtl_36_patch admitted "$how" "a change of another annotation and of another label" '{"annotations":{"a":"b"},"labels":{"c":"d"}}'
     done
     for how in "$marked" "$plain"; do

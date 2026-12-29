@@ -164,6 +164,7 @@ fn plan2() -> Plan {
 
 mod results_tests {
     use super::*;
+    use crate::load::summary::Thresholds;
 
     #[test]
     fn ldt_04_a_bucket_bound_is_at_most_4_4_percent_above_its_values() {
@@ -368,6 +369,12 @@ mod results_tests {
             "protocol",
             "refused",
             "unverified",
+            "offered",
+            "useful2xx",
+            "usefulRps",
+            "refusals",
+            "errorCount",
+            "timedResponses",
         ];
         for w in &seen {
             assert!(allowed.contains(&w.as_str()), "unexpected {w:?}");
@@ -636,6 +643,12 @@ mod results_tests {
                 p99: max,
                 max,
             },
+            offered: Some(max),
+            useful_2xx: Some(max),
+            useful_rps: Some(max),
+            refusals: Some(max),
+            error_count: Some(max),
+            timed_responses: Some(max),
         };
         let s = Summary {
             total: row.clone(),
@@ -650,6 +663,181 @@ mod results_tests {
         };
         let len = serde_json::to_string(&s).unwrap_or_default().len();
         assert!(len > 170_000 && len <= 192 << 10, "{len}");
+    }
+
+    #[test]
+    fn ldt_21_summary_separates_offered_useful_2xx_refusals_errors_and_timed_responses() {
+        let mut s = Stats::default();
+        s.response(200, 1_000);
+        s.response(201, 2_000);
+        s.response(404, 3_000);
+        s.response(502, 4_000);
+        s.error(ErrorKind::Timeout);
+        s.error(ErrorKind::Refused);
+        s.refusal(key(Reason::Overloaded));
+        s.refusal(key(Reason::QueueTimeout));
+        s.refusal(key(Reason::Overloaded));
+        s.missed(5);
+
+        let sum = summary(&plan2(), &[PodResults { endpoints: vec![s] }], 2_000);
+        let row = &sum.total;
+        assert_eq!(row.requests, 9, "total sent requests must equal 9");
+        assert_eq!(row.missed, 5, "missed sends must equal 5");
+        assert_eq!(
+            row.offered,
+            Some(14),
+            "offered must equal requests + missed"
+        );
+        assert_eq!(
+            row.useful_2xx,
+            Some(2),
+            "useful2xx must count 2xx responses only"
+        );
+        assert_eq!(
+            row.useful_rps,
+            Some(1),
+            "usefulRps must be useful2xx * 1000 / elapsed_ms"
+        );
+        assert_eq!(
+            row.refusals,
+            Some(4),
+            "refusals must sum mimicErrors and errors.refused"
+        );
+        assert_eq!(
+            row.error_count,
+            Some(2),
+            "errorCount must sum non-refused errors and 5xx"
+        );
+        assert_eq!(
+            row.timed_responses,
+            Some(4),
+            "timedResponses must count responses included in latencyMicros"
+        );
+        let json = serde_json::to_value(row).expect("Row serialises");
+        assert_eq!(json["offered"], 14, "JSON must include offered");
+        assert_eq!(json["useful2xx"], 2, "JSON must include useful2xx");
+        assert_eq!(json["usefulRps"], 1, "JSON must include usefulRps");
+        assert_eq!(json["refusals"], 4, "JSON must include refusals");
+        assert_eq!(json["errorCount"], 2, "JSON must include errorCount");
+        assert_eq!(
+            json["timedResponses"], 4,
+            "JSON must include timedResponses"
+        );
+    }
+
+    #[test]
+    fn ldt_21_thresholds_fail_when_refusal_or_error_ratio_exceeds_limit() {
+        // 80% refusals (8 of 10) vs 1% threshold -> breach.
+        let mut s80 = Stats::default();
+        for _ in 0..2 {
+            s80.response(200, 500);
+        }
+        for _ in 0..8 {
+            s80.refusal(key(Reason::Overloaded));
+        }
+        let r80 = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s80],
+            }],
+            1_000,
+        )
+        .total;
+        let t1 = Thresholds {
+            max_refusal_percent: Some(1),
+            max_error_percent: None,
+        };
+        let breach = t1.check(&r80).expect("80% refusals must breach 1% limit");
+        assert_eq!(
+            breach.field, "spec.thresholds.maxRefusalPercent",
+            "breach must name maxRefusalPercent"
+        );
+        assert_eq!(breach.count, 8, "breach count must equal 8 refusals");
+        assert_eq!(breach.total, 10, "breach total must equal 10 sent requests");
+        assert!(
+            breach.message().contains("8/10"),
+            "breach message must include counts: {}",
+            breach.message()
+        );
+
+        // Exact boundary: 1 of 100 vs 1% -> pass; 1 of 1000 vs 0% -> breach.
+        let mut s1 = Stats::default();
+        for _ in 0..99 {
+            s1.response(200, 500);
+        }
+        s1.refusal(key(Reason::QueueTimeout));
+        let r1 = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s1],
+            }],
+            1_000,
+        )
+        .total;
+        assert!(
+            t1.check(&r1).is_none(),
+            "1/100 refusals must pass 1% threshold"
+        );
+        let t0 = Thresholds {
+            max_refusal_percent: Some(0),
+            max_error_percent: None,
+        };
+        let mut s_tiny = Stats::default();
+        for _ in 0..999 {
+            s_tiny.response(200, 500);
+        }
+        s_tiny.error(ErrorKind::Refused);
+        let r_tiny = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s_tiny],
+            }],
+            1_000,
+        )
+        .total;
+        assert!(
+            t0.check(&r_tiny).is_some(),
+            "1/1000 refusal must breach 0% threshold"
+        );
+
+        // Error threshold counts 5xx + non-refused errors.
+        let mut s_err = Stats::default();
+        for _ in 0..98 {
+            s_err.response(200, 500);
+        }
+        s_err.response(503, 500);
+        s_err.error(ErrorKind::Timeout);
+        let r_err = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s_err],
+            }],
+            1_000,
+        )
+        .total;
+        let te = Thresholds {
+            max_refusal_percent: None,
+            max_error_percent: Some(1),
+        };
+        let ebreach = te.check(&r_err).expect("2/100 errors must breach 1% limit");
+        assert_eq!(
+            ebreach.field, "spec.thresholds.maxErrorPercent",
+            "breach must name maxErrorPercent"
+        );
+
+        // Zero sent requests must not trigger a breach.
+        let empty = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![Stats::default()],
+            }],
+            1_000,
+        )
+        .total;
+        assert!(
+            t0.check(&empty).is_none(),
+            "zero sent requests must never breach a threshold"
+        );
     }
 }
 
@@ -669,6 +857,8 @@ fn params() -> Params {
         duration_ms: 300_000,
         ramp_up_ms: 30_000,
         timeout_ms: 10_000,
+        max_refusal_percent: None,
+        max_error_percent: None,
     }
 }
 
@@ -788,6 +978,8 @@ mod validation_tests {
             duration_ms: 30 * 60_000,
             ramp_up_ms: 30 * 60_000,
             timeout_ms: 100,
+            max_refusal_percent: None,
+            max_error_percent: None,
         };
         assert_eq!(validate(&edge, &limits()), Ok(()));
         assert_eq!(
@@ -856,6 +1048,38 @@ mod gate_tests {
         let edge = format!("mock {}", NOW - WINDOW);
         let at_edge = pulls(&[("a-6d4c8f9b7-xxxxx", &fresh), ("a-6d4c8f9b7-zzzzz", &edge)]);
         assert_eq!(gate(Mode::Mock, &two(), &at_edge, NOW, WINDOW), Gate::Open);
+        // 3-token entry with valid pod UID opens the gate (#966).
+        let with_uid = format!("mock {} uid-pod-1", NOW - 1_000);
+        let uid_ok = pulls(&[
+            ("a-6d4c8f9b7-xxxxx", &with_uid),
+            ("a-6d4c8f9b7-zzzzz", &fresh),
+        ]);
+        assert_eq!(
+            gate(Mode::Mock, &two(), &uid_ok, NOW, WINDOW),
+            Gate::Open,
+            "3-token mock pull with valid pod UID must open the gate"
+        );
+        // Invalid UID (> 128 bytes or extra whitespace token) keeps the gate waiting.
+        let long_uid = format!("mock {} {}", NOW - 1_000, "x".repeat(129));
+        let bad_uid = pulls(&[
+            ("a-6d4c8f9b7-xxxxx", &long_uid),
+            ("a-6d4c8f9b7-zzzzz", &fresh),
+        ]);
+        assert_eq!(
+            gate(Mode::Mock, &two(), &bad_uid, NOW, WINDOW),
+            Gate::WaitingForMock,
+            "overlong pod UID in :pulls must be rejected"
+        );
+        let spaced_uid = format!("mock {} a b", NOW - 1_000);
+        let extra_tok = pulls(&[
+            ("a-6d4c8f9b7-xxxxx", &spaced_uid),
+            ("a-6d4c8f9b7-zzzzz", &fresh),
+        ]);
+        assert_eq!(
+            gate(Mode::Mock, &two(), &extra_tok, NOW, WINDOW),
+            Gate::WaitingForMock,
+            "extra whitespace token in :pulls must be rejected"
+        );
         // No field at all, and a field that does not parse.
         let missing = pulls(&[("a-6d4c8f9b7-xxxxx", &fresh)]);
         assert_eq!(

@@ -111,6 +111,7 @@ Chart `deploy/helm/mimic` (released as `oci://ghcr.io/thaliph/charts/mimic`). De
 | `mesh.clusterName`, `mesh.watchTimeout`, `mesh.debounce`, `mesh.viewCacheBytes`, `mesh.maxServices`, `mesh.maxEndpoints`, `mesh.maxViewBytes`, `mesh.maxWatches` | `local`, `30s`, `100ms`, `64Mi`, `1024`, `10000`, `4Mi`, `10000` | The variables of the same names below (`MIMIC_CLUSTER_NAME`, `MIMIC_MESH_WATCH_TIMEOUT`, ...). |
 | `mesh.trustedSchedulers` | `[]` | User names of the schedulers that copy the annotations of a pod to its binding, for example `system:serviceaccount:<namespace>:<service account>`. The policy `<release>-mesh-marks` does not check their bindings, and refuses the marks in the bindings of each other user. The name must be equal: no group and no pattern. The chart fails if the value is not a list of names. Read the [limit](Security#the-marks-of-the-pods) first. |
 | `mesh.tls.mode` | `off` | `MIMIC_MESH_TLS`. `off` is the only value: the chart fails with another one. See [Mesh](Mesh#what-is-coming). |
+| `mesh.tls.trustDomain` | `cluster.local` | `MIMIC_MESH_TRUST_DOMAIN`. The trust domain of the identities of the mesh: 1 to 253 characters of `a-z`, `0-9`, `.`, `-` and `_`. The chart fails with another value. See [Mesh](Mesh#configuration). |
 | `gateway.enabled` | `false` | The [gateway](Gateway): renders the GatewayClass `mimic`, its RBAC, its admission policy and the `MIMIC_GATEWAY_*` variables. Needs `mesh.enabled`, `image.digest`, a non-empty `gateway.namespaces` and the Gateway API CRDs at install; else the chart fails with a message that names the missing one. |
 | `gateway.namespaces` | `[]` | Namespaces whose Gateways get objects. Each must exist at install (the chart renders a RoleBinding in it). `MIMIC_GATEWAY_NAMESPACES`, sorted. |
 | `gateway.serviceType` | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. `MIMIC_GATEWAY_SERVICE_TYPE`. |
@@ -135,8 +136,11 @@ Chart `deploy/helm/mimic` (released as `oci://ghcr.io/thaliph/charts/mimic`). De
 | `networkPolicy.webhookFrom` | `[]` | `from` peers for port 8443. Empty: any source (the API server's address depends on the cluster). |
 | `networkPolicy.metricsNamespaceSelector` | `{}` | Namespaces allowed to scrape port 8081, in addition to the release namespace. |
 | `networkPolicy.sidecarApiFrom` | `[]` | `from` peers for the sidecar API port. Empty: any source (injected pods can be anywhere). |
-| `metrics.serviceMonitor.enabled` | `false` | Prometheus Operator `ServiceMonitor` for the controller admin port. |
+| `metrics.serviceMonitor.enabled` | `auto` | Prometheus Operator `ServiceMonitor` for the controller admin port (`auto` renders when the CRD exists; `true`/`false` force it). |
 | `metrics.serviceMonitor.interval` | `30s` | |
+| `monitoring.prometheus.enabled` | `true` | Bundled Prometheus for demo and dev clusters (`values-production.yaml` sets `false`). |
+| `monitoring.grafana.enabled` | `true` | Bundled Grafana with five provisioned dashboards (`values-production.yaml` sets `false`). |
+| `monitoring.grafana.existingSecret` | `""` | Existing Secret holding `admin-password`. Empty: the chart creates `<release>-grafana-admin`. |
 | `monitoring.prometheus.queryFrom` | `[]` | NetworkPolicy `from` peers admitted to TCP 9090 of the bundled Prometheus besides the Grafana pods, rendered only with `networkPolicy.enabled`. Empty: no rule is added. For the KEDA operator: `{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}, podSelector: {matchLabels: {app: keda-operator}}}` ([Autoscaling](Monitoring#autoscaling-on-the-admission-contract)). Each peer reads every series. |
 
 The mesh values are the variables of the same name (an invalid one exits the controller with 2); see [Mesh](Mesh).
@@ -199,9 +203,10 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` | `8` | Pinned mock assets that a deployment keeps at once. A pin over this number gets `507`. 1-64. |
 | `MIMIC_STATUS_INTERVAL` | `30s` | 1s-1h (chart: `controller.status.interval`). |
 | `MIMIC_STATUS_POD_WINDOW` | `5m` | 1s-24h (chart: `controller.status.podWindow`). |
-| `MIMIC_MESH` | `on` | `on` or `off` (chart: `mesh.enabled`). `off`: `GET /v1/workloads/<deployment>/mesh` answers `404` and nothing is watched. |
+| `MIMIC_MESH` | `on` | `on` or `off` (chart: `mesh.enabled`). `off`: `GET /v1/workloads/<deployment>/mesh` and `POST /v1/mesh/certificate` answer `404`, and nothing is watched. |
 | `MIMIC_MESH_CA_SECRET` | required with `MIMIC_MESH=on` (chart) | Secret holding the authority of the mesh. See [Operations](Operations#back-up-the-authorities). |
 | `MIMIC_MESH_TLS` | `off` | Chart: `mesh.tls.mode`. The controller exits `2` with a value other than `off`. See [Mesh](Mesh#what-is-coming). |
+| `MIMIC_MESH_TRUST_DOMAIN` | `cluster.local` | Trust domain of the identities of the mesh (chart: `mesh.tls.trustDomain`). 1 to 253 characters of `a-z`, `0-9`, `.`, `-`, `_`. |
 | `MIMIC_CLUSTER_NAME` | `local` | Name of the cluster in the view. 1-63 characters of `a-z`, `0-9`, `-`. |
 | `MIMIC_MESH_WATCH_TIMEOUT` | `30s` | A held view request ends `304` after this long without a change. 100ms-10m. |
 | `MIMIC_MESH_DEBOUNCE` | `100ms` | Changes are coalesced for this long, doubled up to 1s while they keep arriving. 10ms-1s. |
@@ -248,6 +253,7 @@ Set by the webhook; the defaults are what it sets unless noted.
 | `MIMIC_EGRESS_MAX_BYTES` | `4Mi` | Largest egress set read. 64Ki-1Gi. Raising it needs a larger sidecar memory limit. Not set by the webhook. |
 | `MIMIC_MODE` | `discovery` | `none`, `discovery` or `mock` at start, set by the webhook from the effective mode. Then the controller's answers switch it live. In the role `external` it has no default: without it and without a saved mode, the sidecar is not ready and makes no real call until the first answer. See [Mock mode](Mock-mode). |
 | `MIMIC_MESH` | `off` | `on` or `off` (anything else exits 2). `off`: no view is pulled, nothing is classified. The webhook always sets it from the controller's own `MIMIC_MESH`; a pod injected before M1 keeps the default and pulls nothing. See [Mesh](Mesh). |
+| `MIMIC_MESH_TLS` | `off` | `off`, `permissive` or `strict` (anything else exits 2). Not set by the webhook: keep `off`, because the [encryption between pods](Mesh#what-is-coming) is not delivered. |
 | `MIMIC_MESH_STALE_AFTER` | `60s` | 1s-1h. Set by the webhook. |
 | `MIMIC_MESH_STARTUP_WAIT` | `2s` | 0s-1m. Set by the webhook. |
 | `MIMIC_MESH_MAX_SERVICES`, `MIMIC_MESH_MAX_ENDPOINTS`, `MIMIC_MESH_MAX_VIEW_BYTES` | `1024`, `10000`, `4Mi` | Same bounds and ranges as the controller's, applied to the view read. Set by the webhook when they differ from the defaults. |

@@ -532,10 +532,13 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         direction: Direction::Gateway,
         dst: addr,
         tls,
+        mesh_tls: false,
+        peer: None,
         sni,
         proxy: gateway.state.proxy().clone(),
         aborted: abort.clone(),
         refusals: gateway.state.refusals().clone(),
+        decision: None,
     });
     let progress = (!h2).then(|| Arc::new(Progress::default()));
     let heads = h2.then(|| Arc::new(HeadShare::default()));

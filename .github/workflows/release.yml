@@ -68,7 +68,7 @@ jobs:
 
   # REL-05: per image and platform, on a native runner. Built from the run's commit with no
   # cache, pushed by digest only (no tag), then pulled by that digest and checked and scanned. The
-  # digest file is uploaded only when every check passed.
+  # digest is handed on as a job output only when every check passed.
   build:
     needs: gates
     strategy:
@@ -104,6 +104,13 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # Each leg of the matrix sets only its own key. Any job of the run can replace an artifact,
+    # but only this job can set its outputs.
+    outputs:
+      app_amd64: ${{ steps.digest.outputs.app_amd64 }}
+      app_arm64: ${{ steps.digest.outputs.app_arm64 }}
+      init_amd64: ${{ steps.digest.outputs.init_amd64 }}
+      init_arm64: ${{ steps.digest.outputs.init_arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,19 +146,14 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
       - name: Hand on the digest that passed
+        id: digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
         run: |
           [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $DIGEST"; exit 1; }
-          mkdir -p digests
-          echo "$DIGEST" > "digests/$TARGET-$ARCH"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: digest-${{ matrix.target }}-${{ matrix.arch }}
-          path: digests/*
-          retention-days: 1
+          echo "${TARGET}_${ARCH}=$DIGEST" >> "$GITHUB_OUTPUT"
 
   # VM-15 (#586): the release archive of a virtual machine per architecture, on a native runner:
   # static musl binaries and the units, checked. Unsigned here: publish signs the archives that
@@ -256,23 +258,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: digest-*
-          path: digests
-          merge-multiple: true
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Pull the amd64 digests
+        env:
+          APP_AMD64: ${{ needs.build.outputs.app_amd64 }}
+          INIT_AMD64: ${{ needs.build.outputs.init_amd64 }}
         run: |
           # The digest is the reference that is pulled; the local tag is only the name that
           # scripts/e2e.sh passes to kind and helm (repository and tag).
-          for pair in "$REPO app e2e-app" "$INIT_REPO init e2e-init"; do
-            read -r repo target tag <<<"$pair"
-            digest=$(<"digests/$target-amd64")
+          for pair in "$REPO $APP_AMD64 e2e-app" "$INIT_REPO $INIT_AMD64 e2e-init"; do
+            read -r repo digest tag <<<"$pair"
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $digest"; exit 1; }
             docker pull "$repo@$digest"
             docker tag "$repo@$digest" "$repo:$tag"
@@ -293,7 +292,7 @@ jobs:
   # job summary. Nothing is pushed (imagetools --dry-run).
   dry-run-summary:
     if: github.event_name == 'workflow_dispatch'
-    needs: [gates, e2e, archive, vm-boot]
+    needs: [gates, build, e2e, archive, vm-boot]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -303,11 +302,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: digest-*
-          path: digests
-          merge-multiple: true
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -317,7 +311,14 @@ jobs:
       - name: Release notes and indexes (dry run)
         env:
           VERSION: ${{ needs.gates.outputs.version }}
+          APP_AMD64: ${{ needs.build.outputs.app_amd64 }}
+          APP_ARM64: ${{ needs.build.outputs.app_arm64 }}
+          INIT_AMD64: ${{ needs.build.outputs.init_amd64 }}
+          INIT_ARM64: ${{ needs.build.outputs.init_arm64 }}
         run: |
+          for d in "$APP_AMD64" "$APP_ARM64" "$INIT_AMD64" "$INIT_ARM64"; do
+            [[ $d =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $d"; exit 1; }
+          done
           {
             echo "## Dry run of $VERSION"
             echo
@@ -326,14 +327,14 @@ jobs:
             echo "### Release notes"
             echo
             python3 -I scripts/release-notes.py "$VERSION"
-            for pair in "$REPO app" "$INIT_REPO init"; do
-              read -r repo target <<<"$pair"
+            for pair in "$REPO $APP_AMD64 $APP_ARM64" "$INIT_REPO $INIT_AMD64 $INIT_ARM64"; do
+              read -r repo amd arm <<<"$pair"
               echo
               echo "### \`$repo:$VERSION\` (imagetools create --dry-run)"
               echo
               echo '```json'
               docker buildx imagetools create --dry-run -t "$repo:$VERSION" \
-                "$repo@$(<"digests/$target-amd64")" "$repo@$(<"digests/$target-arm64")"
+                "$repo@$amd" "$repo@$arm"
               echo '```'
             done
           } >> "$GITHUB_STEP_SUMMARY"
@@ -356,11 +357,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: digest-*
-          path: digests
-          merge-multiple: true
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -393,18 +389,19 @@ jobs:
         id: index
         env:
           VERSION: ${{ needs.gates.outputs.version }}
+          APP_AMD64: ${{ needs.build.outputs.app_amd64 }}
+          APP_ARM64: ${{ needs.build.outputs.app_arm64 }}
+          INIT_AMD64: ${{ needs.build.outputs.init_amd64 }}
+          INIT_ARM64: ${{ needs.build.outputs.init_arm64 }}
         run: |
-          # index <repo> <target> <output>: one index from exactly the two per-platform digests
-          # that passed the build job and the e2e (files digests/<target>-<arch>), tagged
+          # index <repo> <amd64> <arm64> <output>: one index from exactly the two per-platform
+          # digests from the build job outputs that passed the checks and the e2e, tagged
           # <version> and nothing else, checked, then signed.
           index() {
-            local repo=$1 target=$2 output=$3 amd arm digest
-            amd=$(<"digests/$target-amd64")
-            arm=$(<"digests/$target-arm64")
+            local repo=$1 amd=$2 arm=$3 output=$4 digest
             for d in "$amd" "$arm"; do
               [[ $d =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $d"; exit 1; }
             done
-            [ "$(ls digests | grep -c "^$target-")" = 2 ] || { echo "unexpected digests for $target"; exit 1; }
             docker buildx imagetools create -t "$repo:$VERSION" "$repo@$amd" "$repo@$arm"
             digest=$(docker buildx imagetools inspect "$repo:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no index digest for $repo:$VERSION"; exit 1; }
@@ -412,8 +409,8 @@ jobs:
             cosign sign --yes "$repo@$digest"
             echo "$output=$digest" >> "$GITHUB_OUTPUT"
           }
-          index "$REPO" app app_digest
-          index "$INIT_REPO" init init_digest
+          index "$REPO" "$APP_AMD64" "$APP_ARM64" app_digest
+          index "$INIT_REPO" "$INIT_AMD64" "$INIT_ARM64" init_digest
       - name: Helm chart, pinned to both index digests, signed
         id: chart
         env:

@@ -6,7 +6,7 @@ use crate::mock::TcpPolicy;
 use k8s_openapi::api::core::v1::{Container, HTTPGetAction, Pod, Probe, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Label key read on namespaces and pods.
 pub const INJECT_LABEL: &str = "mimic.platform.io/inject";
@@ -28,6 +28,8 @@ pub const DEPLOYMENT_LABEL: &str = "mimic.platform.io/deployment";
 pub const APPLICATION_MARK: &str = "mimic.platform.io/mesh-application";
 /// The receiver mark: the label with the version of the encryption that the sidecar accepts.
 pub const RECEIVER_MARK: &str = "mimic.platform.io/mesh-tls";
+/// The value written to [`RECEIVER_MARK`] by this version of mimic.
+pub const RECEIVER_MARK_VERSION: &str = "1";
 /// Annotation of an injected pod: the probes and the hooks with which the kubelet calls the app
 /// directly.
 pub const PLAIN_PROBES_ANNOTATION: &str = "mimic.platform.io/plain-probes";
@@ -62,6 +64,11 @@ const TRUST_PREFIX: &str = "mimic-trust-";
 const JAVA_TRUST_OPTIONS: &str = "-Djavax.net.ssl.trustStore=/etc/mimic/tls/truststore.p12 -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=mimic";
 /// Namespaces that are never injected, besides the controller's own.
 pub const EXCLUDED_NAMESPACES: [&str; 3] = ["kube-system", "kube-public", "kube-node-lease"];
+
+/// Whether mimic never injects a pod of `namespace`. The mesh ignores its marks (spec §7.13).
+pub fn excluded(namespace: &str, controller_namespace: &str) -> bool {
+    namespace == controller_namespace || EXCLUDED_NAMESPACES.contains(&namespace)
+}
 
 /// Value of the injection label on the pod's namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +153,12 @@ fn has_sidecar(pod: &Pod) -> bool {
     })
 }
 
+/// Whether `name` is an injected trust-bundle init container (`mimic-trust-<n>`).
+fn is_trust_container(name: &str) -> bool {
+    name.strip_prefix(TRUST_PREFIX)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Decides what to do with `pod` created in `namespace`. `workload_exists` tells whether a
 /// `MimicWorkload` of that namespace has `spec.deployment` equal to the given name.
 pub fn decide(
@@ -155,7 +168,7 @@ pub fn decide(
     namespace_mode: NamespaceMode,
     workload_exists: impl Fn(&str) -> bool,
 ) -> Decision {
-    if namespace == controller_namespace || EXCLUDED_NAMESPACES.contains(&namespace) {
+    if excluded(namespace, controller_namespace) {
         return Decision::Untouched(Untouched::ExcludedNamespace);
     }
     let pod_label = pod
@@ -209,11 +222,8 @@ pub fn decide(
     if uid_conflict {
         return skip(SkipReason::UidConflict);
     }
-    let trust_name = |name: &str| {
-        name.strip_prefix(TRUST_PREFIX)
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let reserved = |name: &str| name == INIT_NAME || name == SIDECAR_NAME || trust_name(name);
+    let reserved =
+        |name: &str| name == INIT_NAME || name == SIDECAR_NAME || is_trust_container(name);
     let mounts_conflict = |c: &Container| {
         c.volume_mounts.iter().flatten().any(|m| {
             m.mount_path.trim_end_matches('/') == APP_TRUST_PATH
@@ -226,7 +236,7 @@ pub fn decide(
             .init_containers
             .iter()
             .flatten()
-            .any(|c| c.name == INIT_NAME || trust_name(&c.name))
+            .any(|c| c.name == INIT_NAME || is_trust_container(&c.name))
         || spec
             .volumes
             .iter()
@@ -302,6 +312,8 @@ pub struct TlsWiring {
     pub mock_passthrough: Vec<String>,
     /// The effective TCP policy of the deployment (spec §7, #608).
     pub mock_tcp: TcpPolicy,
+    /// The start value of `MIMIC_MESH_TLS` for injected pods (spec §7.13 "Modes", MTL-35).
+    pub mesh_tls: crate::mesh::tls::TlsMode,
 }
 
 /// Injection patch of `pod`, owned by `deployment`.
@@ -356,6 +368,10 @@ pub fn patch(
     for (name, value) in &cfg.mesh_env {
         sidecar_env.push(json!({"name": name, "value": literal(value)}));
     }
+    if cfg.mesh {
+        sidecar_env
+            .push(json!({"name": "MIMIC_MESH_TLS", "value": literal(tls.mesh_tls.as_str())}));
+    }
     if cfg.load_enabled {
         sidecar_env.push(json!({"name": "MIMIC_LOAD_ENABLED", "value": "1"}));
     }
@@ -376,7 +392,7 @@ pub fn patch(
     if !tls.redact.is_empty() {
         sidecar_env.push(json!({"name": "MIMIC_DISCOVERY_REDACT_NAMES", "value": literal(&tls.redact.join(","))}));
     }
-    let sidecar = json!({
+    let mut sidecar = json!({
         "name": SIDECAR_NAME,
         "image": cfg.sidecar_image,
         "command": ["/usr/local/bin/mimic-sidecar"],
@@ -407,6 +423,12 @@ pub fn patch(
             "seccompProfile": {"type": "RuntimeDefault"},
         },
     });
+    if cfg.mesh {
+        sidecar["readinessProbe"] = json!({
+            "httpGet": {"path": "/readyz/mesh", "port": ADMIN_PORT},
+            "periodSeconds": 2,
+        });
+    }
 
     let spec = pod.spec.as_ref();
     let mut ops = Vec::new();
@@ -454,8 +476,10 @@ pub fn patch(
     let mut annotations = vec![(INJECTED_ANNOTATION, Some(cfg.version.clone()))];
     let mut labels = vec![(DEPLOYMENT_LABEL, label)];
     if cfg.mesh {
-        annotations.extend(mesh_annotations(pod, true));
-        labels.push((RECEIVER_MARK, None));
+        let (mesh_anns, receiver_lbl) = mesh_marks(pod, true);
+        annotations.extend(mesh_anns);
+        annotations.push((PLAIN_PROBES_ANNOTATION, plain_probes(pod)));
+        labels.push(receiver_lbl);
     }
     ops.extend(metadata_patch(pod, &annotations, &labels));
     for (i, c) in spec.iter().flat_map(|s| &s.containers).enumerate() {
@@ -504,8 +528,9 @@ pub fn uninjected_patch(pod: &Pod, skipped: Option<SkipReason>, mesh: bool) -> V
         annotations.push((SKIPPED_ANNOTATION, Some(reason.as_str().to_string())));
     }
     if mesh {
-        annotations.extend(mesh_annotations(pod, has_sidecar(pod)));
-        labels.push((RECEIVER_MARK, None));
+        let (mesh_anns, receiver_lbl) = mesh_marks(pod, has_sidecar(pod));
+        annotations.extend(mesh_anns);
+        labels.push(receiver_lbl);
     }
     metadata_patch(pod, &annotations, &labels)
 }
@@ -521,15 +546,66 @@ pub fn has_mark(pod: &Pod) -> bool {
 /// A key of the metadata, and the value that it must have. `None`: the pod must not have the key.
 type Wanted = (&'static str, Option<String>);
 
-/// The application mark and the annotation that says why there is none. They always agree. A pod
-/// without a sidecar has neither.
-fn mesh_annotations(pod: &Pod, sidecar: bool) -> [Wanted; 2] {
+/// The application mark, `mesh-skipped`, and the receiver mark. They always agree: a pod without
+/// a sidecar or without a valid application name has neither mark.
+fn mesh_marks(pod: &Pod, sidecar: bool) -> ([Wanted; 2], Wanted) {
     let (mark, skipped) = match application_of(pod) {
         _ if !sidecar => (None, None),
         Ok(name) => (name, None),
         Err(InvalidName) => (None, Some(INVALID_APPLICATION.to_string())),
     };
-    [(APPLICATION_MARK, mark), (MESH_SKIPPED_ANNOTATION, skipped)]
+    let receiver = mark.as_ref().map(|_| RECEIVER_MARK_VERSION.to_string());
+    (
+        [(APPLICATION_MARK, mark), (MESH_SKIPPED_ANNOTATION, skipped)],
+        (RECEIVER_MARK, receiver),
+    )
+}
+
+/// Lists unresolved `tcpSocket` probes and `httpGet`/`tcpSocket` lifecycle hooks as sorted
+/// `<container>/<kind>` entries (`mimic.platform.io/plain-probes`, spec §7.13 "Marks", MTL-35).
+pub fn plain_probes(pod: &Pod) -> Option<String> {
+    let spec = pod.spec.as_ref()?;
+    let mut entries = BTreeSet::new();
+    for c in &spec.containers {
+        for (kind, probe) in [
+            ("liveness", c.liveness_probe.as_ref()),
+            ("readiness", c.readiness_probe.as_ref()),
+            ("startup", c.startup_probe.as_ref()),
+        ] {
+            if let Some(tcp) = probe.and_then(|p| p.tcp_socket.as_ref())
+                && resolve(c, &tcp.port).is_none()
+            {
+                entries.insert(format!("{}/{kind}", c.name));
+            }
+        }
+    }
+    let app_inits =
+        spec.init_containers.iter().flatten().filter(|c| {
+            c.name != INIT_NAME && c.name != SIDECAR_NAME && !is_trust_container(&c.name)
+        });
+    for c in spec.containers.iter().chain(app_inits) {
+        if let Some(lifecycle) = c.lifecycle.as_ref() {
+            if lifecycle
+                .post_start
+                .as_ref()
+                .is_some_and(|h| h.http_get.is_some() || h.tcp_socket.is_some())
+            {
+                entries.insert(format!("{}/postStart", c.name));
+            }
+            if lifecycle
+                .pre_stop
+                .as_ref()
+                .is_some_and(|h| h.http_get.is_some() || h.tcp_socket.is_some())
+            {
+                entries.insert(format!("{}/preStop", c.name));
+            }
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries.into_iter().collect::<Vec<_>>().join(","))
+    }
 }
 
 /// The operations that give `pod` these annotations and labels. All the keys of one map are in one
@@ -1124,6 +1200,7 @@ mod tests {
             latency_factor: "1".into(),
             mock_passthrough: Vec::new(),
             mock_tcp: TcpPolicy::Relay,
+            mesh_tls: crate::mesh::tls::TlsMode::Off,
         }
     }
 
@@ -2316,23 +2393,66 @@ mod tests {
         let annotations = doc["metadata"]["annotations"].as_object_mut().unwrap();
         assert_eq!(
             annotations.remove(APPLICATION_MARK),
-            Some(json!("shop-api"))
+            Some(json!("shop-api")),
+            "mesh on adds application mark"
         );
-        assert_eq!(doc, applied(&pod(), &ops(&cfg())).1);
+        let labels = doc["metadata"]["labels"].as_object_mut().unwrap();
+        assert_eq!(
+            labels.remove(RECEIVER_MARK),
+            Some(json!("1")),
+            "mesh on adds receiver mark"
+        );
+        let sidecar = doc["spec"]["initContainers"][1].as_object_mut().unwrap();
+        assert_eq!(
+            sidecar.remove("readinessProbe"),
+            Some(json!({
+                "httpGet": {"path": "/readyz/mesh", "port": ADMIN_PORT},
+                "periodSeconds": 2,
+            })),
+            "mesh on adds /readyz/mesh readinessProbe"
+        );
+        let env = sidecar["env"].as_array_mut().unwrap();
+        let idx = env
+            .iter()
+            .position(|e| e["name"] == "MIMIC_MESH_TLS")
+            .expect("mesh on adds MIMIC_MESH_TLS");
+        assert_eq!(
+            env.remove(idx),
+            json!({"name": "MIMIC_MESH_TLS", "value": "off"}),
+            "MIMIC_MESH_TLS starts at off"
+        );
+        assert_eq!(
+            doc,
+            applied(&pod(), &ops(&cfg())).1,
+            "mesh on makes no other change to the patch"
+        );
     }
 
     #[test]
-    fn mtl_56_the_patch_never_keeps_a_receiver_mark() {
-        // The sidecar does not accept mesh connections yet, so no pod has this mark.
+    fn mtl_56_the_patch_never_keeps_a_wrong_receiver_mark() {
         let mut p = pod();
-        label(&mut p, RECEIVER_MARK, "1");
+        label(&mut p, RECEIVER_MARK, "2");
         let doc = applied(&p, &patch(&p, "shop-api", &mesh_cfg(), &wiring()).unwrap()).1;
         assert_eq!(
             doc["metadata"]["labels"],
             json!({
                 "mimic.platform.io/deployment": "shop-api",
+                "mimic.platform.io/mesh-tls": "1",
                 "pod-template-hash": "5d8f7c9b6",
-            })
+            }),
+            "wrong receiver mark is replaced by 1 for a valid pod"
+        );
+        let mut bad = pod();
+        label(&mut bad, "mimic.platform.io/application", "Pay");
+        label(&mut bad, RECEIVER_MARK, "2");
+        let bad_doc = applied(
+            &bad,
+            &patch(&bad, "shop-api", &mesh_cfg(), &wiring()).unwrap(),
+        )
+        .1;
+        assert!(
+            bad_doc["metadata"]["labels"].get(RECEIVER_MARK).is_none(),
+            "receiver mark is removed for an invalid application"
         );
     }
 
@@ -2364,11 +2484,22 @@ mod tests {
                     .as_array()
                     .unwrap();
                 assert!(env.contains(&json!({"name": "MIMIC_MODE", "value": "mock"})));
-                // The rest of the pod is that of a pod with a valid name.
+                // The rest of the pod is that of a pod with a valid name (except receiver mark).
                 let labels = invalid["metadata"]["labels"].as_object_mut().unwrap();
                 assert_eq!(
                     labels.remove("mimic.platform.io/application"),
-                    Some(json!(value))
+                    Some(json!(value)),
+                    "{value:?} label"
+                );
+                assert!(
+                    labels.get(RECEIVER_MARK).is_none(),
+                    "{value:?} must keep no receiver mark"
+                );
+                let valid_labels = valid["metadata"]["labels"].as_object_mut().unwrap();
+                assert_eq!(
+                    valid_labels.remove(RECEIVER_MARK),
+                    Some(json!("1")),
+                    "valid pod carries receiver mark"
                 );
                 for pod in [&mut valid, &mut invalid] {
                     pod["metadata"]["annotations"] = Value::Null;
@@ -2412,9 +2543,10 @@ mod tests {
     #[test]
     fn mtl_56_inj_02_only_the_marks_of_an_injected_pod_are_corrected() {
         let corrected = |p: &Pod| applied(p, &uninjected_patch(p, None, true));
-        // The mark is right: no operation.
+        // Both marks are right: no operation.
         let mut p = with_sidecar(pod());
         annotate(&mut p, APPLICATION_MARK, "shop-api");
+        label(&mut p, RECEIVER_MARK, "1");
         assert_eq!(corrected(&p).0, json!([]));
         // The application changed after the first call.
         label(&mut p, "mimic.platform.io/application", "pay");
@@ -2426,28 +2558,39 @@ mod tests {
                 "value": "pay",
             }])
         );
-        // An injected pod with no annotation, and with another one, gets its mark.
+        // An injected pod with no annotation, and with another one, gets both marks.
         let mut bare = with_sidecar(pod());
         assert_eq!(
             corrected(&bare).0,
-            json!([{
-                "op": "add",
-                "path": "/metadata/annotations",
-                "value": {"mimic.platform.io/mesh-application": "shop-api"},
-            }])
+            json!([
+                {
+                    "op": "add",
+                    "path": "/metadata/annotations",
+                    "value": {"mimic.platform.io/mesh-application": "shop-api"},
+                },
+                {
+                    "op": "add",
+                    "path": "/metadata/labels/mimic.platform.io~1mesh-tls",
+                    "value": "1",
+                },
+            ])
         );
         annotate(&mut bare, "a", "b");
         assert_eq!(
             corrected(&bare).1["metadata"]["annotations"],
             json!({"a": "b", "mimic.platform.io/mesh-application": "shop-api"})
         );
-        // The receiver mark goes, and the application mark stays.
+        // A wrong receiver mark is corrected to "1", and the application mark stays.
         let mut p = with_sidecar(pod());
         annotate(&mut p, APPLICATION_MARK, "shop-api");
-        label(&mut p, RECEIVER_MARK, "1");
+        label(&mut p, RECEIVER_MARK, "2");
         assert_eq!(
             corrected(&p).0,
-            json!([{"op": "remove", "path": "/metadata/labels/mimic.platform.io~1mesh-tls"}])
+            json!([{
+                "op": "add",
+                "path": "/metadata/labels/mimic.platform.io~1mesh-tls",
+                "value": "1",
+            }])
         );
     }
 
@@ -2477,19 +2620,29 @@ mod tests {
         let mut p = with_sidecar(pod());
         label(&mut p, "mimic.platform.io/application", "Pay");
         annotate(&mut p, APPLICATION_MARK, "shop-api");
+        label(&mut p, RECEIVER_MARK, "1");
         let (ops, doc) = patched(&p);
         assert_eq!(
             doc["metadata"]["annotations"],
             json!({"mimic.platform.io/mesh-skipped": "invalid-application"})
         );
-        assert_eq!(ops.as_array().unwrap().len(), 2);
+        assert!(
+            doc["metadata"]["labels"].get(RECEIVER_MARK).is_none(),
+            "invalid application removes receiver mark"
+        );
+        assert_eq!(ops.as_array().unwrap().len(), 3);
         // The label becomes valid.
         let mut p: Pod = serde_json::from_value(doc).unwrap();
         assert_eq!(patched(&p).0, json!([]));
         label(&mut p, "mimic.platform.io/application", "pay");
+        let (_, valid) = patched(&p);
         assert_eq!(
-            patched(&p).1["metadata"]["annotations"],
+            valid["metadata"]["annotations"],
             json!({"mimic.platform.io/mesh-application": "pay"})
+        );
+        assert_eq!(
+            valid["metadata"]["labels"][RECEIVER_MARK], "1",
+            "valid application restores receiver mark"
         );
     }
 
@@ -2497,15 +2650,22 @@ mod tests {
     fn mtl_56_inj_02_a_skipped_pod_gets_its_reason_and_its_marks_in_one_operation_for_each_map() {
         let reason = Some(SkipReason::Unavailable);
         let skipped = "mimic.platform.io/skipped";
-        // No map: one operation holds the two keys.
+        // No map: one operation holds the two annotations, plus one for the receiver mark label.
         let bare = with_sidecar(pod());
         assert_eq!(
             applied(&bare, &uninjected_patch(&bare, reason, true)).0,
-            json!([{
-                "op": "add",
-                "path": "/metadata/annotations",
-                "value": {(APPLICATION_MARK): "shop-api", (skipped): "unavailable"},
-            }])
+            json!([
+                {
+                    "op": "add",
+                    "path": "/metadata/annotations",
+                    "value": {(APPLICATION_MARK): "shop-api", (skipped): "unavailable"},
+                },
+                {
+                    "op": "add",
+                    "path": "/metadata/labels/mimic.platform.io~1mesh-tls",
+                    "value": "1",
+                },
+            ])
         );
         // With the maps, each key has its operation, and the other keys stay.
         let mut p = pod();
@@ -2531,5 +2691,255 @@ mod tests {
             json!([ops[0]])
         );
         assert_eq!(uninjected_patch(&p, None, false), []);
+    }
+
+    // ---- receiver mark, MIMIC_MESH_TLS, readinessProbe, plain-probes (MTL-35, INJ-03) ----
+
+    #[test]
+    fn mtl_35_inj_03_mesh_on_adds_receiver_mark_env_and_readiness_probe() {
+        use crate::mesh::tls::TlsMode;
+
+        for mode in [TlsMode::Off, TlsMode::Permissive, TlsMode::Strict] {
+            let tls = TlsWiring {
+                mesh_tls: mode,
+                ..wiring()
+            };
+            let (_, doc) = applied(
+                &pod(),
+                &patch(&pod(), "shop-api", &mesh_cfg(), &tls).unwrap(),
+            );
+            let sidecar = &doc["spec"]["initContainers"][1];
+            assert_eq!(sidecar["name"], SIDECAR_NAME, "sidecar init container name");
+            let env = sidecar["env"].as_array().unwrap();
+            assert!(
+                env.contains(&json!({"name": "MIMIC_MESH_TLS", "value": mode.as_str()})),
+                "MIMIC_MESH_TLS must equal {} when mesh is on",
+                mode.as_str()
+            );
+            assert_eq!(
+                sidecar["readinessProbe"],
+                json!({
+                    "httpGet": {"path": "/readyz/mesh", "port": ADMIN_PORT},
+                    "periodSeconds": 2,
+                }),
+                "sidecar readinessProbe for mode {}",
+                mode.as_str()
+            );
+            assert_eq!(
+                sidecar["startupProbe"],
+                json!({
+                    "httpGet": {"path": "/readyz", "port": ADMIN_PORT},
+                    "periodSeconds": 1,
+                    "failureThreshold": 60,
+                }),
+                "sidecar startupProbe must stay unchanged"
+            );
+            assert_eq!(
+                sidecar["livenessProbe"],
+                json!({
+                    "httpGet": {"path": "/healthz", "port": ADMIN_PORT},
+                    "periodSeconds": 10,
+                }),
+                "sidecar livenessProbe must stay unchanged"
+            );
+            assert_eq!(
+                doc["metadata"]["annotations"][APPLICATION_MARK], "shop-api",
+                "receiver mark requires application mark"
+            );
+            assert_eq!(
+                doc["metadata"]["labels"][RECEIVER_MARK], "1",
+                "mesh on must add receiver mark"
+            );
+            let patched: Pod = serde_json::from_value(doc).unwrap();
+            assert_eq!(
+                uninjected_patch(&patched, None, true),
+                vec![],
+                "second call on injected pod must return empty patch"
+            );
+        }
+
+        // Mesh off adds none of these.
+        let tls = TlsWiring {
+            mesh_tls: TlsMode::Strict,
+            ..wiring()
+        };
+        let (_, doc) = applied(&pod(), &patch(&pod(), "shop-api", &cfg(), &tls).unwrap());
+        let sidecar = &doc["spec"]["initContainers"][1];
+        assert!(
+            sidecar.get("readinessProbe").is_none(),
+            "mesh off must add no readinessProbe"
+        );
+        assert!(
+            !sidecar["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "MIMIC_MESH_TLS"),
+            "mesh off must add no MIMIC_MESH_TLS"
+        );
+        assert!(
+            doc["metadata"]["annotations"]
+                .get(APPLICATION_MARK)
+                .is_none(),
+            "mesh off must add no application mark"
+        );
+        assert!(
+            doc["metadata"]["labels"].get(RECEIVER_MARK).is_none(),
+            "mesh off must add no receiver mark"
+        );
+    }
+
+    #[test]
+    fn mtl_35_plain_probes_lists_unresolved_tcp_probe_and_lifecycle_hooks() {
+        use k8s_openapi::api::core::v1::{
+            ExecAction, Lifecycle, LifecycleHandler, TCPSocketAction,
+        };
+
+        // Resolved probes and exec hooks -> annotation absent.
+        let mut clean = pod();
+        {
+            let c = &mut spec(&mut clean).containers[0];
+            c.ports = Some(vec![ContainerPort {
+                name: Some("http".into()),
+                container_port: 8080,
+                ..Default::default()
+            }]);
+            c.readiness_probe = Some(Probe {
+                tcp_socket: Some(TCPSocketAction {
+                    port: IntOrString::String("http".into()),
+                    host: None,
+                }),
+                ..Default::default()
+            });
+            c.lifecycle = Some(Lifecycle {
+                pre_stop: Some(LifecycleHandler {
+                    exec: Some(ExecAction {
+                        command: Some(vec!["true".into()]),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let (_, doc) = applied(
+            &clean,
+            &patch(&clean, "shop-api", &mesh_cfg(), &wiring()).unwrap(),
+        );
+        assert!(
+            doc["metadata"]["annotations"]
+                .get(PLAIN_PROBES_ANNOTATION)
+                .is_none(),
+            "resolved tcpSocket probe and exec hook must not set plain-probes"
+        );
+
+        // Unresolved tcpSocket probe + httpGet postStart + tcpSocket preStop -> sorted list.
+        let mut p = pod();
+        {
+            let c = &mut spec(&mut p).containers[0];
+            c.readiness_probe = Some(Probe {
+                tcp_socket: Some(TCPSocketAction {
+                    port: IntOrString::String("missing".into()),
+                    host: None,
+                }),
+                ..Default::default()
+            });
+            c.lifecycle = Some(Lifecycle {
+                post_start: Some(LifecycleHandler {
+                    http_get: Some(HTTPGetAction {
+                        port: IntOrString::Int(8080),
+                        path: Some("/started".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                pre_stop: Some(LifecycleHandler {
+                    tcp_socket: Some(TCPSocketAction {
+                        port: IntOrString::Int(8080),
+                        host: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let (_, doc) = applied(&p, &patch(&p, "shop-api", &mesh_cfg(), &wiring()).unwrap());
+        assert_eq!(
+            doc["metadata"]["annotations"][PLAIN_PROBES_ANNOTATION],
+            "app/postStart,app/preStop,app/readiness",
+            "plain-probes must list unresolved tcpSocket probe and httpGet/tcpSocket hooks"
+        );
+
+        // Mesh off leaves plain-probes absent.
+        let (_, off) = applied(&p, &patch(&p, "shop-api", &cfg(), &wiring()).unwrap());
+        assert!(
+            off["metadata"]["annotations"]
+                .get(PLAIN_PROBES_ANNOTATION)
+                .is_none(),
+            "mesh off must not set plain-probes"
+        );
+    }
+
+    #[test]
+    fn mtl_35_no_marks_when_mesh_off_skipped_or_invalid_application() {
+        use crate::mesh::tls::TlsMode;
+
+        let tls = TlsWiring {
+            mesh_tls: TlsMode::Permissive,
+            ..wiring()
+        };
+
+        // Skipped pod: removes both marks.
+        let mut skipped = pod();
+        annotate(&mut skipped, APPLICATION_MARK, "shop-api");
+        label(&mut skipped, RECEIVER_MARK, "1");
+        let (_, doc) = applied(
+            &skipped,
+            &uninjected_patch(&skipped, Some(SkipReason::HostNetwork), true),
+        );
+        assert!(
+            doc["metadata"]["annotations"]
+                .get(APPLICATION_MARK)
+                .is_none(),
+            "skipped pod must keep no application mark"
+        );
+        assert!(
+            doc["metadata"]["labels"].get(RECEIVER_MARK).is_none(),
+            "skipped pod must keep no receiver mark"
+        );
+
+        // Invalid application name: sidecar is injected with env and probe, but no mark.
+        for bad in ["Pay", "mimic_load"] {
+            let mut p = pod();
+            label(&mut p, "mimic.platform.io/application", bad);
+            label(&mut p, RECEIVER_MARK, "1");
+            annotate(&mut p, APPLICATION_MARK, "shop-api");
+            let (_, doc) = applied(&p, &patch(&p, "shop-api", &mesh_cfg(), &tls).unwrap());
+            assert_eq!(
+                doc["metadata"]["annotations"][MESH_SKIPPED_ANNOTATION], INVALID_APPLICATION,
+                "invalid application {bad:?} must set mesh-skipped"
+            );
+            assert!(
+                doc["metadata"]["annotations"]
+                    .get(APPLICATION_MARK)
+                    .is_none(),
+                "invalid application {bad:?} must have no application mark"
+            );
+            assert!(
+                doc["metadata"]["labels"].get(RECEIVER_MARK).is_none(),
+                "invalid application {bad:?} must have no receiver mark"
+            );
+            let sidecar = &doc["spec"]["initContainers"][1];
+            assert!(
+                sidecar["env"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"name": "MIMIC_MESH_TLS", "value": "permissive"})),
+                "invalid application {bad:?} sidecar still gets MIMIC_MESH_TLS"
+            );
+            assert_eq!(
+                sidecar["readinessProbe"]["httpGet"]["path"], "/readyz/mesh",
+                "invalid application {bad:?} sidecar still gets /readyz/mesh probe"
+            );
+        }
     }
 }

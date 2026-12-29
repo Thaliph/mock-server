@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ::ring::digest::{SHA256, digest};
 use mimic_core::mesh::identity::{Application, Identity, TrustDomain};
 use mimic_core::mesh::tls::Reason;
 use mimic_core::proxy::tls::Validity;
@@ -34,6 +35,8 @@ pub const MAX_ROOTS: usize = 4;
 pub struct Trust {
     trust_domain: TrustDomain,
     roots: Arc<RootCertStore>,
+    /// The name of each root of the store, in the same order.
+    names: Vec<String>,
     /// The check of the chain of a caller.
     callers: Arc<dyn ClientCertVerifier>,
     algorithms: WebPkiSupportedAlgorithms,
@@ -46,6 +49,7 @@ impl Trust {
         let certificates =
             certificates(roots, MAX_ROOTS).ok_or("the answer does not hold 1 to 4 roots")?;
         let mut store = RootCertStore::empty();
+        let mut names = Vec::new();
         for root in certificates {
             let (_, cert) =
                 X509Certificate::from_der(&root).map_err(|_| "a root does not parse")?;
@@ -55,6 +59,7 @@ impl Trust {
             // An old root can stay beside the new one: alone, it must not stop the renewals. A root
             // that is not valid yet shows a late clock, and the dates of each leaf are checked.
             if now < validity(&cert).not_after {
+                names.push(root_name(&root));
                 store.add(root).map_err(|_| "a root does not parse")?;
             }
         }
@@ -70,6 +75,7 @@ impl Trust {
         Ok(Trust {
             trust_domain,
             roots,
+            names,
             callers,
             algorithms,
         })
@@ -93,23 +99,41 @@ impl Trust {
         expected: &BTreeSet<Application>,
         now: u64,
     ) -> Result<Application, Reason> {
-        ParsedCertificate::try_from(&CertificateDer::from(leaf))
-            .and_then(|cert| {
-                verify_server_cert_signed_by_trust_anchor(
-                    &cert,
-                    &self.roots,
-                    // As for a caller.
-                    &[],
-                    unix(now),
-                    self.algorithms.all,
-                )
-            })
+        self.check_chain(leaf, &self.roots, now)
             .map_err(|e| failure_reason(&e))?;
         let application = self.application(leaf)?;
         if !expected.contains(&application) {
             return Err(Reason::IdentityMismatch);
         }
         Ok(application)
+    }
+
+    fn check_chain(&self, leaf: &[u8], roots: &RootCertStore, now: u64) -> Result<(), Error> {
+        verify_server_cert_signed_by_trust_anchor(
+            &ParsedCertificate::try_from(&CertificateDer::from(leaf))?,
+            roots,
+            // As for a caller.
+            &[],
+            unix(now),
+            self.algorithms.all,
+        )
+    }
+
+    /// The names of the trusted roots, in the order of the answer.
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The name of the root that signed `leaf` (DER). The roots can have one subject, and the key
+    /// identifiers are not checked, so only the signature tells.
+    pub(crate) fn signer(&self, leaf: &[u8], now: u64) -> Option<&str> {
+        let one = |root| RootCertStore { roots: vec![root] };
+        self.roots
+            .roots
+            .iter()
+            .zip(&self.names)
+            .find(|(root, _)| self.check_chain(leaf, &one((*root).clone()), now).is_ok())
+            .map(|(_, name)| name.as_str())
     }
 
     /// The application in `leaf`. A root signed it, it is valid now, and `webpki` found the usage
@@ -143,6 +167,14 @@ impl fmt::Debug for Trust {
             .field("roots", &self.roots.len())
             .finish_non_exhaustive()
     }
+}
+
+/// The name of a root in a log line and a metric: the first 16 hex characters of the SHA-256 of its
+/// DER.
+fn root_name(root: &[u8]) -> String {
+    let digest = digest(&SHA256, root);
+    let start = &digest.as_ref()[..8];
+    start.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn unix(now: u64) -> UnixTime {

@@ -147,6 +147,44 @@ spec:
                       type: integer
                       format: int64
                       default: 0
+                    coverage:
+                      description: Per-pod UID injection and pull coverage from the pod cache (spec §7.4, #966). Absent when mesh mode is disabled.
+                      type: object
+                      properties:
+                        state:
+                          description: Coverage summary state.
+                          type: string
+                          enum: [full, partial, none, unknown]
+                        expected:
+                          description: Non-terminated pods of the Deployment in the pod cache.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        injected:
+                          description: Expected pods carrying mimic.platform.io/injected.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        active:
+                          description: Injected expected pods with a matching fresh pull for the effective mode.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        uninjected:
+                          description: Expected pods missing mimic.platform.io/injected.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        otherMode:
+                          description: Injected expected pods with a matching fresh pull for another mode.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        stale:
+                          description: In-window non-VM :pulls entries that do not match any expected pod.
+                          type: integer
+                          format: int64
+                          minimum: 0
                 mock:
                   description: Active pinned mock asset of the Deployment and whether its bytes are available in Valkey (spec §7.4). Absent when unpinned.
                   type: object

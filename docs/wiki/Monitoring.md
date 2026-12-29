@@ -178,30 +178,36 @@ The Dynatrace Operator also changes your pods when they start. This is how the t
 
 | Value | Default | What it renders |
 |---|---|---|
-| `metrics.serviceMonitor.enabled` | `false` | A ServiceMonitor `<release>-controller` for the controller's admin port (8081). Needs the `monitoring.coreos.com` CRDs. |
-| `metrics.podMonitor.enabled` | `false` | PodMonitors `<release>-sidecar` (the injected pods, port `mimic-admin` 15100) and `<release>-load` (the load generators). |
+| `metrics.serviceMonitor.enabled` | `auto` | A ServiceMonitor `<release>-controller` for the controller's admin port (8081). `auto` renders it only when the `monitoring.coreos.com/v1/ServiceMonitor` CRD exists. |
+| `metrics.podMonitor.enabled` | `auto` | PodMonitors `<release>-sidecar` (the injected pods, port `mimic-admin` 15100), `<release>-load` (the load generators), and `<release>-gateway` (the gateway pods). `auto` renders them only when the `monitoring.coreos.com/v1/PodMonitor` CRD exists. |
 | `valkey.metrics.enabled` | `false` | The Redis exporter next to Valkey (port 9121, a read-only ACL user). Enabling it restarts Valkey once. |
 
-All three are off by default, so the default render is unchanged.
+`metrics.serviceMonitor.enabled` and `metrics.podMonitor.enabled` accept `auto`, `true`, or `false`. Any other value
+fails the render.
 
 The PodMonitors select pods in **every namespace** by default (`metrics.podMonitor.namespaceSelector: {any: true}`),
 since a pod can be injected through a `MimicWorkload` alone. The Prometheus that reads them needs `list` and `watch`
 on `pods` in each namespace with injected pods (a ClusterRole, or a Role per namespace). Without that RBAC the
-namespace has no target and Prometheus logs forbidden errors. To narrow the scrape, set the selector with
-`matchNames` (or `matchLabels`) to the namespaces that run injected pods.
+namespace has no target and Prometheus logs forbidden errors. To narrow the scrape, set
+`metrics.podMonitor.namespaceSelector.any=false` together with `matchNames`: combining `any: true`
+with `matchNames` fails the render, and `matchLabels` is not supported by Prometheus Operator `NamespaceSelector`.
+
+If your Prometheus Operator filters monitors by labels (for example `release: kube-prometheus-stack`), set
+`metrics.serviceMonitor.labels` and `metrics.podMonitor.labels` (and optional `annotations`).
 
 ## The bundled Prometheus and Grafana
 
-For a demo or a dev cluster only. Both are off by default and rendered by the chart's own templates: there is no
-Helm dependency, and nothing is vendored into the chart.
+For demo and dev clusters, both are **on by default** and rendered by the chart's own templates: there is no
+Helm dependency, and nothing is vendored into the chart. To also scrape Valkey metrics:
 
 ```bash
 helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
   --reset-then-reuse-values \
-  --set monitoring.prometheus.enabled=true \
-  --set monitoring.grafana.enabled=true \
   --set valkey.metrics.enabled=true
 ```
+
+To disable the bundled stack (for example when using `values-production.yaml` or your own Prometheus and Grafana),
+set `--set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false`.
 
 - **Prometheus** (`<release>-prometheus`): one replica, 24 h of data in an emptyDir of 1 Gi, with no
   persistent volume. Its scrape jobs are the same targets as the ServiceMonitor and the PodMonitors: the
@@ -261,6 +267,9 @@ minutes later.
 | `mimic_mesh_unscoped_connections_total` | counter, outbound connections whose destination is not a Service port of the view | none |
 | `mimic_mesh_view_pulls_total` | counter | `result` (`ok`, `not_modified`, `older`, `invalid`, `error`) |
 | `mimic_mesh_view_age_seconds`, `mimic_mesh_view_services`, `mimic_mesh_view_endpoints` | gauges | none |
+| `mimic_mesh_certificate_requests_total` | counter, requests of the sidecar for its [certificate](Mesh#what-is-coming) | `result` (`ok`; `error`: no certificate from the controller; `invalid`: the sidecar refused the answer) |
+| `mimic_mesh_certificate_expiry_timestamp_seconds` | gauge, the end of the certificate in Unix seconds, 0 without one | none |
+| `mimic_mesh_trust_root` | gauge, 1 for each root that the sidecar trusts, at most 4 | `root` (the first 16 characters of the SHA-256 of the root) |
 
 | Metric (controller) | Labels |
 |---|---|
@@ -272,6 +281,7 @@ minutes later.
 | `mimic_mesh_view_build_duration_seconds`, `mimic_mesh_watches`, `mimic_mesh_view_truncated_total`, `mimic_mesh_view_cache_bytes` | none |
 | `mimic_mesh_ca_ready` (gauge, 1 while the authority of the mesh can sign certificates; absent with `MIMIC_MESH=off`) | none |
 | `mimic_mesh_ca_expiry_timestamp_seconds` (gauge, the end of the signing root in Unix seconds, 0 while `mimic_mesh_ca_ready` is 0; absent with `MIMIC_MESH=off`) | none |
+| `mimic_mesh_certificates_total` (counter, answers of `POST /v1/mesh/certificate`; absent with `MIMIC_MESH=off`) | `result` (`ok`, `invalid`, `unauthorized`, `forbidden`, `unavailable`, `rate_limited`) |
 
 Mirrors: `rate(mimic_mesh_mirrored_total{result!="sent"}[5m])` by `result` shows copies that were lost; `skipped_body`
 and `skipped_limit` rising are the bounds of [Mesh](Mesh#mirroring) at work, `error` is the mirror Service failing.
@@ -282,9 +292,11 @@ repeat, so a flapping pod shows as a slow rate). `rate(mimic_mesh_requests_total
 requests the breaker refused ([Troubleshooting](Troubleshooting#mesh)).
 
 Faults: `sum by (service, kind) (rate(mimic_mesh_faults_total[1m]))` is what the faults of [Mesh](Mesh#fault-injection)
-inject, per Service; divided by `sum by (service) (rate(mimic_mesh_requests_total[1m]))` it gives the share, close to
-the `percent` of the fault when it matches every request (each sidecar draws on its own). A series that rises outside
-a planned test is a `MimicConfig` with `faults` left behind. Injected aborts are also in
+inject, per Service. To compute the share per Service and fault kind (close to the `percent` of the fault when it
+matches every request; each sidecar draws on its own), match on `service` with `group_left` because the two vectors
+have different label sets:
+`sum by (service, kind) (rate(mimic_mesh_faults_total[1m])) / on(service) group_left sum by (service) (rate(mimic_mesh_requests_total[1m]))`.
+A series that rises outside a planned test is a `MimicConfig` with `faults` left behind. Injected aborts are also in
 `mimic_mesh_requests_total{reason="fault-injected"}`.
 
 A retry rate to watch: `rate(mimic_mesh_retries_total[5m])` by `reason`; `mimic_mesh_retries_skipped_total`
@@ -407,6 +419,52 @@ The `mimic-mock-load` dashboard has, in its *Load (sidecar)* row, the panel "Adm
 (`sum by (result) (rate(mimic_admission_requests_total[…]))`): a load test above the contract shows its
 refusals there, next to "Load requests received by result" (`mimic_load_inbound_total`, where they are
 `refused_admission`). A pod without a contract shows no admission data.
+
+### Connect your own Prometheus and Grafana
+
+Use your own Prometheus and Grafana instead of the bundled stack for long retention or production use.
+
+**On Kubernetes** (for example, `kube-prometheus-stack` or your own Prometheus Operator and Grafana):
+
+```bash
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
+  --reset-then-reuse-values \
+  --set monitoring.prometheus.enabled=false \
+  --set monitoring.grafana.enabled=false \
+  --set metrics.serviceMonitor.enabled=true \
+  --set metrics.serviceMonitor.labels.release=kube-prometheus-stack \
+  --set metrics.podMonitor.enabled=true \
+  --set metrics.podMonitor.labels.release=kube-prometheus-stack \
+  --set 'networkPolicy.metricsNamespaceSelector.matchLabels.kubernetes\.io/metadata\.name=monitoring' \
+  --set valkey.metrics.enabled=true \
+  --set monitoring.dashboards.enabled=true \
+  --set monitoring.dashboards.annotations.grafana_folder=Mimic
+```
+
+- Set `metrics.serviceMonitor.labels` and `metrics.podMonitor.labels` to match your Prometheus Operator's
+  `serviceMonitorSelector` / `podMonitorSelector` (for example `release: kube-prometheus-stack`).
+- To keep bundled Grafana with an external Prometheus, set `monitoring.grafana.datasourceUrl` and
+  `monitoring.grafana.datasourceEgress`; disabling `monitoring.prometheus.enabled` without `datasourceUrl` fails
+  the render.
+- To restrict `PodMonitor` scraping to specific namespaces, set `metrics.podMonitor.namespaceSelector.any=false`
+  together with `matchNames` (`matchLabels` is not supported by Prometheus Operator `NamespaceSelector`).
+- Set your Grafana dashboard sidecar to watch ConfigMaps with the label `grafana_dashboard: "1"` in the
+  `mimic-system` namespace. You can also import the JSON files from `deploy/helm/mimic/dashboards/` directly in
+  the Grafana UI.
+- Give your Prometheus RBAC permissions to `list` and `watch` `pods` in the namespaces that `PodMonitor`
+  selects (all namespaces by default).
+- Set `networkPolicy.metricsNamespaceSelector` to match your Prometheus namespace so NetworkPolicies allow TCP
+  port `8081` on the controller, port `9121` on the Valkey exporter, and port `15100` on injected pods, load
+  generators, and gateway pods.
+- Verify discovery in Prometheus `/targets`: confirm `mimic-controller`, `mimic-sidecar`, `mimic-load`,
+  `mimic-gateway`, and `mimic-valkey` (when `valkey.metrics.enabled=true`) are `UP`.
+
+**Outside Kubernetes (standalone Grafana, Docker Compose, or VM):**
+
+- Import the five JSON files from `deploy/helm/mimic/dashboards/` in your Grafana instance and select your
+  Prometheus datasource.
+- Scrape `/metrics` on controller port `8081` and sidecar port `15100`. On a VM, `127.0.0.1:15100/metrics`
+  listens on loopback only, so scrape it with a local Prometheus or metrics agent on the VM.
 
 ## Network and an external datasource
 

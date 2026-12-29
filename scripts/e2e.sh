@@ -201,7 +201,7 @@ cleanup() {
     fi
   fi
   if [[ -n ${MTL_36_CLEANUP:-} ]]; then
-    kubectl delete namespace mtl-36 mtl-36-on --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    kubectl delete namespace mtl-36 mtl-36-on mtl-59 --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${HA_08_CLEANUP:-} ]]; then
     kubectl delete namespace ha-08 --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -738,8 +738,13 @@ def create():
             if response.status != 201:
                 kinds.append("error")
             else:
-                seen = "mimic.platform.io/skipped" in pod["metadata"].get("annotations", {})
-                kinds.append("seen" if seen else "missed")
+                skipped = pod["metadata"].get("annotations", {}).get("mimic.platform.io/skipped")
+                if skipped is None:
+                    kinds.append("missed")
+                elif skipped == "unavailable":
+                    kinds.append("unavailable")
+                else:
+                    kinds.append("seen")
         except (OSError, http.client.HTTPException, ValueError):
             kinds.append("error")
             conn.close()
@@ -752,7 +757,7 @@ while not stopping:
     time.sleep(0.2)
 for thread in threads:
     thread.join()
-print(kinds.count("seen"), kinds.count("missed"), kinds.count("error"))
+print(kinds.count("seen"), kinds.count("unavailable"), kinds.count("missed"), kinds.count("error"))
 PY
 ha_15_loop=$!
 PIDS+=("$ha_15_loop")
@@ -772,11 +777,13 @@ wait_controller_pods 2
 kill "$ha_15_loop"
 wait "$ha_15_loop" || fail "ha_15: the loop of pod creations failed"
 kill "$ha_15_proxy"
-read -r ha_15_seen ha_15_missed ha_15_errors <"$WORK/ha15.counts" || fail "ha_15: no counts from the loop"
-(( ha_15_missed == 0 && ha_15_seen >= 100 )) \
-  || fail "ha_15: of the pod creations during the restarts and the upgrade, $ha_15_missed had no webhook answer ($ha_15_seen had one, $ha_15_errors failed)"
+read -r ha_15_seen ha_15_unavailable ha_15_missed ha_15_errors <"$WORK/ha15.counts" || fail "ha_15: no counts from the loop"
+if (( ha_15_missed != 0 || ha_15_seen < 100 )); then
+  kubectl -n kube-system logs -l component=kube-apiserver --tail=500 2>/dev/null | grep 'failing open' || true
+  fail "ha_15: of the pod creations during the restarts and the upgrade, $ha_15_missed had no webhook answer ($ha_15_seen answered, $ha_15_unavailable skipped unavailable, $ha_15_errors failed)"
+fi
 kubectl delete namespace inj-11 --wait=false >/dev/null
-echo "ha_15: the webhook answered each of $ha_15_seen pod creations during two restarts and an upgrade ($ha_15_errors failed)"
+echo "ha_15: the webhook answered each of $ha_15_seen pod creations during two restarts and an upgrade ($ha_15_unavailable unavailable, $ha_15_errors failed)"
 for pod in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o name); do
   [[ $(serving_fp "$pod") == "$tls_fp" ]] || fail "inj_11: $pod serves another certificate after the upgrade"
 done
@@ -1797,10 +1804,41 @@ echo "ha_08: meshed and plain pods called each other in both directions; $((SECO
 
 }
 
+# mtl_59_identities: each application has its own identity, also when all the pods use the service account `default`.
+mtl_59_identities() {
+  local d p want mode
+  ns_fresh mtl-59 mimic.platform.io/inject=enabled
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $d}
+spec:
+  selector: {matchLabels: {app: $d}}
+  template:
+    metadata: {labels: {app: $d$([[ $d != pay-canary ]] || printf ', %s' "$MTL_36_KEY/application: pay")}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+YAML
+  done
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 rollout status "deployment/$d" --timeout=3m >/dev/null || fail "mtl_59: $d is not ready"
+    p=$(live_pods mtl-59 app=$d)
+    want="spiffe://cluster.local/ns/mtl-59/app/${d%-canary}"
+    tls_line mtl-59 "$p" ".message == \"mesh certificate loaded\" and .identity == \"$want\"" || fail "mtl_59: the pod of $d has no certificate of $want"
+    # The mode is off: no pod waits for its certificate.
+    mode=$(sidecar_get mtl-59 "$p" /readyz/mesh) && [[ $mode == ready ]] || fail "mtl_59: /readyz/mesh of $d answers: $mode"
+  done
+  [[ $(kubectl -n mtl-59 get serviceaccounts -o jsonpath='{.items[*].metadata.name}') == default ]] || fail "mtl_59: mimic changed the service accounts"
+  kubectl delete namespace mtl-59 --wait=false >/dev/null
+  echo "mtl_59: three Deployments with one service account have the identities of two applications"
+}
+
 sec_mesh_marks() {
 # --- Marks of the mesh (spec §7.13 "Marks", §12.55 MTL-36, MTL-59) -------------------------------------------------------
-# No encryption is delivered: the policy refuses the receiver mark on each pod. The functions of scripts/e2e/mesh_marks.sh send
-# server dry-runs; this section adds the operations of the scheduler, the kubelet and the controllers of Kubernetes.
+# The policy admits mimic.platform.io/mesh-tls: "1" only alongside a valid application mark and mimic-sidecar. The functions of
+# scripts/e2e/mesh_marks.sh send server dry-runs; this section adds the operations of the scheduler, the kubelet and the controllers of Kubernetes.
 log "mtl_36: the policy $RELEASE-mesh-marks keeps the application of each pod, and stops no usual operation on a pod"
 local mtl_36_start=$SECONDS p answer mark="$MTL_36_KEY/mesh-application"
 MTL_36_CLEANUP=1
@@ -1824,7 +1862,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: marked
-  labels: {$MTL_36_KEY/application: cart}
+  labels: {$MTL_36_KEY/application: cart, $MTL_36_KEY/mesh-tls: "1"}
   annotations: {$mark: cart}
 spec:
   terminationGracePeriodSeconds: 1
@@ -1873,7 +1911,7 @@ for p in marked plain; do
 done
 
 # The ReplicaSet of a Deployment `cart`, and one of a Deployment `wrong` with a label that is not valid and the mode mock (MTL-59:
-# a wrong label never makes a call real). The certificates of MTL-59 come with a later step.
+# a wrong label never makes a call real).
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: mimic.platform.io/v1alpha1
 kind: MimicWorkload
@@ -1915,11 +1953,15 @@ try:
 except urllib.error.HTTPError as error:
     print(error.code)') || fail "mtl_59: the call of the pod with a wrong label got no answer"
 [[ $answer == 599 ]] || fail "mtl_59: a call of the pod with a wrong label is not mocked: $answer"
+tls_line mtl-36-on "$p" '.message == "mesh certificate request failed" and .error == "status 403 Forbidden"' \
+  || fail "mtl_59: the pod with a wrong label was not refused a certificate"
+[[ $(tls_count mtl-36-on "$p" '.message == "mesh certificate loaded"') == 0 ]] || fail "mtl_59: the pod with a wrong label has a certificate"
+mtl_59_identities
 
 # The ReplicaSet controller releases a pod whose labels do not match, and the garbage collector removes the owner of an orphan.
 p=$(live_pods mtl-36-on app=cart)
-[[ $(mtl_36_of "$p") == '["cart",null,null,"cart-5d9c"]' ]] || fail "mtl_36: the pod of cart has other marks: $(mtl_36_of "$p")"
-mtl_36_orphan() { [[ $(mtl_36_of "$1") == '["cart",null,null,null]' ]]; }
+[[ $(mtl_36_of "$p") == '["cart",null,"1","cart-5d9c"]' ]] || fail "mtl_36: the pod of cart has other marks: $(mtl_36_of "$p")"
+mtl_36_orphan() { [[ $(mtl_36_of "$1") == '["cart",null,"1",null]' ]]; }
 mtl_36_call admitted "a change of a label that the ReplicaSet selects" -n mtl-36-on label pod "$p" app=released --overwrite
 wait_for 60 mtl_36_orphan "$p" || fail "mtl_36: the released pod keeps its owner or lost its mark: $(mtl_36_of "$p")"
 mtl_36_second() { [[ -n $(live_pods mtl-36-on app=cart) ]]; }
@@ -3530,13 +3572,13 @@ jq -e --arg a "$egr_authority" '([.rows[] | select(.[0] == "inbound")] | length 
 browse map /ui/map --wait 'external hosts'
 jq -e '([.links[] | select(.href == "/ui/workloads/egr-19/front" and .text == "egr-19/front")] | length) == 1
   and ([.links[] | select(.href == "/ui/workloads/disc-22/users" and .text == "disc-22/users")] | length) == 1
-  and ([.links[] | select(.href == "/ui/endpoints?deployment=egr-19%2Ffront" and (.text | test("^[0-9]+ calls")))] | length) >= 1' \
+  and ([.links[] | select((.href | startswith("/ui/endpoints?deployment=egr-19%2Ffront&authority=")) and (.text | test("^[0-9]+ calls")))] | length) >= 1' \
   "$WORK/browse-map.json" >/dev/null \
   || fail "exp_25: the Map tab does not draw the edge from egr-19/front to disc-22/users: $(jq -c '.links' "$WORK/browse-map.json")"
 curl -fs --max-time 10 localhost:18082/v1/map > "$WORK/map.json" || fail "exp_25: cannot read /v1/map"
-jq -e '[.edges[] | select(.from == "dep:egr-19/front" and .to == "dep:disc-22/users" and .exchanges > 0)] | length == 1' \
+jq -e '[.edges[] | select(.from == "dep:egr-19/front" and .to == "svc:disc-22/users" and .exchanges > 0)] | length == 1' \
   "$WORK/map.json" >/dev/null \
-  || fail "exp_25: /v1/map has no edge from egr-19/front to disc-22/users: $(jq -c '.edges' "$WORK/map.json")"
+  || fail "exp_25: /v1/map has no edge from egr-19/front to svc:disc-22/users: $(jq -c '.edges' "$WORK/map.json")"
 browse outbound "$egr_href" --wait '/users/{users_id}' --expand
 jq -e '(.methods | map(ascii_upcase) | unique) == ["GET", "PUT"]' "$WORK/browse-outbound.json" >/dev/null \
   || fail "shr_20: the outbound document page lists the operations $(jq -c .methods "$WORK/browse-outbound.json")"
@@ -4791,13 +4833,15 @@ for sa in $RELEASE-prometheus $RELEASE-grafana; do
 done
 echo "mon_21: Prometheus targets up, Grafana healthy and provisioned, the dashboard listed, no password in a log"
 
-# Back to the defaults: the later sections see the chart without the bundled monitoring.
+# Disable bundled monitoring for the remaining sections.
 kubectl delete namespace $mon21_ns --wait=false >/dev/null
 kubectl -n "$NS" delete pod mon21-client mon21-prom --wait=false >/dev/null
 kubectl -n "$NS" delete configmap mon21-dashboard mon21-dashboard-off --ignore-not-found >/dev/null
-install || fail "mon_21: helm upgrade back to the defaults"
+install --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false \
+  || fail "mon_21: helm upgrade with monitoring disabled"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
-if kubectl -n "$NS" get deploy $RELEASE-grafana >/dev/null 2>&1; then fail "mon_21: Grafana is still rendered with the defaults"; fi
+if kubectl -n "$NS" get deploy $RELEASE-grafana >/dev/null 2>&1; then fail "mon_21: Grafana is still rendered with monitoring disabled"; fi
+if kubectl -n "$NS" get deploy $RELEASE-prometheus >/dev/null 2>&1; then fail "mon_21: Prometheus is still rendered with monitoring disabled"; fi
 
 # --- Mode none (M0, spec §3, §12.20 NON-08) -----------------------------------------------------------------------
 # users (2 pods) in non-08, injected by label with no MimicWorkload: mode none, proxied, nothing recorded. A
@@ -6815,16 +6859,16 @@ rty_22_bmesh=$(kubectl -n rty-22 get pods -l app=b-mesh -o jsonpath='{.items[0].
 rty_22_boff=$(kubectl -n rty-22 get pods -l app=b-off -o jsonpath='{.items[0].metadata.name}')
 rty_22_coff_addrs=$(kubectl -n rty-22 get pods -l app=c-off -o jsonpath='{range .items[*]}{.status.podIP}:8080 {end}')
 [[ $(wc -w <<<"$rty_22_coff_addrs") == 2 ]] || fail "rty_22: c-off does not have 2 pod IPs"
-# The sidecars of A and of b-mesh hold a view of the 6 endpoints of the namespace; the one of b-off holds a view with no
-# service (mesh false), after at least one pull.
+# The sidecars of A, b-mesh and b-off hold a view of the 6 endpoints of the namespace (under format 2, spec §7.13 /
+# MTL-38, a mesh: false view keeps services for mTLS while routing and header stripping are disabled), after at least one pull.
 rty_22_views() {
   [[ $(rty_metric rty-22 "$rty_22_a" mimic_mesh_view_endpoints) == 6 ]] || return 1
   [[ $(rty_metric rty-22 "$rty_22_bmesh" mimic_mesh_view_endpoints) == 6 ]] || return 1
-  [[ $(rty_metric rty-22 "$rty_22_boff" mimic_mesh_view_services) == 0 ]] || return 1
+  [[ $(rty_metric rty-22 "$rty_22_boff" mimic_mesh_view_endpoints) == 6 ]] || return 1
   (( $(rty_metric_sum rty-22 "$rty_22_boff" mimic_mesh_view_pulls_total 'result="ok"' | cut -d. -f1) >= 1 ))
 }
 for _ in $(seq 90); do rty_22_views && break; sleep 1; done
-rty_22_views || fail "rty_22: the sidecars do not hold the expected views (A and b-mesh 6 endpoints, b-off none)"
+rty_22_views || fail "rty_22: the sidecars do not hold the expected views (A, b-mesh and b-off 6 endpoints, b-off pulled once)"
 cat > "$WORK/rty22-client.py" <<'PY'
 import http.client
 import sys

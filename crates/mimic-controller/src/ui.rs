@@ -825,7 +825,8 @@ async fn loadtest(
     Ok(Json(Value::Object(map)))
 }
 
-/// What the Map tab reads of one deployment: the exchanges and 5xx it sent to each authority.
+/// What the Map tab reads of one deployment: the exchanges and errors (5xx or non-zero gRPC
+/// status) it sent to each authority.
 fn calls_of(report: &Report) -> Vec<MapCall> {
     let mut sums: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for endpoint in report.endpoints() {
@@ -833,31 +834,52 @@ fn calls_of(report: &Report) -> Vec<MapCall> {
         else {
             continue;
         };
+        let ep_exchanges = endpoint
+            .stats
+            .statuses
+            .values()
+            .fold(0u64, |acc, n| acc.saturating_add(*n));
+        let http_5xx = endpoint
+            .stats
+            .statuses
+            .iter()
+            .filter(|(status, _)| **status >= 500)
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
+        let grpc_err = endpoint
+            .stats
+            .grpc_statuses
+            .iter()
+            .filter(|(code, _)| **code != 0)
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
         let sum = sums.entry(authority).or_default();
-        for (status, count) in endpoint.stats.statuses.iter() {
-            sum.0 = sum.0.saturating_add(*count);
-            if *status >= 500 {
-                sum.1 = sum.1.saturating_add(*count);
-            }
-        }
+        sum.0 = sum.0.saturating_add(ep_exchanges);
+        sum.1 = sum
+            .1
+            .saturating_add(http_5xx.saturating_add(grpc_err).min(ep_exchanges));
     }
     sums.into_iter()
         .map(|(authority, (exchanges, errors))| MapCall {
             authority: authority.to_string(),
             exchanges,
             errors,
+            dsts: report
+                .outbound_dsts(authority)
+                .into_iter()
+                .map(String::from)
+                .collect(),
         })
         .collect()
 }
 
 /// One deployment with its calls: its `:outbound` half read and parsed under the render limit.
-/// A deployment without that half, or whose stored data does not read, is a node with no call.
+/// A missing outbound half is marked `Empty`; an unreadable report is marked `Unreadable`.
 async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> {
     let (namespace, deployment) = (&summary.namespace, &summary.deployment);
     let mut source = MapSource {
         namespace: namespace.clone(),
         deployment: deployment.clone(),
         calls: Vec::new(),
+        status: mimic_core::ui::map::ReportStatus::Empty,
     };
     let stored = match ui
         .store
@@ -866,6 +888,16 @@ async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> 
     {
         Ok(stored) => stored,
         Err(ReadError::Unavailable) => return Err(ReadError::Unavailable),
+        Err(ReadError::NotFound) => {
+            tracing::warn!(
+                namespace = namespace.as_str(),
+                deployment = deployment.as_str(),
+                error = ?ReadError::NotFound,
+                "stored outbound calls not read"
+            );
+            source.status = mimic_core::ui::map::ReportStatus::Empty;
+            return Ok(source);
+        }
         Err(e) => {
             tracing::warn!(
                 namespace = namespace.as_str(),
@@ -873,6 +905,7 @@ async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> 
                 error = ?e,
                 "stored outbound calls not read"
             );
+            source.status = mimic_core::ui::map::ReportStatus::Unreadable;
             return Ok(source);
         }
     };
@@ -888,12 +921,22 @@ async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> 
     })
     .await;
     match parsed {
-        Ok(Some(calls)) => source.calls = calls,
-        Ok(None) => tracing::error!(
-            namespace = namespace.as_str(),
-            deployment = deployment.as_str(),
-            "stored report unreadable"
-        ),
+        Ok(Some(calls)) => {
+            source.status = if calls.is_empty() {
+                mimic_core::ui::map::ReportStatus::Empty
+            } else {
+                mimic_core::ui::map::ReportStatus::Ok
+            };
+            source.calls = calls;
+        }
+        Ok(None) => {
+            tracing::error!(
+                namespace = namespace.as_str(),
+                deployment = deployment.as_str(),
+                "stored report unreadable"
+            );
+            source.status = mimic_core::ui::map::ReportStatus::Unreadable;
+        }
         Err(_) => return Err(ReadError::Unreadable),
     }
     Ok(source)
@@ -952,13 +995,15 @@ async fn map(
         .acquire_owned()
         .await
         .map_err(|_| ReadError::Unreadable)?;
+    let unreadable_meta = usize::try_from(skipped).unwrap_or(usize::MAX);
     let body = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let map = mimic_core::ui::map::build_with_unread(
+        let map = mimic_core::ui::map::build_with_diagnostics(
             &sources,
             published.as_deref().map(|p| &p.snapshot),
             &limits,
             unread,
+            unreadable_meta,
         );
         if svg { map.to_svg() } else { map.to_json() }
     })

@@ -1,0 +1,20 @@
+# The entry of the shop (#844): one Gateway in the namespace edge and one HTTPRoute, the same objects for every
+# configuration. scripts/bench-mesh.sh replaces __CLASS__ and __PORT__, and creates the namespace.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: shop
+  namespace: edge
+  annotations: {networking.istio.io/service-type: NodePort, mimic.platform.io/replicas: "1"}
+spec:
+  gatewayClassName: __CLASS__
+  listeners:
+    - {name: http, protocol: HTTP, port: __PORT__, allowedRoutes: {namespaces: {from: All}}}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: frontend, namespace: boutique}
+spec:
+  parentRefs: [{name: shop, namespace: edge}]
+  rules:
+    - backendRefs: [{name: frontend, port: 80}]
