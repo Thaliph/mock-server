@@ -45,27 +45,40 @@ spec:
               type: object
               properties:
                 conditions:
+                  description: >-
+                    `Accepted` (reasons Accepted, Conflicted, TargetNotFound, Invalid) and `ResolvedRefs` (reasons
+                    ResolvedRefs, RefNotPermitted), spec §7. A list map by type, with the fields of a Kubernetes
+                    metav1.Condition.
                   type: array
                   maxItems: 8
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
                   items:
                     type: object
-                    required: [type, status]
+                    required: [type, status, lastTransitionTime, reason, message]
                     properties:
                       type:
                         type: string
-                        enum: [Accepted, ResolvedRefs]
+                        maxLength: 316
+                        pattern: '^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$'
                       status:
                         type: string
                         enum: ["True", "False", Unknown]
-                      reason:
-                        description: "Accepted: Accepted, Conflicted, TargetNotFound, Invalid. ResolvedRefs: ResolvedRefs, RefNotPermitted."
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      lastTransitionTime:
                         type: string
-                        maxLength: 64
+                        format: date-time
+                      reason:
+                        type: string
+                        minLength: 1
+                        maxLength: 1024
+                        pattern: '^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$'
                       message:
                         type: string
-                        maxLength: 1024
-                      observedGeneration: {type: integer, format: int64}
-                      lastTransitionTime: {type: string, format: date-time}
+                        maxLength: 32768
             spec:
               type: object
               required: [targetRefs]

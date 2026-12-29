@@ -594,6 +594,27 @@ pub fn route(object: &DynamicObject) -> Option<(Key, Route)> {
     Some((key, route))
 }
 
+/// What the cluster holds of the status of a `MimicConfig`: the `resourceVersion` it was read at,
+/// the generation the conditions can be compared with, and `status.conditions` (CRV-03).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigObserved {
+    pub generation: i64,
+    pub resource_version: String,
+    pub conditions: Vec<Value>,
+}
+
+/// A config and what the cluster holds of its status, from the one object, as for a route.
+pub fn config_and_status(object: &DynamicObject) -> Option<(Key, (Config, ConfigObserved))> {
+    let (key, config) = config(object)?;
+    let status = object.data.get("status").unwrap_or(&Value::Null);
+    let observed = ConfigObserved {
+        generation: config.generation,
+        resource_version: object.metadata.resource_version.clone().unwrap_or_default(),
+        conditions: list(status, "conditions").to_vec(),
+    };
+    Some((key, (config, observed)))
+}
+
 /// What the cluster holds of the status of an `HTTPRoute`: the `resourceVersion` the next patch
 /// is conditioned on, the generation the entries can be compared with, and `status.parents`.
 #[derive(Debug, Clone, PartialEq)]

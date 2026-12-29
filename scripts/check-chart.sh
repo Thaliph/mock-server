@@ -1690,3 +1690,14 @@ for crd in mimicworkloads mimicconfigs mimicloadtests; do
     || fail "crv_01: the check accepts a different description in one version of $crd"
 done
 echo "crv_01: the 3 CRDs list v1alpha1 (served, stored) and v1 (listed only) with one schema"
+
+# CRV-03 (#930): the conditions of MimicConfig have the schema of the conditions of MimicWorkload, descriptions aside.
+crv_conditions() { # crv_conditions <crd>: the schema of status.conditions in the default render, without the descriptions
+  CRD="$1.mimic.platform.io" yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .metadata.name == strenv(CRD))
+    | .spec.versions[0].schema.openAPIV3Schema.properties.status.properties.conditions' "$tmp/default.yaml" \
+    | jq -cS 'del(.. | .description?)'
+}
+[[ $(crv_conditions mimicworkloads) == '{"items":{'* ]] || fail "crv_03: the MimicWorkload CRD has no status.conditions"
+[[ $(crv_conditions mimicconfigs) == "$(crv_conditions mimicworkloads)" ]] \
+  || fail "crv_03: status.conditions of MimicConfig and of MimicWorkload have different schemas"
+echo "crv_03: status.conditions of MimicConfig has the schema of MimicWorkload"

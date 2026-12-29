@@ -1947,7 +1947,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   (WARN `mesh view truncated`, with the first 16 Services left out by name). The controller writes
   `status.conditions` of every `MimicConfig` (§7, `Accepted`, `ResolvedRefs` with
   `RefNotPermitted` for a destination without a `ReferenceGrant`) by server-side apply on the
-  status subresource, field manager `mimic-mesh`, when they differ from what it last applied (both replicas apply the same body, which changes nothing in the cluster: accepted; from §7.16, the times follow §7.4 "Mode applied"). From M3 it also writes the `status.parents[]` entries of HTTPRoutes with a Service parent, by a merge patch with a `resourceVersion` precondition, not by server-side apply (§7.9 "Routes": the list is atomic and shared with other controllers). The ClusterRole reads Deployments whole, as RBAC cannot restrict a read to metadata; the controller asks for metadata only (accepted).
+  status subresource, field manager `mimic-mesh`, when they differ from the conditions of the cluster (both replicas do it; the times and the writes follow §7.4 "Mode applied", §7.16). From M3 it also writes the `status.parents[]` entries of HTTPRoutes with a Service parent, by a merge patch with a `resourceVersion` precondition, not by server-side apply (§7.9 "Routes": the list is atomic and shared with other controllers). The ClusterRole reads Deployments whole, as RBAC cannot restrict a read to metadata; the controller asks for metadata only (accepted).
 - `GET /v1/gateways/<gateway>/view?format=1` (M6, #457): the gateway view of §7.10 for the
   Gateway `<gateway>` of the caller's namespace. It has no body. It uses the admission,
   authentication, long-poll, pacing, gzip and watch budgets of the mesh endpoint above. The
@@ -7649,8 +7649,8 @@ namespace thus also reaches the callers of the other namespaces. The release not
 This section is the contract of the version `v1` of the custom resources, and of the move from `v1alpha1`. The design, the
 review of each field and the test results are in `docs/design/stable-resources.md`. The criteria are §12.61 (`CRV`).
 
-**Status.** Specified on 2026-12-25. CRV-01 and CRV-02 are delivered: each CRD lists `v1`, which is not served yet, and the durations of
-`MimicConfig` accept `h`, `m` and `s`. The text "from §7.16" in another section marks a rule that this
+**Status.** Specified on 2026-12-25. CRV-01 to CRV-03 are delivered: each CRD lists `v1`, which is not served yet, and the changes 1
+and 2 of "Changes before the freeze" are made. The text "from §7.16" in another section marks a rule that this
 section changes.
 
 **Terms.** A *resource* is one of the kinds `MimicWorkload`, `MimicConfig`, `MimicLoadTest`, and the resource of the access rules
