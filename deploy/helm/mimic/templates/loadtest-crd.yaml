@@ -20,9 +20,11 @@ spec:
     plural: mimicloadtests
     singular: mimicloadtest
   versions:
-    - name: v1alpha1
-      served: true
-      storage: true
+    # One schema for the two versions; v1 is listed and not served yet (spec §7.16, step Prepare).
+    {{- range $version := list "v1alpha1" "v1" }}
+    - name: {{ $version }}
+      served: {{ eq $version "v1alpha1" }}
+      storage: {{ eq $version "v1alpha1" }}
       subresources:
         status: {}
       additionalPrinterColumns:
@@ -234,4 +236,5 @@ spec:
                   description: Ends the run with reason Stopped; the results stay. May only go from false to true.
                   type: boolean
                   default: false
+    {{- end }}
 {{- end }}

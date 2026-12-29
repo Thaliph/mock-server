@@ -19,9 +19,11 @@ spec:
     plural: mimicconfigs
     singular: mimicconfig
   versions:
-    - name: v1alpha1
-      served: true
-      storage: true
+    # One schema for the two versions; v1 is listed and not served yet (spec §7.16, step Prepare).
+    {{- range $version := list "v1alpha1" "v1" }}
+    - name: {{ $version }}
+      served: {{ eq $version "v1alpha1" }}
+      storage: {{ eq $version "v1alpha1" }}
       subresources:
         status: {}
       additionalPrinterColumns:
@@ -347,3 +349,4 @@ spec:
                   message: "faults fit a Service target only"
                 - rule: "!has(self.admission) || self.targetRefs.exists(t, t.kind == 'Deployment')"
                   message: "admission fits a Deployment target only"
+    {{- end }}

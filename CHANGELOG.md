@@ -16,6 +16,9 @@ All notable changes to mimic are documented in this file. The format follows
 - **VM diagnostic checklist and recovery runbooks (#994).** [Virtual machines](docs/wiki/VM.md) now includes a
   five-step diagnostic checklist (units/UID/sockets, `nftables` redirect rules, CA trust, controller/credential checks,
   and canary traffic) and recovery runbooks for VM reboots, token/CA/seed rotation, and controller loss.
+- **Custom resources (#930).** The CRDs now list the version `mimic.platform.io/v1` beside `v1alpha1`. **The API server does
+  not serve `v1` yet:** continue to write `v1alpha1`. This first step makes it safe to go back from a later release that
+  serves `v1`.
 - **Receiver of the mesh (step 7).** The inbound side of the sidecar now recognises mesh TLS 1.3 connections with ALPN
   `mimic-mesh/1`, checks the caller certificate and negotiated ALPN, logs `mesh_tls: true` and `peer` on access lines,
   treats a missing `close_notify` as a reset, and serves `503` `connect-failed` inside the encrypted stream when the

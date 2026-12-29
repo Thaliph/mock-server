@@ -1666,3 +1666,26 @@ jq -e '."x-kubernetes-validations"[0].rule | contains("self.thresholds")' <<<"$l
 echo "ldt_21: MimicLoadTest spec.thresholds schema and immutability rule match spec"
 
 echo "chart checks passed"
+
+# CRV-01 (#930): each CRD of mimic lists v1alpha1 (served, stored) and v1 (listed only), with one schema.
+crv_01() { # crv_01 <rendered file>: prints one line for each CRD that breaks a rule, and the number of CRDs on the last line
+  yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .spec.group == "mimic.platform.io")' "$1" | jq -rs '
+    (.[] | .metadata.name as $n | .spec
+      | (if [.versions[] | [.name, .served, .storage]] != [["v1alpha1", true, true], ["v1", false, false]]
+          then "\($n): the versions are not v1alpha1 (served, stored) and v1 (listed only)" else empty end),
+        (if ([.versions[] | del(.name, .served, .storage)] | unique | length) != 1
+          then "\($n): the schema, the subresources or the printer columns of the two versions are different" else empty end),
+        (if any(.versions[]; has("deprecated") or has("deprecationWarning")) then "\($n): a version is deprecated" else empty end),
+        (if (.conversion.strategy // "None") != "None" then "\($n): the conversion strategy is not None" else empty end)),
+    length'
+}
+crv_out=$(crv_01 "$tmp/load.yaml")
+[[ $crv_out == 3 ]] || fail "crv_01: the render with the load test does not have 3 good CRDs: $crv_out"
+# The check itself: one different description of one version of one CRD makes it fail.
+for crd in mimicworkloads mimicconfigs mimicloadtests; do
+  CRD="$crd.mimic.platform.io" yq '(select(.kind == "CustomResourceDefinition" and .metadata.name == strenv(CRD))
+    | .spec.versions[1].schema.openAPIV3Schema.properties.spec.description) = "other"' "$tmp/load.yaml" > "$tmp/crv-bad.yaml"
+  [[ $(crv_01 "$tmp/crv-bad.yaml") == "$crd.mimic.platform.io: the schema,"* ]] \
+    || fail "crv_01: the check accepts a different description in one version of $crd"
+done
+echo "crv_01: the 3 CRDs list v1alpha1 (served, stored) and v1 (listed only) with one schema"
