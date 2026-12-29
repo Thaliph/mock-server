@@ -1,6 +1,6 @@
 # Security status: what is good, what is not, and the CVEs
 
-This page is a short reading of the security of mimic. It has the state of `main` at `69aeae5`, on 2026-12-29.
+This page is a short reading of the security of mimic. It has the state of `main` at `84ac953`, on 2026-12-29.
 Issue #1023 tracks the next steps. [`THREAT_MODEL.md`](THREAT_MODEL.md) holds all the threats (`T-…`), and
 `docs/SPEC.md` §11.1 holds the accepted limits.
 
@@ -37,7 +37,7 @@ mimic sees the traffic of the applications, so this is the most important questi
 
 | Attack | What the attacker needs | Defence today | Next |
 |---|---|---|---|
-| Read the recordings of all namespaces (T-09) | `pods/portforward` on the controller pods | None from mimic: only the Kubernetes RBAC on `pods/portforward`. The UI refuses the other peers | #1003 |
+| Read the recordings of all namespaces (T-09) | `pods/portforward` on the controller pods | By default, only the Kubernetes RBAC on `pods/portforward`. With `MIMIC_UI_AUTHZ_POLICY` (#1003), the API of the UI asks for a token and limits the namespaces | The chart has no value for this variable yet |
 | Pretend to be any site for the injected pods (T-11) | The Secret of the TLS seed, or code execution in the controller | The controller reads this Secret by its name. The keys stay in memory | Limit who can read this Secret |
 | Take the identity of an application (T-28), or give it false mocks (T-08) | The right to create pods in its namespace | None in the namespace: it is the limit of trust | Limit who can create pods |
 | Attack the other applications from one of them (T-33) | Code execution in one application | None from mimic | #928 |
@@ -66,12 +66,13 @@ This part comes from the example `examples/docker-compose/`, the spec §7.12 and
 
 | Attack | What the attacker needs | Defence today | What to do |
 |---|---|---|---|
-| Read the recordings of each workload, or pin a mock | Code execution in one intercepted service | None: the UI has no password | Do not mix a service that you do not trust with sensitive data. Decision in #1023 |
+| Read the recordings of each workload, or pin a mock | Code execution in one intercepted service | None by default: the UI has no password. `MIMIC_UI_AUTHZ_POLICY` (#1003) exists, but the example does not set it | Do not mix a service that you do not trust with sensitive data. Decision in #1023 |
 | Read, change or delete the recordings in Valkey (#897) | An account on the same machine, with Docker Engine | None: Valkey has no password | Do not use this mode on a shared machine |
 | Pretend to be any HTTPS site for each intercepted service | The local token, thus control of one sidecar | Only the sidecars and the controller mount the token | One project for each developer |
 | Own all the stack | The right to run `docker` | None: this right is equal to root | Use rootless Podman |
 
-**Do not open the UI to the network.** Keep `127.0.0.1` in the port of the controller. The UI has no password.
+**Do not open the UI to the network.** Keep `127.0.0.1` in the port of the controller. By default, the UI has no
+password.
 
 Today, the example does not contain Prometheus and Grafana. #1026 plans to add them as an option, with the images of the chart. Then
 #1022 also concerns Docker Compose.
@@ -80,7 +81,7 @@ Today, the example does not contain Prometheus and Grafana. #1026 plans to add t
 
 The list comes from the issues, the pull requests and the exceptions of the repository. It leaves out the
 images that only tests use and the advisories for CI actions. CI stops only for a HIGH or CRITICAL CVE that has a fix. The base
-image also holds CVEs of a lower level with no fix, and only two of them are below.
+image also holds CVEs of a lower level with no fix. The table gives only one of them, CVE-2026-95690.
 
 | CVE or advisory | Where | Can an attacker use it in mimic? | Answer | State |
 |---|---|---|---|---|
