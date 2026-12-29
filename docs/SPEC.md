@@ -6393,8 +6393,10 @@ are delivered:
   criteria are MTL-18 and MTL-22 for `off` and `permissive`.
 - Step 9: the `strict` order (connect to the app only after the handshake and the identity check), `plainPorts`, the 5 s reset
   for a silent connection or a ClientHello that is not whole, and the rate-limited `WARN mesh plain connection refused` line.
-  The criteria are MTL-16 (`strict`), MTL-19, and MTL-22 for `strict`. No pod carries the receiver mark yet, so callers still
-  send plain traffic until step 10 and step 13.
+  The criteria are MTL-16 (`strict`), MTL-19, and MTL-22 for `strict`.
+- Step 10: the receiver mark (`mimic.platform.io/mesh-tls: "1"`), `MIMIC_MESH_TLS`, the readiness probe `/readyz/mesh`,
+  `mimic.platform.io/plain-probes`, and the `mesh-marks` policy rule that admits `mesh-tls: "1"` with `mesh-application` and
+  `mimic-sidecar`. The criteria are MTL-35, MTL-36 (receiver), and INJ-03. Callers still send plain traffic until steps 11 to 13.
 - Step 11: the pod join and view format 2 in the controller (`GET /v1/workloads/<deployment>/mesh` and
   `GET /v1/gateways/<gateway>/view`). Both routes accept `format=1` and `format=2`, wait for the pod watch to complete,
   and share the single pod watch with the certificate route. Format 1 bytes do not change. Format 2 adds `identities`,

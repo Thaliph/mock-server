@@ -25,6 +25,7 @@ pub enum TlsMode {
 }
 
 impl TlsMode {
+    /// Returns the mode name used in `MIMIC_MESH_TLS` and metrics.
     pub const fn as_str(self) -> &'static str {
         match self {
             TlsMode::Off => "off",
