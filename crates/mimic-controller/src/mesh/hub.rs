@@ -21,7 +21,7 @@ use mimic_core::mesh::policy::Winners;
 use mimic_core::mesh::route::compile;
 #[cfg(test)]
 use mimic_core::mesh::view::FORMAT;
-use mimic_core::mesh::view::build_format;
+use mimic_core::mesh::view::{Limits, build_format};
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -33,6 +33,10 @@ use super::table::Table;
 
 /// The longest wait between two publications while changes keep arriving.
 const MAX_DEBOUNCE: Duration = Duration::from_secs(1);
+
+/// The views built at the same time. A build uses one CPU for the whole of it: the webhook, the
+/// sidecar API and the probes need the others.
+const MAX_BUILDS: usize = 2;
 
 /// What a watch delivers, as `kube::runtime::watcher::Event` does.
 #[derive(Debug, Clone, PartialEq)]
@@ -149,6 +153,30 @@ impl Entry {
             encoder.finish().unwrap_or_default()
         })
     }
+}
+
+/// What the hub needs of a mesh view or a gateway view that was built.
+struct Built {
+    etag: String,
+    json: String,
+    truncated: usize,
+    identities_truncated: usize,
+    skipped: Vec<String>,
+    skipped_routes: Vec<String>,
+}
+
+macro_rules! built {
+    ($view:expr) => {{
+        let view = $view;
+        Built {
+            etag: view.etag,
+            json: view.json,
+            truncated: view.truncated,
+            identities_truncated: view.identities_truncated,
+            skipped: view.skipped,
+            skipped_routes: view.skipped_routes,
+        }
+    }};
 }
 
 /// What a request for a view is answered with.
@@ -310,6 +338,8 @@ pub struct Hub {
     cache: Mutex<Cache>,
     /// One lock per view being built: the others of that key wait for it, the other keys do not.
     gates: Mutex<BTreeMap<CacheKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// A permit for each view being built ([`MAX_BUILDS`]).
+    builds: Arc<Semaphore>,
     watches: Arc<Semaphore>,
     holds: Arc<Mutex<Holds>>,
     /// When each pod was last answered a `200` view, for the pacing of spec §7.2; the entries older
@@ -364,6 +394,7 @@ impl Hub {
             observed_configs: watch::channel(0).0,
             cache: Mutex::default(),
             gates: Mutex::default(),
+            builds: Arc::new(Semaphore::new(MAX_BUILDS)),
             watches,
             holds: Arc::default(),
             answered: Mutex::default(),
@@ -702,7 +733,7 @@ impl Hub {
     #[cfg(test)]
     pub async fn gateway_view(
         &self,
-        published: &Published,
+        published: &Arc<Published>,
         namespace: &str,
         name: &str,
     ) -> Option<Arc<Entry>> {
@@ -712,7 +743,7 @@ impl Hub {
 
     pub async fn gateway_view_format(
         &self,
-        published: &Published,
+        published: &Arc<Published>,
         namespace: &str,
         name: &str,
         format: u32,
@@ -722,10 +753,25 @@ impl Hub {
             name: name.to_string(),
             format,
         };
+        let gateway_id = format!("{namespace}/{name}");
         self.view_or_build(
             key,
-            published.epoch,
-            || self.build_gateway_entry(published, namespace, name, format),
+            published,
+            move |published, _| {
+                let (snapshot, attached) = (&published.snapshot, &published.attached);
+                let view = gateway_view::build_format(snapshot, attached, &gateway_id, format)?;
+                Some(built!(view))
+            },
+            |built| {
+                tracing::warn!(
+                    namespace,
+                    gateway = name,
+                    left_out = built.truncated,
+                    skipped = built.skipped.join(","),
+                    routes = built.skipped_routes.join(","),
+                    "gateway view truncated"
+                );
+            },
             |entry| {
                 tracing::info!(
                     namespace,
@@ -828,7 +874,7 @@ impl Hub {
     /// The view of `deployment` of `namespace`, built or cached.
     async fn view(
         &self,
-        published: &Published,
+        published: &Arc<Published>,
         namespace: &str,
         deployment: &str,
         mode: Mode,
@@ -844,10 +890,25 @@ impl Hub {
             format,
             own,
         };
+        let (ns, name) = (namespace.to_string(), deployment.to_string());
         self.view_or_build(
             key,
-            published.epoch,
-            || Some(self.build_entry(published, namespace, deployment, mode, format)),
+            published,
+            move |published, limits| {
+                let snapshot = &published.snapshot;
+                let view = build_format(snapshot, &ns, &name, mode, limits, format);
+                Some(built!(view))
+            },
+            |built| {
+                tracing::warn!(
+                    namespace,
+                    deployment,
+                    left_out = built.truncated,
+                    skipped = built.skipped.join(","),
+                    routes = built.skipped_routes.join(","),
+                    "mesh view truncated"
+                );
+            },
             |entry| {
                 tracing::info!(
                     namespace,
@@ -861,13 +922,17 @@ impl Hub {
         .expect("mesh view always builds")
     }
 
+    /// The cached view of `key`, else the one that `build` makes from `published`. `None`: there
+    /// is no such view.
     async fn view_or_build(
         &self,
         key: CacheKey,
-        epoch: u64,
-        build: impl FnOnce() -> Option<Arc<Entry>>,
+        published: &Arc<Published>,
+        build: impl FnOnce(&Published, &Limits) -> Option<Built> + Send + 'static,
+        warn_truncated: impl FnOnce(&Built),
         on_change: impl FnOnce(&Entry),
     ) -> Option<Arc<Entry>> {
+        let epoch = published.epoch;
         if let Some(entry) = self.cached(&key, epoch) {
             return Some(entry);
         }
@@ -883,7 +948,7 @@ impl Hub {
         if let Some(entry) = self.cached(&key, epoch) {
             return Some(entry);
         }
-        let Some(entry) = build() else {
+        let Some((built, took)) = self.build(published, build).await else {
             let mut cache = lock(&self.cache);
             if let Some(old) = cache.slots.remove(&key) {
                 cache.bytes = cache.bytes.saturating_sub(old.entry.cost());
@@ -893,6 +958,7 @@ impl Hub {
             }
             return None;
         };
+        let entry = self.record_built(built, took, warn_truncated);
         let changed = {
             let mut cache = lock(&self.cache);
             cache.tick += 1;
@@ -913,97 +979,50 @@ impl Hub {
         let mut cache = lock(&self.cache);
         cache.tick += 1;
         let tick = cache.tick;
+        // A request that waited for a build can hold an older publication: it gets the newer view,
+        // and does not put the older one back.
         let slot = cache
             .slots
             .get_mut(key)
-            .filter(|slot| slot.epoch == epoch)?;
+            .filter(|slot| slot.epoch >= epoch)?;
         slot.used = tick;
         Some(slot.entry.clone())
     }
 
-    /// Builds a view, outside the lock of the cache.
-    fn build_entry(
+    /// Runs `build` on a blocking thread, and says how long it took. A large view takes seconds:
+    /// on a worker, it would stop the requests of the webhook, whose timeout is 2 s.
+    async fn build(
         &self,
-        published: &Published,
-        namespace: &str,
-        deployment: &str,
-        mode: Mode,
-        format: u32,
-    ) -> Arc<Entry> {
-        let started = Instant::now();
-        let built = build_format(
-            &published.snapshot,
-            namespace,
-            deployment,
-            mode,
-            &self.config.limits,
-            format,
-        );
-        self.record_built(
-            started,
-            built.truncated as u64,
-            built.identities_truncated as u64,
-            built.etag,
-            built.json,
-            || {
-                tracing::warn!(
-                    namespace,
-                    deployment,
-                    left_out = built.truncated,
-                    skipped = built.skipped.join(","),
-                    routes = built.skipped_routes.join(","),
-                    "mesh view truncated"
-                );
+        published: &Arc<Published>,
+        build: impl FnOnce(&Published, &Limits) -> Option<Built> + Send + 'static,
+    ) -> Option<(Built, Duration)> {
+        let permit = self.builds.clone().acquire_owned().await;
+        let (published, limits) = (published.clone(), self.config.limits.clone());
+        let task = tokio::task::spawn_blocking(move || {
+            // Until the end of the build, also when the request that asked for it is gone.
+            let _permit = permit;
+            let started = Instant::now();
+            build(&published, &limits).map(|built| (built, started.elapsed()))
+        });
+        match task.await {
+            Ok(built) => built,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // The runtime stops before the build started: this request ends with it.
+                Err(_) => std::future::pending().await,
             },
-        )
+        }
     }
 
-    fn build_gateway_entry(
-        &self,
-        published: &Published,
-        namespace: &str,
-        name: &str,
-        format: u32,
-    ) -> Option<Arc<Entry>> {
-        let started = Instant::now();
-        let gateway_id = format!("{namespace}/{name}");
-        let built = gateway_view::build_format(
-            &published.snapshot,
-            &published.attached,
-            &gateway_id,
-            format,
-        )?;
-        Some(self.record_built(
-            started,
-            built.truncated as u64,
-            built.identities_truncated as u64,
-            built.etag,
-            built.json,
-            || {
-                tracing::warn!(
-                    namespace,
-                    gateway = name,
-                    left_out = built.truncated,
-                    skipped = built.skipped.join(","),
-                    routes = built.skipped_routes.join(","),
-                    "gateway view truncated"
-                );
-            },
-        ))
-    }
-
+    /// Counts a build, and makes the entry of its view.
     fn record_built(
         &self,
-        started: Instant,
-        truncated: u64,
-        identities_truncated: u64,
-        etag: String,
-        json: String,
-        warn_truncated: impl FnOnce(),
+        built: Built,
+        took: Duration,
+        warn_truncated: impl FnOnce(&Built),
     ) -> Arc<Entry> {
-        self.metrics
-            .build_duration
-            .observe(started.elapsed().as_secs_f64());
+        self.metrics.build_duration.observe(took.as_secs_f64());
+        let truncated = built.truncated as u64;
         let result = if truncated > 0 { "truncated" } else { "ok" };
         self.metrics
             .builds
@@ -1011,16 +1030,17 @@ impl Hub {
             .inc();
         if truncated > 0 {
             self.metrics.truncated.inc_by(truncated);
-            warn_truncated();
+            warn_truncated(&built);
         }
+        let identities_truncated = built.identities_truncated as u64;
         if identities_truncated > 0 {
             self.metrics
                 .identities_truncated
                 .inc_by(identities_truncated);
         }
         Arc::new(Entry {
-            etag,
-            json,
+            etag: built.etag,
+            json: built.json,
             gzip: OnceLock::new(),
             charged: Default::default(),
         })
@@ -1107,6 +1127,12 @@ impl Hub {
         self.metrics
             .cache_bytes
             .set(i64::try_from(cache.bytes).unwrap_or(i64::MAX));
+    }
+
+    /// Tests: a build waits while each permit is taken.
+    #[cfg(test)]
+    pub fn builds(&self) -> Arc<Semaphore> {
+        self.builds.clone()
     }
 
     /// Tests: the cache holds exactly what its entries weigh.

@@ -24,7 +24,7 @@ use super::{MeshConfig, MeshMetrics};
 
 const NOW: &str = "2026-11-25T10:00:00Z";
 
-fn parent_gateway(ns: &str, name: &str, accepted: bool, port: u16) -> ParentGateway {
+pub(crate) fn parent_gateway(ns: &str, name: &str, accepted: bool, port: u16) -> ParentGateway {
     ParentGateway {
         namespace: ns.into(),
         name: name.into(),

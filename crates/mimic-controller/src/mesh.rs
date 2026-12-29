@@ -28,13 +28,15 @@ mod tests_authority;
 #[cfg(test)]
 pub(crate) mod tests_authority_form;
 #[cfg(test)]
+mod tests_builds;
+#[cfg(test)]
 mod tests_config;
 #[cfg(test)]
 mod tests_config_status;
 #[cfg(test)]
 mod tests_convert;
 #[cfg(test)]
-mod tests_gateway;
+pub(crate) mod tests_gateway;
 #[cfg(test)]
 mod tests_pods;
 #[cfg(test)]
