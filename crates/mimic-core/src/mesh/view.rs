@@ -1412,7 +1412,6 @@ impl Fit {
     }
 
     /// Places `sv` together with its format-2 `identities`/`pending` entries when all fit.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn place_v2(
         &mut self,
         services: &mut BTreeMap<String, ServiceView>,
