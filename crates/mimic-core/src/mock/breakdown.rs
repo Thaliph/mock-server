@@ -1,0 +1,540 @@
+//! Mock match tier breakdown and lenient threshold evaluator (spec §8, §12.11 `MCK-24`, #1047).
+//!
+//! Pure aggregation and threshold checking: no I/O, no wall clock, deterministic `BTreeMap` order.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde_json::{Value, json};
+
+use super::Tier;
+
+/// Maximum valid permille value (`0..=1000`).
+pub const MAX_PERMILLE: u16 = 1_000;
+
+/// Raw counts for each mock match tier plus misses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MatchTierCounts {
+    pub exact: u64,
+    pub endpoint: u64,
+    pub fallback: u64,
+    pub miss: u64,
+}
+
+impl MatchTierCounts {
+    /// Records one answered match tier using saturating arithmetic.
+    pub fn record_tier(&mut self, _tier: Tier) {}
+
+    /// Records one miss (`599`) using saturating arithmetic.
+    pub fn record_miss(&mut self) {}
+
+    /// Merges `other` into `self` using saturating arithmetic.
+    pub fn merge(&mut self, _other: &MatchTierCounts) {}
+
+    /// Total exchanges across all four buckets (saturating).
+    pub fn total(&self) -> u64 {
+        0
+    }
+
+    /// Total approximate matches (`endpoint + fallback`, saturating).
+    pub fn approximate(&self) -> u64 {
+        0
+    }
+
+    /// Integer floor permille shares (`0..=1000`) computed in `u128`.
+    pub fn shares_permille(&self) -> MatchSharesPermille {
+        MatchSharesPermille::default()
+    }
+
+    /// Serialises this breakdown as deterministic JSON.
+    pub fn to_json(&self) -> Value {
+        json!({})
+    }
+}
+
+/// Integer floor permille shares (`0..=1000`) for match tiers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MatchSharesPermille {
+    pub exact: u16,
+    pub endpoint: u16,
+    pub fallback: u16,
+    pub miss: u16,
+    pub approximate: u16,
+}
+
+impl MatchSharesPermille {
+    /// Serialises these shares as deterministic JSON.
+    pub fn to_json(&self) -> Value {
+        json!({})
+    }
+}
+
+/// Optional upper-bound thresholds in permille (`0..=1000`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MatchThresholds {
+    pub max_approximate_permille: Option<u16>,
+    pub max_fallback_permille: Option<u16>,
+    pub max_miss_permille: Option<u16>,
+}
+
+impl MatchThresholds {
+    /// Validates that every configured threshold is in `0..=1000`.
+    pub fn validate(&self) -> Result<(), MatchThresholdError> {
+        Ok(())
+    }
+}
+
+/// Validation error for [`MatchThresholds`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchThresholdError {
+    OutOfRange { field: &'static str, value: u16 },
+}
+
+impl fmt::Display for MatchThresholdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfRange { field, value } => {
+                write!(f, "{field} must be <= {MAX_PERMILLE}, got {value}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MatchThresholdError {}
+
+/// Single threshold violation for overall traffic or one endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThresholdViolation {
+    /// `None` for overall scope; `Some(endpoint_key)` for a single endpoint.
+    pub endpoint: Option<String>,
+    /// One of `"approximate"`, `"fallback"`, `"miss"`.
+    pub metric: &'static str,
+    pub observed_permille: u16,
+    pub limit_permille: u16,
+}
+
+impl ThresholdViolation {
+    /// Serialises this violation as deterministic camelCase JSON.
+    pub fn to_json(&self) -> Value {
+        json!({})
+    }
+}
+
+/// Aggregated breakdown and threshold evaluation result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchBreakdownReport {
+    pub counts: MatchTierCounts,
+    pub shares_permille: MatchSharesPermille,
+    pub by_endpoint: BTreeMap<String, MatchTierCounts>,
+    pub passed: bool,
+    pub violations: Vec<ThresholdViolation>,
+}
+
+impl MatchBreakdownReport {
+    /// Serialises this report as deterministic camelCase JSON.
+    pub fn to_json(&self) -> Value {
+        json!({})
+    }
+}
+
+/// Validates `thresholds`, aggregates `by_endpoint`, and checks limits in deterministic order.
+pub fn evaluate_match_breakdown(
+    by_endpoint: BTreeMap<String, MatchTierCounts>,
+    _thresholds: MatchThresholds,
+) -> Result<MatchBreakdownReport, MatchThresholdError> {
+    Ok(MatchBreakdownReport {
+        counts: MatchTierCounts::default(),
+        shares_permille: MatchSharesPermille::default(),
+        by_endpoint,
+        passed: false,
+        violations: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counts(exact: u64, endpoint: u64, fallback: u64, miss: u64) -> MatchTierCounts {
+        MatchTierCounts {
+            exact,
+            endpoint,
+            fallback,
+            miss,
+        }
+    }
+
+    #[test]
+    fn mck_24_empty_input_returns_zero_shares_and_passes_with_valid_thresholds() {
+        let report = evaluate_match_breakdown(
+            BTreeMap::new(),
+            MatchThresholds {
+                max_approximate_permille: Some(0),
+                max_fallback_permille: Some(0),
+                max_miss_permille: Some(0),
+            },
+        )
+        .expect("empty input with valid thresholds succeeds");
+        assert_eq!(report.counts.total(), 0);
+        assert_eq!(report.shares_permille, MatchSharesPermille::default());
+        assert!(report.passed);
+        assert!(report.violations.is_empty());
+
+        let err = evaluate_match_breakdown(
+            BTreeMap::new(),
+            MatchThresholds {
+                max_miss_permille: Some(1_001),
+                ..MatchThresholds::default()
+            },
+        )
+        .expect_err("thresholds must be validated even when by_endpoint is empty");
+        assert_eq!(
+            err,
+            MatchThresholdError::OutOfRange {
+                field: "max_miss_permille",
+                value: 1_001,
+            }
+        );
+    }
+
+    #[test]
+    fn mck_24_zero_total_endpoint_is_skipped_in_threshold_checks() {
+        let mut by_endpoint = BTreeMap::new();
+        by_endpoint.insert("GET /empty".to_string(), MatchTierCounts::default());
+        by_endpoint.insert("GET /ok".to_string(), counts(10, 0, 0, 0));
+
+        let report = evaluate_match_breakdown(
+            by_endpoint,
+            MatchThresholds {
+                max_approximate_permille: Some(0),
+                max_fallback_permille: Some(0),
+                max_miss_permille: Some(0),
+            },
+        )
+        .expect("valid report");
+        assert!(report.passed);
+        assert!(report.violations.is_empty());
+        assert_eq!(report.counts.total(), 10);
+        assert!(report.by_endpoint.contains_key("GET /empty"));
+    }
+
+    #[test]
+    fn mck_24_exact_boundary_passes_at_limit_and_fails_at_limit_plus_one() {
+        let mut at_limit = BTreeMap::new();
+        at_limit.insert("GET /a".to_string(), counts(799, 150, 50, 1));
+        let thresholds = MatchThresholds {
+            max_approximate_permille: Some(200),
+            max_fallback_permille: Some(50),
+            max_miss_permille: Some(1),
+        };
+        let ok = evaluate_match_breakdown(at_limit, thresholds).expect("valid");
+        assert!(ok.passed);
+        assert!(ok.violations.is_empty());
+
+        let mut over_limit = BTreeMap::new();
+        over_limit.insert("GET /a".to_string(), counts(797, 150, 51, 2));
+        let bad = evaluate_match_breakdown(over_limit, thresholds).expect("valid");
+        assert!(!bad.passed);
+        assert_eq!(
+            bad.violations,
+            vec![
+                ThresholdViolation {
+                    endpoint: None,
+                    metric: "approximate",
+                    observed_permille: 201,
+                    limit_permille: 200,
+                },
+                ThresholdViolation {
+                    endpoint: None,
+                    metric: "fallback",
+                    observed_permille: 51,
+                    limit_permille: 50,
+                },
+                ThresholdViolation {
+                    endpoint: None,
+                    metric: "miss",
+                    observed_permille: 2,
+                    limit_permille: 1,
+                },
+                ThresholdViolation {
+                    endpoint: Some("GET /a".to_string()),
+                    metric: "approximate",
+                    observed_permille: 201,
+                    limit_permille: 200,
+                },
+                ThresholdViolation {
+                    endpoint: Some("GET /a".to_string()),
+                    metric: "fallback",
+                    observed_permille: 51,
+                    limit_permille: 50,
+                },
+                ThresholdViolation {
+                    endpoint: Some("GET /a".to_string()),
+                    metric: "miss",
+                    observed_permille: 2,
+                    limit_permille: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn mck_24_combined_floor_approximate_differs_from_sum_of_floors() {
+        let c = counts(4, 1, 1, 0);
+        let shares = c.shares_permille();
+        assert_eq!(shares.exact, 666);
+        assert_eq!(shares.endpoint, 166);
+        assert_eq!(shares.fallback, 166);
+        assert_eq!(shares.miss, 0);
+        assert_eq!(shares.approximate, 333);
+        assert_ne!(shares.approximate, shares.endpoint + shares.fallback);
+
+        let mut by_endpoint = BTreeMap::new();
+        by_endpoint.insert("GET /mix".to_string(), c);
+        let ok = evaluate_match_breakdown(
+            by_endpoint.clone(),
+            MatchThresholds {
+                max_approximate_permille: Some(333),
+                ..MatchThresholds::default()
+            },
+        )
+        .expect("valid");
+        assert!(ok.passed);
+
+        let bad = evaluate_match_breakdown(
+            by_endpoint,
+            MatchThresholds {
+                max_approximate_permille: Some(332),
+                ..MatchThresholds::default()
+            },
+        )
+        .expect("valid");
+        assert!(!bad.passed);
+        assert_eq!(bad.violations[0].observed_permille, 333);
+    }
+
+    #[test]
+    fn mck_24_u64_max_counts_do_not_overflow_or_panic() {
+        let one_max = counts(u64::MAX, 1, 0, 0);
+        assert_eq!(one_max.total(), u64::MAX);
+        assert_eq!(one_max.shares_permille().exact, 999);
+        assert_eq!(one_max.shares_permille().endpoint, 0);
+        assert_eq!(one_max.shares_permille().approximate, 0);
+
+        let all_max = counts(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        assert_eq!(all_max.total(), u64::MAX);
+        assert_eq!(all_max.approximate(), u64::MAX);
+        assert_eq!(
+            all_max.shares_permille(),
+            MatchSharesPermille {
+                exact: 250,
+                endpoint: 250,
+                fallback: 250,
+                miss: 250,
+                approximate: 500,
+            }
+        );
+
+        let mut by_endpoint = BTreeMap::new();
+        by_endpoint.insert("GET /huge".to_string(), all_max);
+        let report = evaluate_match_breakdown(
+            by_endpoint,
+            MatchThresholds {
+                max_approximate_permille: Some(500),
+                max_fallback_permille: Some(250),
+                max_miss_permille: Some(250),
+            },
+        )
+        .expect("must not overflow");
+        assert!(report.passed);
+    }
+
+    #[test]
+    fn mck_24_invalid_threshold_errors_in_field_order_naming_field_and_value() {
+        let all_bad = MatchThresholds {
+            max_approximate_permille: Some(1_001),
+            max_fallback_permille: Some(1_002),
+            max_miss_permille: Some(1_003),
+        };
+        let e1 = all_bad.validate().expect_err("approx checked first");
+        assert_eq!(
+            e1,
+            MatchThresholdError::OutOfRange {
+                field: "max_approximate_permille",
+                value: 1_001,
+            }
+        );
+        assert!(e1.to_string().contains("max_approximate_permille"));
+        assert!(e1.to_string().contains("1001"));
+
+        let fallback_bad = MatchThresholds {
+            max_approximate_permille: Some(1_000),
+            max_fallback_permille: Some(1_200),
+            max_miss_permille: Some(1_300),
+        };
+        let e2 = fallback_bad
+            .validate()
+            .expect_err("fallback checked second");
+        assert_eq!(
+            e2,
+            MatchThresholdError::OutOfRange {
+                field: "max_fallback_permille",
+                value: 1_200,
+            }
+        );
+        assert!(e2.to_string().contains("max_fallback_permille"));
+        assert!(e2.to_string().contains("1200"));
+
+        let miss_bad = MatchThresholds {
+            max_approximate_permille: Some(1_000),
+            max_fallback_permille: Some(1_000),
+            max_miss_permille: Some(u16::MAX),
+        };
+        let e3 = miss_bad.validate().expect_err("miss checked third");
+        assert_eq!(
+            e3,
+            MatchThresholdError::OutOfRange {
+                field: "max_miss_permille",
+                value: u16::MAX,
+            }
+        );
+        assert!(e3.to_string().contains("max_miss_permille"));
+        assert!(e3.to_string().contains(&u16::MAX.to_string()));
+    }
+
+    #[test]
+    fn mck_24_violation_order_is_overall_then_sorted_endpoints_and_fixed_metric_order() {
+        let mut by_endpoint = BTreeMap::new();
+        by_endpoint.insert("GET /b".to_string(), counts(0, 1, 2, 1));
+        by_endpoint.insert("GET /a".to_string(), counts(0, 2, 1, 1));
+
+        let report = evaluate_match_breakdown(
+            by_endpoint,
+            MatchThresholds {
+                max_approximate_permille: Some(100),
+                max_fallback_permille: Some(100),
+                max_miss_permille: Some(100),
+            },
+        )
+        .expect("valid");
+        assert!(!report.passed);
+        let keys: Vec<(Option<&str>, &str)> = report
+            .violations
+            .iter()
+            .map(|v| (v.endpoint.as_deref(), v.metric))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (None, "approximate"),
+                (None, "fallback"),
+                (None, "miss"),
+                (Some("GET /a"), "approximate"),
+                (Some("GET /a"), "fallback"),
+                (Some("GET /a"), "miss"),
+                (Some("GET /b"), "approximate"),
+                (Some("GET /b"), "fallback"),
+                (Some("GET /b"), "miss"),
+            ]
+        );
+    }
+
+    #[test]
+    fn mck_24_to_json_is_deterministic_with_camel_case_and_by_endpoint_object() {
+        let mut by_endpoint = BTreeMap::new();
+        by_endpoint.insert("GET /z".to_string(), counts(1, 0, 1, 0));
+        by_endpoint.insert("GET /a".to_string(), counts(2, 1, 0, 1));
+
+        let report = evaluate_match_breakdown(
+            by_endpoint,
+            MatchThresholds {
+                max_approximate_permille: Some(200),
+                ..MatchThresholds::default()
+            },
+        )
+        .expect("valid");
+        let first = serde_json::to_string(&report.to_json()).expect("serialize");
+        let second = serde_json::to_string(&report.to_json()).expect("serialize");
+        assert_eq!(first, second);
+
+        let value = report.to_json();
+        assert_eq!(
+            value,
+            json!({
+                "total": 6,
+                "counts": { "exact": 3, "endpoint": 1, "fallback": 1, "miss": 1 },
+                "sharesPermille": {
+                    "exact": 500,
+                    "endpoint": 166,
+                    "fallback": 166,
+                    "miss": 166,
+                    "approximate": 333,
+                },
+                "byEndpoint": {
+                    "GET /a": {
+                        "total": 4,
+                        "counts": { "exact": 2, "endpoint": 1, "fallback": 0, "miss": 1 },
+                        "sharesPermille": {
+                            "exact": 500,
+                            "endpoint": 250,
+                            "fallback": 0,
+                            "miss": 250,
+                            "approximate": 250,
+                        },
+                    },
+                    "GET /z": {
+                        "total": 2,
+                        "counts": { "exact": 1, "endpoint": 0, "fallback": 1, "miss": 0 },
+                        "sharesPermille": {
+                            "exact": 500,
+                            "endpoint": 0,
+                            "fallback": 500,
+                            "miss": 0,
+                            "approximate": 500,
+                        },
+                    },
+                },
+                "passed": false,
+                "violations": [
+                    {
+                        "endpoint": null,
+                        "metric": "approximate",
+                        "observedPermille": 333,
+                        "limitPermille": 200,
+                    },
+                    {
+                        "endpoint": "GET /a",
+                        "metric": "approximate",
+                        "observedPermille": 250,
+                        "limitPermille": 200,
+                    },
+                    {
+                        "endpoint": "GET /z",
+                        "metric": "approximate",
+                        "observedPermille": 500,
+                        "limitPermille": 200,
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn mck_24_record_tier_record_miss_and_merge_saturate() {
+        let mut c = MatchTierCounts::default();
+        c.record_tier(Tier::Exact);
+        c.record_tier(Tier::Endpoint);
+        c.record_tier(Tier::Fallback);
+        c.record_miss();
+        assert_eq!(c, counts(1, 1, 1, 1));
+        assert_eq!(c.total(), 4);
+        assert_eq!(c.approximate(), 2);
+
+        let max = counts(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        c.merge(&max);
+        assert_eq!(c, max);
+        c.record_tier(Tier::Exact);
+        c.record_miss();
+        assert_eq!(c, max);
+    }
+}
