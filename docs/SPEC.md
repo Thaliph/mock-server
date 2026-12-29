@@ -8147,7 +8147,7 @@ random numbers it hands to the draw.
   | `mimic_load_inbound_total` | counter (F11, sidecar), inbound requests carrying `mimic-load-run` (§7.8) | `result` (`forwarded`, `refused_mode`, `refused_workload`, `refused_ticket`, from #454 `refused_admission`) |
   | `mimic_mesh_view_pulls_total` | counter (M1, sidecar), mesh view requests (§7.9) | `result` (`ok`, `not_modified`, `older`, `invalid`, `error`) |
   | `mimic_mesh_view_age_seconds` | gauge (M1, sidecar), seconds since the last `200` or `304` of the mesh view, 0 without a view | — |
-  | `mimic_mesh_view_services`, `mimic_mesh_view_endpoints` | gauge (M1, sidecar), Services and endpoints of the view held, 0 without one | — |
+  | `mimic_mesh_view_services`, `mimic_mesh_view_endpoints` | gauge (M1, sidecar), Services of the view held, and their endpoints, 0 without one. The entries of `identities` and `pending` (§7.13) are not in the count | — |
   | `mimic_mesh_unscoped_connections_total` | counter (M1, sidecar), outbound connections whose destination is not a Service port of the view | — |
   | `mimic_mesh_requests_total` | counter (M1, #443, sidecar), one per mesh-routed request; labels, bounds and eviction in §7.9 "Metrics" | `service`, `route`, `backend`, `status_class`, `reason` (`none` or a reason of the table below) |
   | `mimic_mesh_request_duration_seconds` | histogram (M1, #443, sidecar), until the response head, buckets of `mimic_http_request_duration_seconds` | `service`, `backend`, `status_class` |
