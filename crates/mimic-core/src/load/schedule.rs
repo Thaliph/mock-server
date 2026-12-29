@@ -1,5 +1,37 @@
 //! The schedule of a run (spec §7.8 "Schedule").
 
+/// Default open-model multiplier per unit of concurrency when `spec.rate` is omitted (LDT-24).
+pub const DEFAULT_RATE_PER_CONCURRENCY: u64 = 10;
+/// Initial closed-loop refusal backoff delay in milliseconds (LDT-24).
+pub const CLOSED_BACKOFF_INITIAL_MS: u64 = 10;
+/// Maximum closed-loop refusal backoff delay in milliseconds (LDT-24).
+pub const CLOSED_BACKOFF_MAX_MS: u64 = 1_000;
+
+/// Load generation model (spec §7.8, LDT-24).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoadModel {
+    #[default]
+    Open,
+    Closed,
+}
+
+impl LoadModel {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "open" => Some(Self::Open),
+            "closed" => Some(Self::Closed),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+        }
+    }
+}
+
 /// What one generator pod runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Share {
@@ -10,6 +42,68 @@ pub struct Share {
 /// Generator pods of a run: `ceil(concurrency / pod_concurrency)`.
 pub fn pods(concurrency: u64, pod_concurrency: u64) -> u64 {
     concurrency.div_ceil(pod_concurrency.max(1)).max(1)
+}
+
+/// Resolves the run rate in requests per second (LDT-24).
+///
+/// Closed-model runs have no planned rate (`None`). Open-model runs preserve an explicit `rate`,
+/// or derive `min(max_rate, max(pods, concurrency * 10))`.
+pub fn effective_rate(
+    model: LoadModel,
+    rate: Option<u64>,
+    concurrency: u64,
+    max_rate: u64,
+    pod_concurrency: u64,
+) -> Option<u64> {
+    match model {
+        LoadModel::Closed => None,
+        LoadModel::Open => Some(rate.unwrap_or_else(|| {
+            concurrency
+                .saturating_mul(DEFAULT_RATE_PER_CONCURRENCY)
+                .max(pods(concurrency, pod_concurrency))
+                .min(max_rate)
+        })),
+    }
+}
+
+/// Exponential backoff state for closed-loop refusal storms (LDT-24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedBackoff {
+    consecutive: u64,
+    max_consecutive: Option<u64>,
+}
+
+impl ClosedBackoff {
+    pub fn new(max_consecutive: Option<u64>) -> Self {
+        Self {
+            consecutive: 0,
+            max_consecutive,
+        }
+    }
+
+    /// Records one refusal and returns the backoff delay in milliseconds.
+    pub fn record_refusal(&mut self) -> u64 {
+        let shift = self.consecutive.min(32) as u32;
+        self.consecutive = self.consecutive.saturating_add(1);
+        let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+        CLOSED_BACKOFF_INITIAL_MS
+            .saturating_mul(factor)
+            .min(CLOSED_BACKOFF_MAX_MS)
+    }
+
+    /// Resets the consecutive refusal counter after a non-refused response.
+    pub fn record_ok(&mut self) {
+        self.consecutive = 0;
+    }
+
+    pub fn consecutive(&self) -> u64 {
+        self.consecutive
+    }
+
+    pub fn exceeded(&self) -> bool {
+        self.max_consecutive
+            .is_some_and(|limit| self.consecutive >= limit)
+    }
 }
 
 /// The share of each pod, remainders to the lowest indices.

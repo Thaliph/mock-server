@@ -8,9 +8,11 @@ publish.workspace = true
 
 [dependencies]
 mimic-core = { path = "../mimic-core" }
+p256 = { version = "0.14.0", default-features = false, features = ["alloc", "arithmetic", "pkcs8"] }
 ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 x509-parser = "0.18.1"
+zeroize = "1.9.2"
 
 [lints]
 workspace = true

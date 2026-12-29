@@ -2193,11 +2193,13 @@ name = "mimic-mesh-tls"
 version = "1.0.0-beta.1.rc.1"
 dependencies = [
  "mimic-core",
+ "p256",
  "rcgen",
  "ring",
  "rustls",
  "time",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
