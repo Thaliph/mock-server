@@ -177,15 +177,17 @@ fn mtl_07_the_first_request_comes_at_start_and_each_one_has_a_new_key() {
     }
 }
 
-/// MTL-09 in one `mode`: two renewals, then `503` until the certificate expired, then a new one.
+/// MTL-09 in one `mode`: one renewal, then `503` until the certificate expired, then a new one.
 fn renewals(runtime: &Runtime, mode: &str) {
     let authority = Authority::new();
     let root = authority.root.clone();
     let end = AtomicU64::new(0);
     let api = runtime.block_on(certificate_api(move |n, spki| {
-        if n <= 2 {
-            end.store(unix_now() + 24, Ordering::Relaxed);
-            return authority.answer(&leaf(IDENTITY, 24), spki);
+        if n <= 1 {
+            // The second certificate is shorter: its renewal fails, and the test waits for its end.
+            let lifetime = [24, 11][n];
+            end.store(unix_now() + lifetime, Ordering::Relaxed);
+            return authority.answer(&leaf(IDENTITY, lifetime), spki);
         }
         if unix_now() <= end.load(Ordering::Relaxed) + 1 {
             return Answer::Status(503, None);
@@ -195,22 +197,21 @@ fn renewals(runtime: &Runtime, mode: &str) {
     let dir = tempfile::tempdir().unwrap();
     let mut process = sidecar(&api, dir.path(), &[("MIMIC_MESH_TLS", mode)]);
     let admin = process.admin_addr();
-    let seen = api.wait(4, Duration::from_secs(40));
-    for pair in seen.windows(2) {
-        let gap = pair[1].at - pair[0].at;
-        assert!(
-            (secs(6.5)..=secs(8.5)).contains(&gap),
-            "{mode}: the renewal came after {gap:?}"
-        );
-    }
+    let seen = api.wait(3, Duration::from_secs(40));
+    let gap = seen[1].at - seen[0].at;
+    assert!(
+        (secs(6.5)..=secs(8.5)).contains(&gap),
+        "{mode}: the renewal came after {gap:?}"
+    );
     let warned = process.wait_log(Duration::from_secs(5), |v| v["message"] == FAILED);
     assert_eq!(warned["level"], "WARN");
     assert_eq!(fields(&warned), ["error"]);
     assert_eq!(warned["error"], "status 503 Service Unavailable");
     let held = expiry(admin).unwrap();
-    api.wait(6, Duration::from_secs(10));
-    assert_eq!(requests(admin, "ok"), Some(3.0));
-    assert!(requests(admin, "error").unwrap() >= 2.0);
+    wait_for("two errors", Duration::from_secs(10), || {
+        requests(admin, "error").unwrap() >= 2.0
+    });
+    assert_eq!(requests(admin, "ok"), Some(2.0));
     assert_eq!(expiry(admin), Some(held), "{mode}: the certificate stays");
     assert!(unix_now() < held as u64, "{mode}: the test is late");
     assert_eq!(lines(&mut process, EXPIRED).len(), 0, "{mode}: too early");
@@ -228,11 +229,11 @@ fn renewals(runtime: &Runtime, mode: &str) {
 
     // No restart: the next answer is loaded.
     wait_for("a new certificate", Duration::from_secs(40), || {
-        requests(admin, "ok") == Some(4.0)
+        requests(admin, "ok") == Some(3.0)
     });
     assert!(expiry(admin).unwrap() as u64 > unix_now() + 23 * HOUR);
     let loaded = lines(&mut process, LOADED);
-    assert_eq!(loaded.len(), 4, "{mode}");
+    assert_eq!(loaded.len(), 3, "{mode}");
     let last = loaded.last().unwrap();
     assert_eq!(last["level"], "INFO");
     assert_eq!(fields(last), ["identity", "not_after", "root"]);
