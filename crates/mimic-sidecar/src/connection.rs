@@ -478,12 +478,10 @@ async fn inbound(
     let connected = tokio::select! {
         biased;
         () = abort.as_mut() => return,
-        connected = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(dst)) => connected,
-    };
-    let connected = match connected {
-        Ok(Ok(upstream)) => Ok(upstream),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("connect timeout".to_string()),
+        connected = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(dst)) => match connected {
+            Ok(connected) => connected.map_err(|e| e.to_string()),
+            Err(_) => Err("connect timeout".to_string()),
+        },
     };
     let mut upstream = match connected {
         Ok(upstream) => upstream,
@@ -520,31 +518,29 @@ async fn inbound(
         abort.as_mut(),
     )
     .await;
-    if let Some(receiver) = &receiver
+    // The client said what the connection is: the receiver stays only on one that is still silent.
+    if let Some(receiver) = receiver.take_if(|_| matches!(first, First::Client(..)))
         && let First::Client(_, hello) = &mut first
+        && receiver.is_mesh(hello)
     {
-        if receiver.is_mesh(hello) {
-            let hello = std::mem::take(hello);
-            match receiver.handshake(client, hello, abort.as_mut()).await {
-                Some((decrypted, application)) => (client, peer) = (decrypted, Some(application)),
-                None => {
-                    // The app sees what its client does: a reset.
-                    opaque::abort(&upstream);
-                    return;
-                }
+        let hello = std::mem::take(hello);
+        match receiver.handshake(client, hello, abort.as_mut()).await {
+            Some((decrypted, application)) => (client, peer) = (decrypted, Some(application)),
+            None => {
+                // The app sees what its client does: a reset.
+                opaque::abort(&upstream);
+                return;
             }
-            first = first_bytes(
-                &mut client,
-                &mut upstream,
-                Vec::new(),
-                None,
-                stall,
-                abort.as_mut(),
-            )
-            .await;
-        } else {
-            receiver.plain();
         }
+        first = first_bytes(
+            &mut client,
+            &mut upstream,
+            Vec::new(),
+            None,
+            stall,
+            abort.as_mut(),
+        )
+        .await;
     }
     let mut conn = Conn {
         shared,
@@ -553,8 +549,7 @@ async fn inbound(
         started,
         tls: false,
         mesh_tls: peer.is_some(),
-        // A mesh connection is known already.
-        receiver: receiver.as_ref().filter(|_| peer.is_none()),
+        receiver: receiver.as_ref(),
         peer,
         sni: None,
         interception: None,
@@ -1264,8 +1259,8 @@ struct Conn<'a> {
     tls: bool,
     /// The inbound stream is decrypted by mesh mTLS (spec §7.13).
     mesh_tls: bool,
-    /// Set on an inbound connection whose first bytes can still be a late mesh ClientHello
-    /// (spec §7.13 "The receiver"), and on a plain one.
+    /// Set on an inbound connection whose client can still send a mesh ClientHello, too late
+    /// (spec §7.13 "The receiver").
     receiver: Option<&'a Receiver<'a>>,
     /// Application identity of the mesh peer (`<namespace>/<application>`), when `mesh_tls`.
     peer: Option<String>,

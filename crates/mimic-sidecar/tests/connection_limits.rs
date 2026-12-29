@@ -50,7 +50,7 @@ async fn prx_31_connections_over_the_cap_wait_until_one_ends() {
 #[tokio::test]
 async fn prx_31_a_full_inbound_side_does_not_delay_outbound() {
     use mimic_runtime::metrics::Metrics;
-    use mimic_sidecar::listener::{OriginalDst, Shared, TunnelMetrics, spawn_listener};
+    use mimic_sidecar::listener::{OriginalDst, TunnelMetrics, spawn_listener};
     use std::sync::Arc;
     let echo = echo_server().await;
     let inbound = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -63,7 +63,7 @@ async fn prx_31_a_full_inbound_side_does_not_delay_outbound() {
     let tunnel = TunnelMetrics::register(&mut metrics);
     let original: OriginalDst = Arc::new(move |_| Ok(echo));
     let shared =
-        Arc::new(Shared::new(vec![in_addr, out_addr], tunnel, original).with_max_connections(1));
+        Arc::new(common::shared(vec![in_addr, out_addr], tunnel, original).with_max_connections(1));
     spawn_listener(inbound, Direction::Inbound, shared.clone());
     spawn_listener(outbound, Direction::Outbound, shared.clone());
     let mut held = TcpStream::connect(in_addr).await.unwrap();

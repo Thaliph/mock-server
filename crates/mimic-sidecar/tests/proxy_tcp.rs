@@ -54,7 +54,7 @@ async fn banner_server(banner: &'static [u8]) -> SocketAddr {
 #[tokio::test]
 async fn prx_05_server_first_banner_reaches_a_silent_client() {
     let server = banner_server(b"220 smtp.example ESMTP\r\n").await;
-    let f = fixture(Direction::Outbound, move |_| Some(server)).await;
+    let f = fixture(common::side(), move |_| Some(server)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     assert_eq!(
         read_exactly(&mut c, 24).await,
@@ -64,7 +64,7 @@ async fn prx_05_server_first_banner_reaches_a_silent_client() {
     assert_eq!(read_exactly(&mut c, 8).await, b"EHLO x\r\n");
     counted(
         &f.metrics,
-        r#"mimic_tcp_connections_total{direction="outbound",result="ok"} 1"#,
+        &common::on_side(r#"mimic_tcp_connections_total{direction="outbound",result="ok"} 1"#),
     )
     .await;
 }
@@ -94,7 +94,7 @@ async fn prx_05_non_http_client_bytes_are_tunnelled_byte_for_byte() {
 #[tokio::test]
 async fn prx_05_bytes_split_over_several_writes_before_detection_are_forwarded_unchanged() {
     let echo = echo_server().await;
-    let f = fixture(Direction::Outbound, move |_| Some(echo)).await;
+    let f = fixture(common::side(), move |_| Some(echo)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     // A TLS record header that never becomes a ClientHello still reaches the destination.
     for part in [&[0x16u8][..], &[0x03, 0x01][..], b"\x00\x05hello"] {
@@ -131,7 +131,7 @@ async fn prx_05_tls_handshake_completes_and_shows_the_destination_certificate() 
         let _ = tls.read(&mut buf).await;
     });
 
-    let f = fixture(Direction::Outbound, move |_| Some(dest_addr)).await;
+    let f = fixture(common::side(), move |_| Some(dest_addr)).await;
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.add(der.clone()).unwrap();
     let client_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
@@ -159,7 +159,7 @@ async fn prx_05_tls_handshake_completes_and_shows_the_destination_certificate() 
 #[tokio::test]
 async fn prx_11_idle_tunnel_carries_the_next_exchange_after_35_seconds() {
     let echo = echo_server().await;
-    let f = fixture(Direction::Outbound, move |_| Some(echo)).await;
+    let f = fixture(common::side(), move |_| Some(echo)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"one\n").await.unwrap();
     assert_eq!(read_exactly(&mut c, 4).await, b"one\n");
@@ -203,7 +203,7 @@ async fn prx_11_destination_closing_an_idle_connection_reaches_the_client_within
         tokio::time::sleep(Duration::from_millis(500)).await;
         drop(s);
     });
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"ping\n").await.unwrap();
     assert_eq!(read_exactly(&mut c, 5).await, b"ping\n");
@@ -262,7 +262,7 @@ fn keepalive_timer(select: impl Fn(&str, &str) -> bool) -> Option<u64> {
 #[tokio::test]
 async fn prx_11_both_sockets_of_a_tunnel_have_keepalive_set() {
     let echo = echo_server().await;
-    let f = fixture(Direction::Outbound, move |_| Some(echo)).await;
+    let f = fixture(common::side(), move |_| Some(echo)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"x\n").await.unwrap();
     read_exactly(&mut c, 2).await;
@@ -367,7 +367,7 @@ async fn handing_destination() -> (SocketAddr, tokio::sync::oneshot::Receiver<Tc
 #[tokio::test]
 async fn prx_18_opaque_client_reset_reaches_the_destination_as_a_reset() {
     let (dest, rx) = handing_destination().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"hello\n").await.unwrap();
     let mut d = rx.await.unwrap();
@@ -380,7 +380,7 @@ async fn prx_18_opaque_client_reset_reaches_the_destination_as_a_reset() {
 #[tokio::test]
 async fn prx_18_opaque_client_reset_after_a_fin_reaches_the_destination_as_a_reset() {
     let (dest, rx) = handing_destination().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"hello\n").await.unwrap();
     c.shutdown().await.unwrap();
@@ -405,7 +405,7 @@ async fn prx_18_opaque_client_reset_after_a_fin_reaches_the_destination_as_a_res
 #[tokio::test]
 async fn prx_18_opaque_destination_reset_reaches_the_client_as_a_reset() {
     let (dest, rx) = handing_destination().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"hello\n").await.unwrap();
     let mut d = rx.await.unwrap();
@@ -418,7 +418,7 @@ async fn prx_18_opaque_destination_reset_reaches_the_client_as_a_reset() {
 #[tokio::test]
 async fn prx_18_opaque_destination_reset_after_a_fin_reaches_the_client_as_a_reset() {
     let (dest, rx) = handing_destination().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"hello\n").await.unwrap();
     let mut d = rx.await.unwrap();
@@ -440,7 +440,7 @@ async fn prx_18_opaque_destination_reset_after_a_fin_reaches_the_client_as_a_res
 #[tokio::test]
 async fn prx_18_client_reset_during_detection_reaches_the_destination_as_a_reset() {
     let (dest, rx) = handing_destination().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     // A prefix of an HTTP method: the protocol is still undecided.
     c.write_all(b"GE").await.unwrap();
@@ -455,7 +455,7 @@ async fn prx_18_client_reset_during_detection_reaches_the_destination_as_a_reset
 #[tokio::test]
 async fn prx_18_destination_reset_during_detection_reaches_the_client_as_a_reset() {
     let (dest, rx) = handing_destination().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     let d = rx.await.unwrap();
     reset(d);
@@ -466,7 +466,7 @@ async fn prx_18_destination_reset_during_detection_reaches_the_client_as_a_reset
 #[tokio::test]
 async fn prx_17_opaque_destination_fin_passes_as_a_fin_and_not_as_a_reset() {
     let (dest, rx) = handing_destination().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"hello\n").await.unwrap();
     let mut d = rx.await.unwrap();
@@ -503,7 +503,7 @@ async fn tls_pair() -> (
         let (tcp, _) = dest.accept().await.unwrap();
         acceptor.accept(tcp).await.unwrap()
     });
-    let f = fixture(Direction::Outbound, move |_| Some(dest_addr)).await;
+    let f = fixture(common::side(), move |_| Some(dest_addr)).await;
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.add(der).unwrap();
     let client_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)

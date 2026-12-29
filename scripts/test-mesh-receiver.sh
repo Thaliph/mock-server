@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Runs the suites of the inbound side of the sidecar again, with the receiver of the mesh in front of the
+# application (MTL-17: a plain call gives the same results). The first run is `cargo test --workspace`: the
+# same options here, so nothing is built again.
+#
+#   scripts/test-mesh-receiver.sh [MODE]   MODE: off (default) or permissive
+#
+# About 60 s, of which 35 s are the idle tunnel of PRX-11. The two other tests that wait for 35 s are
+# skipped: the receiver has no part in a connection after its first bytes.
+# A new suite of the inbound side belongs in this list, if its listener comes from tests/common.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+suites=(accept_errors connection_limits discovery discovery_encoding discovery_grpc discovery_grpc_stream
+  discovery_h2 discovery_tunnels load_marker mesh_admission mesh_admission_http1 mesh_refuse mesh_strip
+  proxy_codec proxy_h2 proxy_http1 proxy_observability proxy_shutdown proxy_tcp trace_fields tunnel)
+
+MIMIC_TEST_MESH_RECEIVER=${1:-off} cargo test --workspace --locked --no-fail-fast "${suites[@]/#/--test=}" -- \
+  --skip prx_11_idle_keep_alive --skip prx_19_h2_silent_destination

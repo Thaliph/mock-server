@@ -19,11 +19,50 @@ pub mod trace;
 
 use http_body_util::Full;
 use hyper::body::Bytes;
+use mimic_core::mesh::tls::TlsMode;
 use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::listener::{Direction, OriginalDst, Shared, TunnelMetrics, spawn_listener};
+use mimic_sidecar::mesh::certificate::CertificateState;
 use mimic_sidecar::red::ProxyMetrics;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+/// With this variable (`off`, `permissive`), each inbound listener of these helpers has the receiver
+/// of the mesh in that mode, as the sidecar of an injected pod, and [`side`] is the inbound side. CI
+/// runs the suites of the connection layer a second time so (MTL-17).
+const RECEIVER_VAR: &str = "MIMIC_TEST_MESH_RECEIVER";
+
+fn receiver_mode() -> Option<TlsMode> {
+    let value = std::env::var(RECEIVER_VAR).ok()?;
+    Some(value.parse().expect(RECEIVER_VAR))
+}
+
+/// [`Shared::new`], with the receiver when the variable asks for it.
+pub fn shared(bound: Vec<SocketAddr>, metrics: TunnelMetrics, dst: OriginalDst) -> Shared {
+    let shared = Shared::new(bound, metrics, dst);
+    match receiver_mode() {
+        Some(mode) => shared
+            .with_mesh_certificate(CertificateState::new(mode))
+            .with_mesh_tls(mode),
+        None => shared,
+    }
+}
+
+/// The side of a test that is the same on both: outbound, or inbound with the receiver.
+pub fn side() -> Direction {
+    match receiver_mode() {
+        Some(_) => Direction::Inbound,
+        None => Direction::Outbound,
+    }
+}
+
+/// `line`, a metric of the outbound side, on [`side`].
+pub fn on_side(line: &str) -> String {
+    line.replace(
+        r#"direction="outbound""#,
+        &format!(r#"direction="{}""#, side().as_str()),
+    )
+}
 
 pub struct Fixture {
     pub addr: SocketAddr,
@@ -61,7 +100,7 @@ pub async fn fixture_budget(
         Arc::new(move |_| dst(addr).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
     let proxy = ProxyMetrics::register(&mut metrics, max_authorities);
     let shared =
-        Arc::new(Shared::new(vec![addr], tunnel_metrics, original_dst).with_proxy_metrics(proxy));
+        Arc::new(shared(vec![addr], tunnel_metrics, original_dst).with_proxy_metrics(proxy));
     spawn_listener(listener, direction, shared.clone());
     Fixture {
         addr,
@@ -84,7 +123,7 @@ pub async fn fixture_configured(
         Arc::new(move |_| dst(addr).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
     let proxy = ProxyMetrics::register(&mut metrics, 50);
     let shared = Arc::new(configure(
-        Shared::new(vec![addr], tunnel_metrics, original_dst).with_proxy_metrics(proxy),
+        shared(vec![addr], tunnel_metrics, original_dst).with_proxy_metrics(proxy),
     ));
     spawn_listener(listener, direction, shared.clone());
     Fixture {
@@ -109,7 +148,7 @@ pub async fn fixture_discovery(
     let proxy = ProxyMetrics::register(&mut metrics, 50);
     discovery.register(&mut metrics);
     let shared = Arc::new(
-        Shared::new(vec![addr], tunnel_metrics, original_dst)
+        shared(vec![addr], tunnel_metrics, original_dst)
             .with_proxy_metrics(proxy)
             .with_discovery(discovery.tap()),
     );
@@ -156,7 +195,7 @@ pub async fn fixture_mesh_on(
     let tunnel_metrics = TunnelMetrics::register(&mut metrics);
     let proxy = ProxyMetrics::register(&mut metrics, 50);
     state.register(&mut metrics);
-    let mut shared = Shared::new(vec![addr], tunnel_metrics, original_dst)
+    let mut shared = shared(vec![addr], tunnel_metrics, original_dst)
         .with_proxy_metrics(proxy)
         .with_mesh(state.clone());
     if let Some(discovery) = discovery {

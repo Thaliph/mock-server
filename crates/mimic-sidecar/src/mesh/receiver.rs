@@ -356,7 +356,7 @@ impl<'a> Receiver<'a> {
     }
 
     /// The connection is a plain one.
-    pub(crate) fn plain(&self) {
+    fn plain(&self) {
         if self.first_result() {
             self.state.count_connection("inbound", "plain");
         }

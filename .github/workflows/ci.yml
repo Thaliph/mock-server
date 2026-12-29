@@ -188,6 +188,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }} # zizmor: ignore[cache-poisoning] cache written from main only, nothing is published by this job
       - run: cargo test --workspace --locked
+      # The same binaries again, with the receiver of the mesh on (MTL-17): about 1 min, no new build.
+      - run: scripts/test-mesh-receiver.sh
 
   hooks:
     needs: changes
