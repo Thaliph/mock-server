@@ -72,6 +72,17 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- **Receiver of the mesh.** With the mesh on, an inbound connection whose client is silent, or only reads a server-first app,
+  again has the behaviour of a connection without the mesh:
+  - a reset of one side is a reset for the other side, and no longer a normal end;
+  - the two sockets have the TCP keepalive from the start;
+  - the application gets the bytes of a client that writes and does not read;
+  - each connection writes its access line, with the bytes of the banner;
+  - the first bytes of an application that look like HTTP/2 SETTINGS wait for 30 s at most;
+  - a client of a stopped application is closed at once when the mesh does not answer for it.
+- **Readiness of the mesh.** `/readyz/mesh` answers `200` when a view of the controller says that the mode is `off`. Before, a
+  sidecar that started in another mode waited for a certificate.
+- **Log of the mesh.** The line `mesh handshake failed` has the address of the peer.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`
   and `invalid`, as in the sidecars. **Check your alerts** if they use the old values.

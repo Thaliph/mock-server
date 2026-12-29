@@ -1,9 +1,8 @@
 # Mesh security: workload identity and mTLS
 
-> Status: **design, 2026-12-26**. Steps 1 to 7 of §14 are built. The controller keeps the authority, the webhook
-> writes the application mark, the controller gives a certificate to each marked pod that asks, each sidecar fetches its
-> certificate, and the receiver accepts mesh TLS 1.3 connections in `off` and `permissive` (with no receiver mark written
-> yet, so callers still send plain traffic). The observable contract is `docs/SPEC.md` §7.13, with the variables of §10.2
+> Status: **design, 2026-12-26**. Steps 1 to 12 of §14 are built. The controller keeps the authority, writes the two marks
+> of each injected pod and gives the views of format 2. Each sidecar fetches its certificate, follows the mode, and accepts mesh
+> connections. **The callers still send plain traffic:** they come with the steps 13 to 16. The observable contract is `docs/SPEC.md` §7.13, with the variables of §10.2
 > and §10.3, the items (§7.13) of §11.1, the rows F-16 to F-18 of §11.2, and the criteria §12.53 to §12.57 (`MTL-01` to `MTL-59`, `STS-01` to `STS-07`,
 > `ROL-01` to `ROL-04`).
 > The threats are T-27 to T-32 and D-24 to D-27 of `docs/security/THREAT_MODEL.md`. The spec is the source of truth. If
@@ -289,6 +288,12 @@ The receiver reads the first bytes, and decrypts only a ClientHello with the ALP
 - In `strict`, it checks the identity first, then connects to the app. A plain client thus never opens a connection to the app.
 - A connection takes one of the 256 slots only with a whole ClientHello, and one address takes at most 16. Thus one hostile pod
   cannot stop the handshakes of the others.
+
+The receiver has no read loop of its own for a connection that can be plain. The detection of §4.1 reads the first bytes, and asks the
+receiver two questions: is this ClientHello one of the mesh, and how long do the bytes of the app wait. When these bytes left as
+plain, the tunnel of §4.1 starts, and only the direction from the client waits until its first bytes are no late ClientHello. Thus one
+code ends, counts and logs each connection, with and without the receiver. The first version had its own loop until the client spoke.
+A silent client could stay in it, without the keepalive, the resets and the access line of §4.1.
 
 After the handshake, the code of §4.1 runs on the decrypted stream. The `503` `connect-failed` of a stopped app goes through it, so
 the caller can try another pod.

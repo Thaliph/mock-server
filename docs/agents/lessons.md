@@ -23,6 +23,8 @@ hour, and remove a line when a script or a hook makes it impossible.
 - **Fake secrets in tests** belong in Rust test files only (gitleaks accepts these). Never print one in an assert message:
   CodeQL reports it.
 - **Fuzzing writes into the directory of its corpus.** Do not give `fuzz/seeds/` as the corpus. We once committed 465 files.
+- **A new path for inbound connections must pass the PRX suites with it on.** The mesh receiver had only its own tests, and lost
+  resets, keepalive and access lines. `scripts/test-mesh-receiver.sh` does it for the receiver.
 - **Known flakes:** the load job `adm_61` (#809). Read the log before you run a job again, and run it again once only.
 
 ## Shell

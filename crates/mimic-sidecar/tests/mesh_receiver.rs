@@ -796,6 +796,38 @@ async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
 }
 
 #[tokio::test]
+async fn mtl_18_a_mesh_client_hello_after_the_settings_of_the_app_is_not_late() {
+    // The header of the SETTINGS that an HTTP/2 server sends at the accept.
+    const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+    let authority = Authority::new();
+    for mode in [TlsMode::Off, TlsMode::Permissive] {
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = creds_for(&authority, IDENTITY);
+        let (inbound, shared) = spawn_receiver(app.local_addr().unwrap(), mode, server, None).await;
+        let tcp = TcpStream::connect(inbound).await.unwrap();
+        let (mut app, _) = app.accept().await.unwrap();
+        app.write_all(&SETTINGS).await.unwrap();
+        // Longer than the 100 ms of `permissive`.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
+        let caller = creds_for(&authority, CART);
+        let config = Arc::new(caller.caller(expected, clock()).unwrap());
+        let name = ServerName::try_from("mimic.invalid").unwrap();
+        let connector = TlsConnector::from(config);
+        let mut tls = connector.connect(name, tcp).await.unwrap();
+        tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        tls.write_all(&SETTINGS).await.unwrap();
+        let mut got = [0u8; 9];
+        let read = tokio::time::timeout(Duration::from_secs(3), tls.read_exact(&mut got)).await;
+        read.expect("the frames of the sidecar in time").unwrap();
+        assert_eq!(got[3], 4, "{mode:?}: SETTINGS in the mesh connection");
+        shared.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn mtl_18_permissive_delayed_mesh_peer_works() {
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
