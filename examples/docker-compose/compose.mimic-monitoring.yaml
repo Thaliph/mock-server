@@ -1,5 +1,5 @@
 # Graphs over time beside compose.mimic.yaml (optional): Prometheus and Grafana. It needs about 300 MB of memory.
-#   docker compose -f compose.yaml -f compose.mimic.yaml -f compose.monitoring.yaml up --wait
+#   docker compose -f compose.yaml -f compose.mimic.yaml -f compose.mimic-monitoring.yaml up --wait
 # Grafana is then on http://localhost:3000. The page docs/wiki/Docker-Compose.md explains it.
 # For another intercepted service: add its network to mimic-prometheus, and its address to mimic-monitoring/prometheus.yml.
 x-monitoring: &monitoring

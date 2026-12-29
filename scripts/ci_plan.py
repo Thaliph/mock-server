@@ -207,7 +207,7 @@ COMPOSE_BLOCKS = (
     "docker compose stop users provider", '"mode": "mock"/"mode": "discovery"/',
     "docker compose -f compose.yaml up", "docker compose down -v", "curl -fsS -X PUT",
     'examples/docker-compose/mimic" .', "s/front/api/g", ">> .env", "docker volume rm myapp_mimic-valkey",
-    "s/$/:compose.monitoring.yaml/", 'dashboards" mimic-monitoring/', "docker volume rm myapp_mimic-prometheus",
+    "s/$/:compose.mimic-monitoring.yaml/", 'dashboards" mimic-monitoring/', "docker volume rm myapp_mimic-prometheus",
     'select(.mock == "miss")',
 )
 VM_BLOCKS = (

@@ -9,9 +9,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
-- **Docker Compose (#1026).** The new optional file `compose.monitoring.yaml` adds Prometheus and Grafana to a project, on
-  `http://localhost:3000`. The home page shows all the intercepted services: their state and mode, the calls, the errors
-  and the response times of each dependency, and the calls that the mock does not know.
+- **Docker Compose (#1026).** The new optional file `compose.mimic-monitoring.yaml` adds Prometheus and Grafana to a
+  project, on `http://localhost:3000`. The home page shows all the intercepted services: their state and mode, the calls,
+  the errors and the response times of each dependency, and the calls that the mock does not know.
 - **VM diagnostic checklist and recovery runbooks (#994).** [Virtual machines](docs/wiki/VM.md) now includes a
   five-step diagnostic checklist (units/UID/sockets, `nftables` redirect rules, CA trust, controller/credential checks,
   and canary traffic) and recovery runbooks for VM reboots, token/CA/seed rotation, and controller loss.

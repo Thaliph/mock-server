@@ -51,11 +51,11 @@ c() { echo "$P-$1-1"; }
 cleanup() {
   trap '' INT TERM
   rt rm -f "$P-db-1" "$P-events-1" "$P-ws-1" >/dev/null 2>&1 || true
-  for files in compose.yaml:compose.mimic.yaml:compose.monitoring.yaml compose.yaml:compose.mimic.yaml compose.yaml; do
+  for files in compose.yaml:compose.mimic.yaml:compose.mimic-monitoring.yaml compose.yaml:compose.mimic.yaml compose.yaml; do
     (cd "$WORK/scripts/e2e/compose/myapp" && COMPOSE_PROJECT_NAME=myapp COMPOSE_FILE=$files \
       docker compose down -v --remove-orphans -t 1) >/dev/null 2>&1 || true
   done
-  COMPOSE_FILE=$TWO:compose.monitoring.yaml dc down -v --remove-orphans -t 1 >/dev/null 2>&1 || true
+  COMPOSE_FILE=$TWO:compose.mimic-monitoring.yaml dc down -v --remove-orphans -t 1 >/dev/null 2>&1 || true
   COMPOSE_FILE=$THREE dc down -v --remove-orphans -t 1 >/dev/null 2>&1 || true
   [[ $BUILT == 0 ]] || docker rmi "$IMAGE" "$INIT_IMAGE" >/dev/null 2>&1 || true
   [[ -z $SERVICE ]] || kill "$SERVICE" 2>/dev/null || true
@@ -269,7 +269,7 @@ echo "ok dcp_20"
 
 log "dcp_25: the graphs, with the commands of the wiki page"
 cd "$EX"
-wiki 's/$/:compose.monitoring.yaml/' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_25: the project does not start with the monitoring"; }
+wiki 's/$/:compose.mimic-monitoring.yaml/' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_25: the project does not start with the monitoring"; }
 wait_for 60 all_dashboards || fail "dcp_25: the dashboards are: $(dashboards)"
 wait_for 60 scraped front || fail "dcp_25: the targets are: $(prom up)"
 # The page that a browser gets at the bare address: Grafana sends it to the UID of the home page, and the browser reads that dashboard.
@@ -326,7 +326,7 @@ down() { prom 'up{deployment="front"} == 0' | jq -e 'length == 1' >/dev/null; }
 wait_for 30 down || fail "dcp_25: a stopped sidecar is not DOWN"
 docker compose down -v >/dev/null 2>&1
 sed -i 's/"mode": "mock"/"mode": "discovery"/' mimic/workloads.json
-sed -i 's/:compose.monitoring.yaml//' .env
+sed -i 's/:compose.mimic-monitoring.yaml//' .env
 cd "$OLDPWD"
 echo "ok dcp_25"
 
@@ -726,7 +726,7 @@ wait_for 60 scraped api || fail "dcp_26: the targets are: $(prom up)"
 wait_for 60 all_dashboards || fail "dcp_26: the dashboards are: $(dashboards)"
 page 'docker volume rm myapp_mimic-prometheus'
 wait_for 60 api || fail "dcp_26: the API does not answer without the monitoring"
-[[ ! -e mimic-monitoring && ! -e compose.monitoring.yaml && -z $(rt volume ls -q | grep '^myapp.*prometheus' || true)$(rt ps -aq --filter 'name=^myapp-mimic-(prometheus|grafana)') ]] \
+[[ ! -e mimic-monitoring && ! -e compose.mimic-monitoring.yaml && -z $(rt volume ls -q | grep '^myapp.*prometheus' || true)$(rt ps -aq --filter 'name=^myapp-mimic-(prometheus|grafana)') ]] \
   || fail "dcp_26: a part of the monitoring is left"
 echo "ok dcp_26: the graphs of an existing project"
 # An item with a wrong name: the project is healthy, and only the check of the page shows that nothing is mocked.

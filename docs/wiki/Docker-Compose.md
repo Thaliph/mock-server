@@ -304,7 +304,7 @@ The UI shows the APIs and the totals. To see how the calls change with time, add
 **In the example,** add the third file to `.env`, then start the project again:
 
 ```bash
-sed -i '/^COMPOSE_FILE=/s/$/:compose.monitoring.yaml/' .env
+sed -i '/^COMPOSE_FILE=/s/$/:compose.mimic-monitoring.yaml/' .env
 docker compose up -d --wait
 ```
 
@@ -312,11 +312,11 @@ docker compose up -d --wait
 [Add mimic to your project](#add-mimic-to-your-project):
 
 ```bash
-cp -R "$MIMIC/examples/docker-compose/compose.monitoring.yaml" "$MIMIC/examples/docker-compose/mimic-monitoring" .
+cp -R "$MIMIC/examples/docker-compose/compose.mimic-monitoring.yaml" "$MIMIC/examples/docker-compose/mimic-monitoring" .
 cp -R "$MIMIC/deploy/helm/mimic/dashboards" mimic-monitoring/
 sed -i -e 's/front/api/g' -e 's#\.\./\.\./deploy/helm/mimic/dashboards#./mimic-monitoring/dashboards#' \
-  compose.monitoring.yaml mimic-monitoring/prometheus.yml
-sed -i '/^COMPOSE_FILE=/s/$/:compose.monitoring.yaml/' .env
+  compose.mimic-monitoring.yaml mimic-monitoring/prometheus.yml
+sed -i '/^COMPOSE_FILE=/s/$/:compose.mimic-monitoring.yaml/' .env
 docker compose up -d --wait
 ```
 
@@ -339,7 +339,7 @@ docker compose logs --no-log-prefix front-mimic \
   | jq -r 'select(.mock == "miss") | "\(.timestamp) \(.method) \(.authority)\(.path) \(.mock_miss)"'
 ```
 
-For a second service, add its network `<svc>-mimic` to `mimic-prometheus` in `compose.monitoring.yaml`, and
+For a second service, add its network `<svc>-mimic` to `mimic-prometheus` in `compose.mimic-monitoring.yaml`, and
 `<svc>-mimic-pod:15100` to the first list of `mimic-monitoring/prometheus.yml`. Then do
 `docker compose up -d --force-recreate mimic-prometheus`.
 
@@ -354,9 +354,9 @@ If you copied `compose.mimic.yaml` before this file existed, add the line `MIMIC
 
 ```bash
 docker compose down
-sed -i 's/:compose.monitoring.yaml//' .env
+sed -i 's/:compose.mimic-monitoring.yaml//' .env
 docker volume rm myapp_mimic-prometheus
-rm -r compose.monitoring.yaml mimic-monitoring
+rm -r compose.mimic-monitoring.yaml mimic-monitoring
 docker compose up -d --wait
 ```
 

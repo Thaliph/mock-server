@@ -1,4 +1,4 @@
-# The metrics that the Prometheus of compose.monitoring.yaml reads.
+# The metrics that the Prometheus of compose.mimic-monitoring.yaml reads.
 # For each intercepted service, add "<service>-mimic-pod:15100" to the first list.
 global:
   scrape_interval: 5s
