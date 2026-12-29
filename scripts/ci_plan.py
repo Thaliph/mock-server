@@ -322,7 +322,7 @@ def is_special_path(path):
     )
 
 
-def classify(event, paths, base=None):
+def classify(event, paths, base=None, run_e2e=False):
     """The categories, the gates and the fuzz gates of a change: a dict of booleans, in a fixed order."""
     paths = list(paths)
     cats = {c: False for c in CATEGORIES}
@@ -371,6 +371,50 @@ def classify(event, paths, base=None):
     result["gate_chart"] |= result["gate_e2e_autoscaling"] or any(p in CHART_DOC_FILES for p in paths)
     result["gate_fuzz_http1"] = full or any(under(p, CODEC_DIRS, CODEC_FILES) for p in paths)
     result["gate_fuzz_discovery"] = full or any(under(p, DISCOVERY_DIRS, DISCOVERY_FILES) for p in paths)
+
+    # Heavy cluster/VM/Compose e2e is opt-in on PRs (run-e2e label) and always on for
+    # weekly/manual runs, full runs (workflows/unknown paths), and release-prep pushes.
+    e2e_allowed = (
+        full
+        or event in ("schedule", "workflow_dispatch")
+        or (event == "push" and "CHANGELOG.md" in paths)
+        or (event == "pull_request" and run_e2e)
+    )
+    if not e2e_allowed:
+        result["gate_e2e"] = False
+        result["gate_e2e_load"] = False
+        result["gate_e2e_autoscaling"] = False
+        result["gate_e2e_compose"] = False
+        result["gate_vm_boot"] = False
+        # Keep image builds (and Trivy image scans) only when image/scan inputs change.
+        result["gate_image"] = any(
+            under(
+                p,
+                ("images",),
+                (
+                    "Dockerfile",
+                    ".dockerignore",
+                    ".trivyignore.yaml",
+                    "scripts/check-image.sh",
+                    "scripts/check-init-image.sh",
+                    "scripts/check-pins.sh",
+                ),
+            )
+            for p in paths
+        )
+        # Keep VM archive builds only when VM unit/archive inputs change.
+        result["gate_vm_archive"] = any(
+            under(
+                p,
+                ("deploy/vm",),
+                (
+                    "scripts/build-external-archive.sh",
+                    "scripts/check-external-archive.sh",
+                    "scripts/test_check_external_archive.sh",
+                ),
+            )
+            for p in paths
+        )
     return result
 
 
@@ -385,6 +429,7 @@ def main(argv):
     parser.add_argument("--event", required=True, help="the GitHub event name")
     parser.add_argument("--changed", help="NUL-separated paths changed by the pull request or push")
     parser.add_argument("--base", help="base commit of the diff against HEAD")
+    parser.add_argument("--run-e2e", action="store_true", help="enable cluster, VM, and Compose e2e on a PR")
     args = parser.parse_args(argv)
 
     if args.event == "pull_request" and args.changed is None:
@@ -392,7 +437,7 @@ def main(argv):
         return 1
     paths = read_paths(args.changed) if args.changed is not None else []
 
-    result = classify(args.event, paths, base=args.base)
+    result = classify(args.event, paths, base=args.base, run_e2e=args.run_e2e)
     for key, value in result.items():
         print(f"{key}={'true' if value else 'false'}")
     on = [k for k, v in result.items() if v and k != "full"]
