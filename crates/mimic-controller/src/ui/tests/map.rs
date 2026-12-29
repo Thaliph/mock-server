@@ -743,13 +743,7 @@ async fn exp_27_map_namespace_filter_and_window_exclude_old_calls() {
         )
         .await
         .expect("new push applied");
-    seed_calls(
-        &store,
-        &ns_b,
-        "other",
-        &[(&format!("ext-b.example.com:443"), 200, 5)],
-    )
-    .await;
+    seed_calls(&store, &ns_b, "other", &[("ext-b.example.com:443", 200, 5)]).await;
 
     let (app, _) = app_with(&store, None);
 

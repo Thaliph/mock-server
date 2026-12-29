@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Map namespace and time-window filtering with freshness indicators (#973).** `GET /v1/map` and `/ui/map` now accept
+  `?namespace=<ns>` (enforced against `MIMIC_UI_AUTHZ_POLICY` when enabled) and `?window=cumulative|5m|15m|1h|24h`,
+  backed by bounded 1-minute outbound call buckets in Valkey (`:map_buckets`, 25 h field TTL), and return `window`,
+  `data_source`, `namespace`, and `freshness` (`generated_at`, `latest_push_at`, `age_seconds`, `mesh_synced`).
 - **Receiver of the mesh (step 7).** The inbound side of the sidecar now recognises mesh TLS 1.3 connections with ALPN
   `mimic-mesh/1`, checks the caller certificate and negotiated ALPN, logs `mesh_tls: true` and `peer` on access lines,
   treats a missing `close_notify` as a reset, and serves `503` `connect-failed` inside the encrypted stream when the
