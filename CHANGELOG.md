@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Per-parent Gateway API `HTTPRoute` diagnostic view (#1004).** Added `mimic_core::gateway::diagnose::diagnose_routes`
+  and read-only `GET /v1/gateway/routes` (`?namespace=<ns>`) to report `accepted`, `resolved_refs`, `programmed`,
+  listener `allowedRoutes`/hostname checks, backend status (`RefNotPermitted`, `BackendNotFound`, `invalid_kind`), and
+  observed traffic separately from GAMMA mesh `Service` parents.
 - **Map namespace and time-window filtering with freshness indicators (#973).** `GET /v1/map` and `/ui/map` now accept
   `?namespace=<ns>` (enforced against `MIMIC_UI_AUTHZ_POLICY` when enabled) and `?window=cumulative|5m|15m|1h|24h`,
   backed by bounded 1-minute outbound call buckets in Valkey (`:map_buckets`, 25 h field TTL), and return `window`,

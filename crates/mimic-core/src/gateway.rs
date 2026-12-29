@@ -10,6 +10,7 @@ use serde_json::Value;
 pub mod accept;
 pub mod attach;
 pub mod backend;
+pub mod diagnose;
 pub mod edge;
 pub mod host;
 pub mod input;

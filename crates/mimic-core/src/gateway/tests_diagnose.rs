@@ -94,7 +94,12 @@ fn route(
 #[test]
 fn gw_157_distinct_reasons_for_ref_not_permitted_hostname_mismatch_and_missing_backend() {
     let snapshot = Snapshot {
-        gateways: vec![gw("edge", "public", Some("api.example.com"), RouteNamespaces::All)],
+        gateways: vec![gw(
+            "edge",
+            "public",
+            Some("api.example.com"),
+            RouteNamespaces::All,
+        )],
         services: vec![svc("backend", "orders", 8080)],
         grants: Some(vec![]),
         routes: vec![
@@ -171,8 +176,18 @@ fn gw_157_distinct_reasons_for_ref_not_permitted_hostname_mismatch_and_missing_b
 fn gw_157_listener_allowed_routes_no_matching_parent_and_programmed_with_traffic() {
     let snapshot = Snapshot {
         gateways: vec![
-            gw("edge", "same-ns", Some("*.example.com"), RouteNamespaces::Same),
-            gw("edge", "public", Some("*.example.com"), RouteNamespaces::All),
+            gw(
+                "edge",
+                "same-ns",
+                Some("*.example.com"),
+                RouteNamespaces::Same,
+            ),
+            gw(
+                "edge",
+                "public",
+                Some("*.example.com"),
+                RouteNamespaces::All,
+            ),
         ],
         services: vec![svc("backend", "orders", 8080)],
         grants: Some(vec![ReferenceGrant {
@@ -235,7 +250,10 @@ fn gw_157_listener_allowed_routes_no_matching_parent_and_programmed_with_traffic
         .map(|r| (r.route_name.as_str(), r))
         .collect();
 
-    assert_eq!(by_name["denied-ns"].accepted.reason, "NotAllowedByListeners");
+    assert_eq!(
+        by_name["denied-ns"].accepted.reason,
+        "NotAllowedByListeners"
+    );
     assert!(!by_name["denied-ns"].programmed.status);
     assert_eq!(
         by_name["denied-ns"].programmed.reason,
