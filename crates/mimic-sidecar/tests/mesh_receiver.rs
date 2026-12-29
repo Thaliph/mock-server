@@ -590,6 +590,10 @@ fn is_reset_or_eof(res: &std::io::Result<usize>) -> bool {
     }
 }
 
+fn is_reset(res: &std::io::Result<usize>) -> bool {
+    matches!(res, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset)
+}
+
 async fn spawn_receiver_with_metrics(
     app_addr: SocketAddr,
     mode: TlsMode,
@@ -1565,8 +1569,8 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
     let mut buf = [0u8; 16];
     let res = plain.read(&mut buf).await;
     assert!(
-        is_reset_or_eof(&res),
-        "strict plain HTTP must get reset/EOF, got {res:?}"
+        is_reset(&res),
+        "strict plain HTTP must get a reset, got {res:?}"
     );
 
     // 2. App TLS (non-mesh ALPN) refused, 0 app connections.
@@ -1581,8 +1585,8 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
     app_tls.write_all(&app_hello).await.unwrap();
     let res = app_tls.read(&mut buf).await;
     assert!(
-        is_reset_or_eof(&res),
-        "strict app TLS must get reset/EOF, got {res:?}"
+        is_reset(&res),
+        "strict app TLS must get a reset, got {res:?}"
     );
 
     // 3. Mesh client certificate from another root refused with reason="untrusted".
@@ -1619,8 +1623,8 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
     // Wait for silent client refusal after ~5 s.
     let (silent_res, silent_elapsed) = silent.await.unwrap();
     assert!(
-        is_reset_or_eof(&silent_res),
-        "strict silent client must get reset/EOF, got {silent_res:?}"
+        is_reset(&silent_res),
+        "strict silent client must get a reset, got {silent_res:?}"
     );
     assert!(
         silent_elapsed >= Duration::from_millis(4500)
@@ -1868,8 +1872,8 @@ async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
     let ((strict_res, strict_elapsed), (plain_res, plain_sock)) =
         tokio::join!(strict_fut, plain_port_fut);
     assert!(
-        is_reset_or_eof(&strict_res),
-        "strict half ClientHello must get reset/EOF, got {strict_res:?}"
+        is_reset(&strict_res),
+        "strict half ClientHello must get a reset, got {strict_res:?}"
     );
     assert!(
         strict_elapsed >= Duration::from_millis(4500)
