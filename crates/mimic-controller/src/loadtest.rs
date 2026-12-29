@@ -485,11 +485,12 @@ pub struct PostsRead {
     pub posts: BTreeMap<String, crate::store::load::StoredPost>,
 }
 
-/// A plan as serialised for the store, with its ports and the skipped endpoints.
+/// A plan as serialised for the store, with its ports, skipped endpoints, and weighted coverage.
 pub struct Built {
     pub json: String,
     pub ports: Vec<u16>,
     pub skipped: BTreeMap<String, u64>,
+    pub coverage: serde_json::Value,
 }
 
 /// Reports active mesh `HTTPRoute` mirrors affecting a namespace for strict load isolation
