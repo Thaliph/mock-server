@@ -91,6 +91,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- **Status of `HTTPRoute`, `Gateway` and `GatewayClass` (#1038).** When the two replicas of the controller did not have the
+  same view of the cluster for some time, each one replaced the status of the other without end. A replica now writes the
+  same status again after 30 seconds at the earliest. A status that another tool changes comes back in this time too.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`
   and `invalid`, as in the sidecars. **Check your alerts** if they use the old values.

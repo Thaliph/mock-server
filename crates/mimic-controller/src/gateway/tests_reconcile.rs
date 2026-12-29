@@ -412,7 +412,7 @@ async fn gw_10_an_accepted_gateway_gets_three_applies_and_its_status() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn gw_10_programmed_with_the_address_once_ready() {
     let (lines, _guard) = crate::webhook::tests::capture_logs();
     let rig = fixture(1);
@@ -442,6 +442,8 @@ async fn gw_10_programmed_with_the_address_once_ready() {
     for _ in 0..3 {
         rig.round(0).await;
     }
+    // The same result is written again after 30 s only (GW-11).
+    tokio::time::advance(crate::written::HOLD).await;
     // A status rewritten while it stays programmed: no new line.
     rig.api.edit("Gateway", "shop", "web", |g| {
         g["status"]["conditions"][0]["message"] = json!("edited");
@@ -547,10 +549,12 @@ async fn gw_127_a_rollout_without_a_change_of_the_gateway_keeps_programmed() {
     assert_eq!(whats(&rig), Vec::<String>::new());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn gw_10_a_gateway_status_change_alone_applies_no_object() {
     let rig = fixture(1);
     converged(&rig).await;
+    // The same result is written again after 30 s only (GW-11).
+    tokio::time::advance(crate::written::HOLD).await;
     rig.api.edit("Gateway", "shop", "web", |g| {
         g["status"]["conditions"][1]["message"] = json!("edited");
     });

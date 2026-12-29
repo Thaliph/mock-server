@@ -660,9 +660,8 @@ async fn rte_16_two_replicas_that_do_not_agree_patch_every_30_seconds_at_most() 
         version: 10,
         parents: vec![other("cart")],
     };
-    let mut objects = api.objects.lock().unwrap();
-    objects.insert(key("shop", "cross"), stored);
-    drop(objects);
+    let cross = key("shop", "cross");
+    api.objects.lock().unwrap().insert(cross, stored);
     let pods = [Pod::new(0, &api), Pod::new(1, &api)];
     // Only the first replica reads the grant.
     put_grant(&pods[0].hub, "g", grant_of_other());
