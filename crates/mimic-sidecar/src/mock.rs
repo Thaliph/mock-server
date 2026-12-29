@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
@@ -24,7 +24,8 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::Mode;
 use mimic_core::discovery::redact::{self, Redactor};
-use mimic_core::mock::{self, Miss, Random, SharedBody, TcpPolicy};
+use mimic_core::discovery::scope::authority_key;
+use mimic_core::mock::{self, Miss, MissingCalls, MissingTable, Random, SharedBody, TcpPolicy};
 use mimic_core::proxy::authority::{normalise_authority, target_authority};
 use mimic_core::proxy::http1::CAPTURE_BODY_LIMIT;
 use mimic_core::proxy::tls::Exclusions;
@@ -110,6 +111,8 @@ struct Inner {
     misses: Family<ReasonLabel, Counter>,
     connections: Family<DecisionLabel, Counter>,
     miss_log: Mutex<MissLog>,
+    /// The calls that the recording does not have, for the controller (spec §8 "Missing calls").
+    missing: Mutex<MissingTable>,
     /// Milliseconds a mocked connection may stay silent in the middle of a request.
     stall_ms: AtomicU64,
     /// `MIMIC_MOCK_PASSTHROUGH`.
@@ -148,6 +151,7 @@ impl Mock {
             misses: Family::default(),
             connections: Family::default(),
             miss_log: Mutex::default(),
+            missing: Mutex::default(),
             stall_ms: AtomicU64::new(30_000),
             passthrough: OnceLock::new(),
         }))
@@ -277,6 +281,32 @@ impl Mock {
         Some(Pending(self.clone()))
     }
 
+    /// Notes a call for the list of the missing calls, with the scope key that a recording of it
+    /// would have.
+    fn missing(&self, reason: Miss, authority: String, method: &str, path: &str) {
+        let period = self.0.snapshot.mode().epoch();
+        self.0
+            .missing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(period, reason, authority, method, path, unix_now());
+    }
+
+    /// The missing calls since the last entry into `mock`, and the revision of the list.
+    pub(crate) fn missing_calls(&self) -> (u64, MissingCalls) {
+        let mode = self.0.snapshot.mode();
+        let mut table = self
+            .0
+            .missing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // The list stays after the mode left `mock`: it says what to record.
+        if mode.mode() == Mode::Mock {
+            table.enter(mode.epoch());
+        }
+        table.snapshot()
+    }
+
     /// One miss: counted, and logged once per signature and mode period.
     fn miss(&self, reason: Miss, authority: &str, method: &str, path: &str) {
         self.0
@@ -326,6 +356,12 @@ impl Mock {
         );
         log.seen.insert(signature);
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// A pending slot, given back when dropped.
@@ -536,9 +572,17 @@ impl Flight {
     /// Counts the miss, and logs it with the path as the access line writes it.
     fn miss(&self, reason: Miss) {
         let path = truncate_path(&redact::path(&self.path)).to_string();
-        self.conn
-            .mock
-            .miss(reason, &self.authority, &self.method, &path);
+        let mock = &self.conn.mock;
+        mock.miss(reason, &self.authority, &self.method, &path);
+        let ctx = &self.conn.ctx;
+        let default_port = if ctx.tls { HTTPS_PORT } else { HTTP_PORT };
+        let key = authority_key(
+            Some(&self.authority),
+            default_port,
+            ctx.sni.as_deref(),
+            ctx.dst,
+        );
+        mock.missing(reason, key, &self.method, &self.path);
     }
 
     fn answer(

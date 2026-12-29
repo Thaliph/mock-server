@@ -12,6 +12,10 @@ All notable changes to mimic are documented in this file. The format follows
 - **Pre-run weighted traffic coverage for load tests (#990).** `plan::plan` and `MimicLoadTest.status.coverage` now
   report `totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, and
   `skippedByReason` alongside `status.skipped` before the Job starts and preserve it on terminal status.
+- **Calls that the recording does not have (#1027).** A service in `mock` answers `599` to a call that it did not record.
+  The controller now keeps the list of these calls, and `GET /v1/workloads/<ns>/<dep>/missing` gives it: the authority, the
+  method, the path without its identifiers, the reason, the number of calls and the time of the last one. The page of the controller
+  does not show the list yet.
 - **Optional Grafana `cluster` filter variable (#983).** All six shipped dashboards now expose a multi-value
   `Cluster` variable (`allValue: ".*"`) and scope selectors with `cluster=~"$cluster"`. Single-cluster Prometheus
   instances without a `cluster` label continue to match all series, while multi-cluster instances keep identically

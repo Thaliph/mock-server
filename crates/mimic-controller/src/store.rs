@@ -16,7 +16,7 @@ use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Limits, Report};
 use mimic_core::discovery::status::Meta as StatusMeta;
 use mimic_core::discovery::store::{Kind, Refusal, drop_expired, merge_bounded_json};
-use mimic_core::mock::valid_asset_digest;
+use mimic_core::mock::{MissingCalls, valid_asset_digest};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
@@ -206,6 +206,26 @@ redis.call('PEXPIRE', KEYS[6], ttl)
 return 1
 ";
 
+/// The most pods of a deployment whose missing calls are held (#1027).
+const MAX_MISSING_PODS: u64 = 64;
+
+/// Replaces the field of a pod in `:missing`, or removes it for an empty value. Returns 0, with no
+/// change, for a new pod when the hash holds `ARGV[3]` pods.
+const WRITE_MISSING: &str = r"
+if ARGV[2] == '' then
+  redis.call('HDEL', KEYS[1], ARGV[1])
+  return 1
+end
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0
+  and redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[3]) then
+  return 0
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('HPEXPIRE', KEYS[1], ARGV[4], 'FIELDS', 1, ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+return 1
+";
+
 /// Pins an immutable format-2 egress snapshot in Valkey under `:asset:<sha256>` and `:assets`
 /// with `MIMIC_STORE_TTL` (#611). `KEYS[3]` is `:asset-sources` and `ARGV[6]` the canonical
 /// `source` of an import, empty for a pin (#709). `KEYS[4..]` are the asset keys of the members
@@ -325,6 +345,8 @@ pub struct Keys {
     pub relayed: String,
     /// The normalised unquoted `ETag` of each pod's last egress pull (#610).
     pub sets: String,
+    /// The calls of each pod in `mock` that the recording does not have (#1027).
+    pub missing: String,
     /// Sorted set of live pinned mock asset digests for the deployment (#611).
     pub assets: String,
     /// Hash of the `source` of each imported asset, by digest (#709).
@@ -368,6 +390,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         pulls: format!("{base}:pulls"),
         relayed: format!("{base}:relayed"),
         sets: format!("{base}:sets"),
+        missing: format!("{base}:missing"),
         assets: format!("{base}:assets"),
         asset_sources: format!("{base}:asset-sources"),
         seq: format!("{base}:seq"),
@@ -792,6 +815,7 @@ pub struct Store {
     sweep_sessions: redis::Script,
     /// The script of a pull in mock (spec §7.7).
     keep_mock: redis::Script,
+    write_missing: redis::Script,
     writers: Semaphore,
     /// The cache of `MimicWorkload`s: the mode of a deployment decides what a write drops.
     workloads: OnceLock<Arc<WorkloadCache>>,
@@ -976,6 +1000,7 @@ impl Store {
             script: redis::Script::new(WRITE),
             sweep_sessions: redis::Script::new(SWEEP_SESSIONS),
             keep_mock: redis::Script::new(KEEP_MOCK),
+            write_missing: redis::Script::new(WRITE_MISSING),
             writers: Semaphore::new(MAX_WRITERS),
             workloads: OnceLock::new(),
             pull_writes: Arc::new(Semaphore::new(MAX_PULL_WRITES)),
@@ -1753,6 +1778,64 @@ impl Store {
     ) -> Result<BTreeMap<String, String>, ReadError> {
         let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
         self.hash(&k.sets).await
+    }
+
+    /// The missing calls of each pod of a deployment (spec §7.3 `:missing`). A field that does not
+    /// parse is left out, with one ERROR for each streak.
+    pub async fn missing(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<Vec<MissingCalls>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let fields = self.hash(&k.missing).await?;
+        let stored = fields.len();
+        // Written by a controller that checked it: the times are not after its own clock.
+        let lists: Vec<MissingCalls> = fields
+            .into_values()
+            .filter_map(|json| MissingCalls::parse(json.as_bytes(), u64::MAX))
+            .collect();
+        self.unreadable_streak(
+            namespace,
+            deployment,
+            "stored missing calls unreadable",
+            (stored - lists.len()) as u64,
+        );
+        Ok(lists)
+    }
+
+    /// Replaces the missing calls of `pod`; an empty list removes them. `TooLarge` when the
+    /// deployment already holds the lists of [`MAX_MISSING_PODS`] other pods.
+    pub async fn write_missing(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        pod: &str,
+        list: &MissingCalls,
+    ) -> Result<(), StoreError> {
+        let k = keys(namespace, deployment).map_err(|_| StoreError::Name)?;
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
+        let json = if list.calls.is_empty() {
+            Vec::new()
+        } else {
+            list.to_json()
+        };
+        let mut conn = self.connection().await?;
+        let written = self
+            .write_missing
+            .key(&k.missing)
+            .arg(pod)
+            .arg(json)
+            .arg(MAX_MISSING_PODS)
+            .arg(ttl_ms.min(FIELD_TTL_MS))
+            .arg(ttl_ms)
+            .invoke_async::<bool>(&mut conn)
+            .await;
+        match written {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(StoreError::TooLarge),
+            Err(e) => Err(self.failed(e).await),
+        }
     }
 
     async fn hash(&self, key: &str) -> Result<BTreeMap<String, String>, ReadError> {

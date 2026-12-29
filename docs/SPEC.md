@@ -1900,6 +1900,27 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   From #339 a parsed report costs at most 1.6 times its JSON (SHR-22) and a write holds one
   parsed report, so two such pushes fit in memory at once (SHR-23); the default budget is
   unchanged.
+- `POST /v1/workloads/<deployment>/missing` (#1027): the list of the calls that the recording does not have (§8 "Missing calls").
+  A pod sends it for its own deployment. The admission, authentication, authorisation and body budget are those of the
+  `report` route.
+  - The body is JSON: `{"calls": [{"authority", "count", "last_seen", "method", "reason", "template"}], "truncated": <bool>}`.
+    Each field is required, and another field is not valid. `last_seen` is a Unix time in seconds.
+  - The body holds the whole list of the pod. It replaces the list that the controller holds for this pod. An empty list
+    removes it. Thus a request that is lost or sent again changes nothing.
+  - Limits: 32 KiB for a body and 64 calls. In a call, `authority` is a scope key of an authority (§6.1), `count` is not 0,
+    `method` has 1 to 32 visible ASCII characters, and `reason` is one of the five reasons of §8 "Missing calls". `template`
+    starts with `/`, has 512 bytes at most, and has no `?`, no `#` and no control character.
+  - Before the write, the controller applies the value detectors of §6 to each authority and template again. It changes a
+    `last_seen` that is after its own clock to the time of its clock.
+  - Answers: `200` with `{}`; `400` for a missing `Content-Length` or a body that breaks a rule; `401` and `403` as above; `405`
+    for another method; `413` for a `Content-Length` over 32 KiB, before the body is read; `429` over the rate; `507` when the
+    controller already holds the lists of 64 other pods of the deployment; `503` with `Retry-After: 1` as for the `report` route.
+  - The log line of the request has `bytes`. It has no authority, method or path of a call.
+  - *Client.* The sidecar looks at its list every `MIMIC_DISCOVERY_PUSH_INTERVAL`, and at `SIGTERM` in the drain, for 2 s at most and not for an empty list. It sends the
+    list if the list changed after the last settled request. The answers `200`, `400`, `404`, `405`, `413` and `507` settle a request.
+    After another answer or an error, the sidecar sends the list again after the interval. It writes one WARN
+    `missing calls not sent` (`status` or `error`) for each streak of failures. `404` means a controller of an older version:
+    the sidecar writes a DEBUG line only. Without `MIMIC_CONTROLLER_URL`, the sidecar sends nothing.
 - `GET /v1/workloads/<deployment>/egress?format=1` (F9), `format=2` (F14): the deployment's
   egress set, with `ETag` and `304`, under the memory bounds of §7.7. It shares the admission, authentication
   and `TokenReview` limits above; it has no body.
@@ -2090,6 +2111,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>` or `<mode> <ms> <uid>` (#966): the mode the last `200` or `304` egress answer to that pod carried, when (§7.7), and optionally the Kubernetes pod UID from the `TokenReview` | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:relayed` | hash | (#608) field `<pod>` → the checked `Mimic-Relayed` value of the last egress pull of that pod (§7.7): at most 8 destinations `<ip>:<port>`, then `more` when the pod relayed more. The controller removes the field when a pull has no such header. It holds no byte of a stream | same as `:pulls` |
   | `mimic:v1:{<ns>/<dep>}:sets` | hash | (#610) field `<pod>` → the normalised unquoted `ETag` (`1..=128` ASCII bytes `[A-Za-z0-9._:-]`) of the last `200` or `304` egress answer of that pod in `discovery` or `mock` (§7.7); cleared when the pod pulls in `none`. It holds no traffic content | same as `:pulls` |
+  | `mimic:v1:{<ns>/<dep>}:missing` | hash | (#1027) field `<pod>` → the JSON of the last list of missing calls of that pod (§7.2), 32 KiB at most, after the detectors. At most 64 fields: a new pod is then refused (`507`). An empty list removes the field. It holds authorities, methods, templates, counts and times, and no header, query or body | same as `:pulls` |
   | `mimic:v1:{<ns>/<dep>}:asset:<sha256>` | string | (#611) canonical format-2 `EgressSet` JSON (§7.7) whose SHA-256 is `<sha256>`, pinned by `POST /v1/workloads/<ns>/<dep>/assets` or, from #709, imported by `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (§7.5) | `MIMIC_STORE_TTL` on pin, and again on each status pass while `spec.mock.asset` equals `<sha256>`; `MIMIC_STORE_TTL` after the last pass that saw it pinned (unpinned, or the `MimicWorkload` gone) |
   | `mimic:v1:{<ns>/<dep>}:assets` | sorted set | (#611) member `<sha256>`, score = `pinned_at` Unix ms; at most `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members | `MIMIC_STORE_TTL` on pin, and again on each status pass while any live member is pinned; `MIMIC_STORE_TTL` after the last pass that saw one pinned |
   | `mimic:v1:{<ns>/<dep>}:asset-sources` | hash | (#709) field `<sha256>` → the canonical JSON of the `source` object of the imported file (§7.5 "Asset file"), at most 467 bytes by the bounds of the file. The import script writes it only when it creates the asset. A field exists only for an imported asset. It holds no traffic content | the same as `:assets`; a status pass removes a field whose `<sha256>` is not a live member of `:assets` |
@@ -2625,6 +2647,12 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     instead of `port` and no `hosts`); `latency_ms` values are the §7.6 quantiles,
     `last_seen` is `YYYY-MM-DD` or absent, `document` is the id of the §7.6 document that holds
     the endpoint;
+  - `GET /v1/workloads/<ns>/<dep>/missing` (#1027) → `{"calls": [{"authority", "count", "last_seen", "method", "pods",
+    "reason", "template"}], "truncated"}`: the union of the lists of the pods (`:missing`, §7.3). Calls with the same authority, template, method and
+    reason are one entry: `count` is the sum, `last_seen` (RFC 3339) is the latest time, and `pods` is the number of pods. The
+    latest call is first. The list has 64 entries at most. `truncated` is `true` when the list of a pod or the union was cut. A deployment
+    without a list gets `200` with an empty list. A stored list that does not parse is left out, with one ERROR
+    `stored missing calls unreadable` for each streak;
   - `GET /v1/workloads/<ns>/<dep>/openapi` (F6) → `{"documents": [{"id", "direction", "port",
     "endpoints"}]}`, one entry per document of §7.6, sorted by id (from F8 an outbound entry has
     `authority` instead of `port`, and `tunnels`, the sum of its scope's tunnel counts);
@@ -5702,9 +5730,10 @@ Terms of this section:
 
 - If `MIMIC_VM_API_ADDR` is empty (the default), the controller has no VM listener.
 - If it is set, the controller serves HTTPS on that address with the serving certificate of §7.2.
-- The VM listener serves three routes, with the contracts of §7.2:
+- The VM listener serves four routes, with the contracts of §7.2:
   - `POST /v1/tls/intermediate`;
   - `POST /v1/workloads/<deployment>/report`;
+  - `POST /v1/workloads/<deployment>/missing` (#1027);
   - `GET /v1/workloads/<deployment>/egress`.
 - Each other path gets `404`. The controller sends no `TokenReview` for it.
 - The VM listener has its own instance of these budgets, with the numbers of §7.2:
@@ -6274,7 +6303,7 @@ The controller and the sidecars mount `shared`.
 **Local listener.**
 
 - The local listener serves HTTPS on `MIMIC_SIDECAR_API_ADDR` with the serving certificate.
-- It serves the three routes of the VM listener (§7.11). Each other path gets `404`.
+- It serves the four routes of the VM listener (§7.11). Each other path gets `404`.
 - The controller checks a request of the local listener in this order:
   1. The admission of §7.2: connection cap, then rate limit (`429`).
   2. The bearer token must be equal to the local token. The controller compares them in a
@@ -8055,6 +8084,16 @@ random numbers it hands to the draw.
   distinct (`reason`, `authority`, `method`, `path`) per mode period (from one entry into
   mock to the next), at most 256 lines per period, then one WARN `mock miss log limit reached` until the mode changes; every miss is
   counted.
+- **Missing calls** (#1027). The sidecar keeps the list of the calls that the recording does not have, so that a user can see what to
+  record. The list is not a recording: it never becomes a mock.
+  - A miss is in the list for the reasons `authority`, `endpoint`, `no_match`, `connect` and `upgrade`. A new recording cannot
+    remove the reasons `overload` and `mode_unknown`, so the list does not have them.
+  - The key of an entry is the scope key of the authority (§6.1), the template of the path (§6), the method and the reason. An entry has
+    the number of calls and the time of the last call. The template has no query. Each segment that looks like an identifier
+    or a secret is a parameter. A template over 512 bytes is cut after a segment and ends with `/...`. A method over 32 bytes is `OTHER`.
+  - The list has 64 entries at most. When it is full, the entry with the oldest last call leaves, and `truncated` becomes `true`.
+  - The list becomes empty at each entry into `mock`. It stays when the mode leaves `mock`, because the user then records these calls.
+  - The sidecar sends the list to the controller (§7.2). The read API gives it (§7.5).
 - **Not recorded.** A mocked exchange is not discovery: it creates no exchange record (not in
   `mimic_discovery_exchanges_total`), so a mock never feeds its own snapshot. Inbound
   exchanges, tunnels and passthrough connections are recorded as in discovery.
@@ -13603,6 +13642,21 @@ The spec text is §7.5. Levels are as in §12.2.
 | UAZ-03 | **U** (`mimic-core` `ui::authz`). `evaluate_delegation` refuses `read_only`/`grafana`, forbidden namespaces, out-of-range `duration_seconds`, expired `expires_at`, and stale `expected_generation`; returns a GitOps proposal decision for managed workloads and a proposed decision otherwise. `build_audit_record` preserves a safe `change_id` and redacts secrets in `reason` via `Redactor` without exposing tokens. |
 | UAZ-04 | **I** (controller UI router, Valkey, `ResourceCache`). With `MIMIC_UI_AUTHZ_POLICY` set, unauthenticated `/v1/*` requests return `401`. Restricted `read_only` and `grafana` identities get `403 forbidden_namespace` on direct cross-namespace routes, see only allowed namespaces on `/v1/workloads`, `/v1/resources`, and `/v1/map`, and get `403 read_only_identity` (audited) on `POST/PUT …/assets` and `/v1/mutations/v1/…`. Without `MIMIC_UI_AUTHZ_POLICY`, default loopback behavior is unchanged. |
 | UAZ-05 | **I** (controller UI router, `ResourceCache`) and **C** (`rbac.yaml`). The mutation route returns `403 mutation_disabled` when `MIMIC_MUTATION_API=false`, `409 gitops_managed` with a deterministic YAML `proposal` and `X-Mimic-Change-Id` for GitOps-managed workloads, `409 stale_revision` for mismatched `expected_generation`, `410 delegation_expired` for past `expires_at`, `400 invalid_duration` when out of bounds, and `200 proposed` for valid non-GitOps requests. Audit logs redact secrets in `reason` and preserve `change_id`. Controller `ClusterRole` retains no write verb on `mimicworkloads`. |
+
+### 12.64 MIS — Calls that the recording does not have (#1027)
+
+The spec text is §7.2, §7.3, §7.5 and §8 "Missing calls". Levels are as in §12.2.
+
+| ID | Criterion |
+|---|---|
+| MIS-01 | **U** (`mimic-core` `mock::missing`, time passed in). <ul><li>Two calls that differ only by an identifier in the path or by the query are one entry with `count` 2 and the later time.</li><li>In a full table, a new call replaces the entry with the oldest last call, and `truncated` is `true`.</li><li>The reasons `overload` and `mode_unknown` give no entry.</li><li>A new mode period empties the table. The same period does not.</li></ul> |
+| MIS-02 | **U** (`mimic-core` `mock::missing`). <ul><li>A secret in a segment of a path is not in the list. A long path is cut on a character boundary.</li><li>The controller accepts the JSON of each list of a sidecar and does not change it.</li><li>The controller applies the detectors to an authority and a template of a body. It changes a time in the future to its own time.</li><li>A body that breaks one rule of §7.2 is refused.</li><li>The JSON of a list with 64 long entries is 32 KiB at most and keeps the latest calls.</li></ul> |
+| MIS-03 | **U** (`mimic-core` `mock::missing`). The union of the lists of several pods has the sum of the counts, the latest time and the number of pods. The latest call is first, and the union has 64 entries at most. |
+| MIS-04 | **I** (sidecar in mock, fake sidecar API). <ul><li>A call with no recording gets `599`. Then the fake API gets one list with its authority, template, method and reason, and with no query.</li><li>No change of the list gives no other request.</li><li>The list stays after a switch to `discovery`. It is empty after the next switch to `mock`.</li></ul> |
+| MIS-05 | **I** (sidecar in mock, fake sidecar API). <ul><li>While the API answers `503`, the sidecar sends the list again after each interval and writes one WARN. Then the list arrives.</li><li>An API that answers `404` gets one request for each change, and the sidecar writes no WARN.</li><li>At the stop, a list with a call waits 2 s at most for an API that does not answer. An empty list sends nothing.</li></ul> |
+| MIS-06 | **I** (controller sidecar API, test Valkey). <ul><li>A second list of a pod replaces the first one. An empty list removes the field. A field expires after 24 h at most.</li><li>Each refusal of §7.2 has its status and stores nothing. A pod gets `403` for another deployment, also when its body is too large.</li><li>A secret in a template of a body is not in Valkey.</li><li>The local listener accepts the list of a workload of its file.</li></ul> |
+| MIS-07 | **I** (controller sidecar API, test Valkey). A new pod gets `507` when the hash has 64 pods. A pod that has a field can replace it. When Valkey does not answer, the answer is `503`. |
+| MIS-08 | **I** (controller read API, test Valkey). `GET /v1/workloads/<ns>/<dep>/missing` gives the union of the pods of MIS-03 in the form of §7.5, and an empty list for a deployment without a list. A field that does not parse does not hide the others. A name that is not DNS-1123 gets `400`, and `POST` gets `405`. |
 
 ## 13. Test strategy
 

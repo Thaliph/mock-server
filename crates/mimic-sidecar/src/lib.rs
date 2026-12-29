@@ -15,6 +15,7 @@ pub mod listen_fds;
 pub mod listener;
 pub mod load;
 pub mod mesh;
+pub mod missing;
 pub mod mock;
 pub mod mode;
 pub mod opaque;
