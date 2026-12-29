@@ -105,6 +105,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Security
 
+- **Zeroized mesh key generation (#934).** `MeshKey::generate` now draws scalar bytes into `zeroize::Zeroizing` and
+  encodes temporary PKCS#8 DER bytes with `p256::SecretKey` and `SecretDocument` (`ZeroizeOnDrop`) instead of leaving an
+  unzeroized `ring::pkcs8::Document` buffer on the stack.
 - **Valkey image (#808).** The chart and the Docker Compose example use a new build of the Valkey image, with the fixes of
   busybox (CVE-2026-38754 and CVE-2026-124747) for amd64 and arm64. The two exceptions of the image scan are removed.
 
