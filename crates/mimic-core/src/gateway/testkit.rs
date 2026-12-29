@@ -77,7 +77,7 @@ pub fn settings() -> Settings {
         service_type: ServiceType::ClusterIP,
         image: format!("registry.example/mimic-sidecar@sha256:{}", "0".repeat(64)),
         log: "info".into(),
-        resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "256Mi"}}),
+        resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "320Mi"}}),
         max_connections: 512,
         controller_url: "https://mimic-controller.mimic-system.svc:8444".into(),
     }

@@ -48,7 +48,9 @@ const HEAD_TOO_LARGE_REFUSED: &[u8] = b"HTTP/1.1 431 Request Header Fields Too L
 /// Streams of one HTTP/2 connection, so its share of the in-flight cap: the client keeps the
 /// others, and no waiting stream holds the connection window (§7.10 "Routing reserve", #765).
 const H2_STREAMS: u32 = 8;
-const H2_HEADER_LIST: u32 = 64 * 1024;
+/// Largest HTTP/2 head, less than [`MAX_HEAD`]: `h2` can hold one more head than the streams do,
+/// while it reads it (`GW-152`).
+const H2_HEADER_LIST: u32 = 48 * 1024;
 /// The connection and stream windows: the protocol's initial 64 KiB, not hyper's 1 MiB, so that a
 /// stream holds at most that much unread data (the memory budget, §7.10).
 const H2_WINDOW: u32 = 65_535;
@@ -476,14 +478,15 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
     let abort = gateway.abort.subscribe();
     let is_https = gateway.config.https_ports.contains(&addr.port());
     let (stream, h2, tls, sni, sni_listener) = if is_https {
-        match super::tls::accept(
+        // In a box: its 22 KiB would else stay in the task until the connection closes (GW-152).
+        match Box::pin(super::tls::accept(
             &gateway.tls,
             &gateway.state,
             addr.port(),
             tcp,
             accepted + header,
             stop.clone(),
-        )
+        ))
         .await
         {
             Ok(hs) => {

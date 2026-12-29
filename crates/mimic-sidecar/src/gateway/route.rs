@@ -69,6 +69,8 @@ pub(crate) async fn handle(
     };
     let (tracker, req) = Tracker::start(&ctx, protocol.label(), None, req);
     guard.set_request(tracker.request_count());
+    // Boxed: the futures below would else each hold a copy of its 1 KiB (GW-152).
+    let tracker = Box::new(tracker);
     // Boxed: the routing state (with the mesh client's) lives on the heap only while this
     // request is being routed, so a stream task or hyper's HTTP/1 in-flight slot, which hold
     // this future from the accept on, stay small (the memory budget, §7.10).
@@ -126,7 +128,7 @@ async fn route_inner(
     protocol: Protocol,
     dst: SocketAddr,
     sni_listener: Option<&str>,
-    mut tracker: Tracker,
+    mut tracker: Box<Tracker>,
     guard: &mut PhaseGuard,
 ) -> Result<Response<MeshBody>, BoxError> {
     let began = Instant::now();
@@ -174,7 +176,7 @@ async fn route_inner(
                     .unwrap_or(StatusCode::BAD_REQUEST);
                 return Ok(refuse(
                     gateway,
-                    tracker,
+                    *tracker,
                     (status, reason),
                     protocol == Protocol::Http1 || close,
                     began,
@@ -190,7 +192,7 @@ async fn route_inner(
 
     let state = gateway.state();
     let Some(installed) = state.current() else {
-        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
+        return Ok(refuse(gateway, *tracker, NO_ROUTE, close, began));
     };
 
     let (hit, choice_listener) = {
@@ -202,19 +204,19 @@ async fn route_inner(
                 TlsChoice::Misdirected => {
                     return Ok(refuse(
                         gateway,
-                        tracker,
+                        *tracker,
                         (StatusCode::MISDIRECTED_REQUEST, Reason::Misdirected),
                         protocol == Protocol::Http1,
                         began,
                     ));
                 }
                 TlsChoice::NoRoute => {
-                    return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
+                    return Ok(refuse(gateway, *tracker, NO_ROUTE, close, began));
                 }
             }
         } else {
             let Some(choice) = installed.table.select(port, &host, &parts) else {
-                return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
+                return Ok(refuse(gateway, *tracker, NO_ROUTE, close, began));
             };
             choice
         };
@@ -231,20 +233,20 @@ async fn route_inner(
         .get(&port)
         .and_then(|ls| ls.get(choice_listener))
     else {
-        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
+        return Ok(refuse(gateway, *tracker, NO_ROUTE, close, began));
     };
     tracker.set_listener(&listener_view.name);
 
     let Some((winning_host, route_idx, rule_idx)) = hit else {
-        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
+        return Ok(refuse(gateway, *tracker, NO_ROUTE, close, began));
     };
     tracker.set_authority(&winning_host);
 
     let Some(route_view) = listener_view.routes.get(route_idx) else {
-        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
+        return Ok(refuse(gateway, *tracker, NO_ROUTE, close, began));
     };
     let Some(rule_view) = route_view.rules.get(rule_idx) else {
-        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
+        return Ok(refuse(gateway, *tracker, NO_ROUTE, close, began));
     };
     tracker.matched(&route_view.name, rule_idx);
 
@@ -266,7 +268,7 @@ async fn route_inner(
             let status = StatusCode::URI_TOO_LONG;
             return Ok(own_answer(
                 env.router(),
-                Some(tracker),
+                Some(*tracker),
                 service_label,
                 (&route_view.name, REDIRECT_BACKEND),
                 (status, Reason::InvalidRequest),
@@ -278,7 +280,7 @@ async fn route_inner(
         let status = StatusCode::from_u16(redirect.status)?;
         return Ok(redirect_answer(
             env.router(),
-            tracker,
+            *tracker,
             (service_label, &route_view.name),
             (status, HeaderValue::from_str(&location)?),
             filters.response_headers.as_ref(),
@@ -290,7 +292,7 @@ async fn route_inner(
         Pick::NoBackend => {
             return Ok(own_answer(
                 env.router(),
-                Some(tracker),
+                Some(*tracker),
                 service_label,
                 (&route_view.name, NO_BACKEND),
                 (StatusCode::INTERNAL_SERVER_ERROR, Reason::NoBackend),
@@ -301,7 +303,7 @@ async fn route_inner(
         Pick::Invalid => {
             return Ok(own_answer(
                 env.router(),
-                Some(tracker),
+                Some(*tracker),
                 service_label,
                 (&route_view.name, INVALID_BACKEND),
                 (StatusCode::INTERNAL_SERVER_ERROR, Reason::InvalidBackend),
@@ -320,7 +322,7 @@ async fn route_inner(
                 None => {
                     return Ok(own_answer(
                         env.router(),
-                        Some(tracker),
+                        Some(*tracker),
                         service_label,
                         (&route_view.name, INVALID_BACKEND),
                         (StatusCode::INTERNAL_SERVER_ERROR, Reason::InvalidBackend),
@@ -387,7 +389,7 @@ async fn route_inner(
             protocol,
             upstream,
             origin: None,
-            tracker: Some(tracker),
+            tracker: Some(*tracker),
             service_label,
             route: &route_view.name,
             backend,

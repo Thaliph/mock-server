@@ -234,7 +234,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 // Defer returning the frame
                 decoder.partial = Some(Partial {
                     frame: Continuable::$frame(frame),
-                    buf: payload,
+                    // mimic: a copy of the rest, which does not keep the read buffer.
+                    buf: BytesMut::from(&payload[..]),
                     continuation_frames_count: 0,
                 });
 
@@ -363,24 +364,13 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             if partial.buf.is_empty() {
                 partial.buf = bytes.split_off(frame::HEADER_LEN);
             } else {
-                if partial.frame.is_over_size() {
-                    // If there was left over bytes previously, they may be
-                    // needed to continue decoding, even though we will
-                    // be ignoring this frame. This is done to keep the HPACK
-                    // decoder state up-to-date.
-                    //
-                    // Still, we need to be careful, because if a malicious
-                    // attacker were to try to send a gigantic string, such
-                    // that it fits over multiple header blocks, we could
-                    // grow memory uncontrollably again, and that'd be a shame.
-                    //
-                    // Instead, we use a simple heuristic to determine if
-                    // we should continue to ignore decoding, or to tell
-                    // the attacker to go away.
-                    if partial.buf.len() + bytes.len() > decoder.max_header_list_size {
-                        proto_err!(conn: "CONTINUATION frame header block size over ignorable limit");
-                        return Err(Error::library_go_away(Reason::COMPRESSION_ERROR));
-                    }
+                // The rest of the previous frame can be needed to decode this one.
+                //
+                // mimic: a string over many frames must not grow the rest over the size limit.
+                // Upstream checks this only for a block that is already over the limit.
+                if partial.buf.len() + bytes.len() > decoder.max_header_list_size {
+                    proto_err!(conn: "CONTINUATION frame header block size over ignorable limit");
+                    return Err(Error::library_go_away(Reason::COMPRESSION_ERROR));
                 }
                 partial.buf.extend_from_slice(&bytes[frame::HEADER_LEN..]);
             }
@@ -413,6 +403,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             if is_end_headers {
                 partial.frame.into()
             } else {
+                // mimic: a copy of the rest, which does not keep the read buffer.
+                partial.buf = BytesMut::from(&partial.buf[..]);
                 decoder.partial = Some(partial);
                 return Ok(None);
             }
@@ -474,13 +466,6 @@ impl Continuable {
         match *self {
             Continuable::Headers(ref h) => h.stream_id(),
             Continuable::PushPromise(ref p) => p.stream_id(),
-        }
-    }
-
-    fn is_over_size(&self) -> bool {
-        match *self {
-            Continuable::Headers(ref h) => h.is_over_size(),
-            Continuable::PushPromise(ref p) => p.is_over_size(),
         }
     }
 

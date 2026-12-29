@@ -1845,7 +1845,7 @@ fn gw_16_invalid_gateway_variables_exit_2_naming_the_variable() {
             ("MIMIC_GATEWAY_RESOURCES", r#"{"limits":{"cpu":"x"}}"#),
         ],
         vec![shop, ("MIMIC_GATEWAY_MAX_CONNECTIONS", "0")],
-        // 2000 × 384 KiB + 48 MiB is more than the default 256 MiB limit.
+        // 2000 × 480 KiB + 48 MiB is more than the default 320 MiB limit.
         vec![shop, ("MIMIC_GATEWAY_MAX_CONNECTIONS", "2000")],
         vec![
             shop,

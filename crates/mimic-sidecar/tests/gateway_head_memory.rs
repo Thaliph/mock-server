@@ -16,7 +16,7 @@ use common::h2_frames::{
 };
 use common::{capture_logs, peak_rss, rss};
 
-/// The budget of one held connection (spec §7.10).
+/// The most that a connection of these tests uses, inside its budget of 480 KiB (spec §7.10).
 const PER_CONNECTION: u64 = 384 << 10;
 const CONNECTIONS: usize = 32;
 /// `:status` of the static table (RFC 7541 appendix A): 404, and the name alone.
@@ -161,10 +161,33 @@ fn gw_151_many_short_field_lines_stay_in_the_budget() {
     assert!(per <= PER_CONNECTION, "{} KiB", per >> 10);
 }
 
-/// A head of 63 KiB on `stream`: one `HEADERS` frame and its `CONTINUATION` frames.
+/// `h2` keeps the bytes of a field until it is complete, so their number has a limit too.
+#[test]
+fn gw_151_a_field_over_the_header_list_closes_the_connection() {
+    let _logs = capture_logs();
+    let port = free_port();
+    let (_process, _) = gateway(&[port], POD);
+    let mut client = start(port);
+    let mut block = start_of_head("a");
+    hpack_line(&mut block, "x-big", &[b'a'; 90_000]);
+    for (i, part) in block.chunks(16_384).take(4).enumerate() {
+        let kind = if i == 0 { HEADERS } else { CONTINUATION };
+        client
+            .write_all(&h2_frames::frame(kind, 0, 1, part))
+            .unwrap();
+    }
+    loop {
+        let frame = read_frame(&mut client).expect("a GOAWAY frame");
+        if frame.kind == GOAWAY {
+            break;
+        }
+    }
+}
+
+/// A head of 46 KiB on `stream`: one `HEADERS` frame and its `CONTINUATION` frames.
 fn large_head(stream: u32) -> Vec<u8> {
     let mut block = start_of_head("a");
-    hpack_line(&mut block, "x-big", &[b'a'; 63_000]);
+    block.extend(hpack_lines(4, 11_700));
     let mut frames = block.chunks(16_384).peekable();
     let mut out = Vec::new();
     let mut first = true;

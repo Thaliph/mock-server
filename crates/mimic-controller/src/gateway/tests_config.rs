@@ -40,7 +40,7 @@ fn gw_16_each_variable_is_checked() {
             image: "mimic-sidecar:test".into(),
             log: "debug".into(),
             resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"},
-                              "limits": {"memory": "256Mi"}}),
+                              "limits": {"memory": "320Mi"}}),
             max_connections: 512,
             controller_url: "https://mimic-controller.mimic-system.svc:8444".into(),
         }
@@ -73,16 +73,16 @@ fn gw_16_each_variable_is_checked() {
     assert_eq!(
         on(
             "MIMIC_GATEWAY_RESOURCES",
-            r#"{"requests":{"cpu":"0.5","memory":"1e3"},"limits":{"memory":"0.3e9"}}"#
+            r#"{"requests":{"cpu":"0.5","memory":"1e3"},"limits":{"memory":"0.4e9"}}"#
         )
         .resources,
-        json!({"requests": {"cpu": "0.5", "memory": "1e3"}, "limits": {"memory": "0.3e9"}})
+        json!({"requests": {"cpu": "0.5", "memory": "1e3"}, "limits": {"memory": "0.4e9"}})
     );
     assert_eq!(on("MIMIC_GATEWAY_MAX_CONNECTIONS", "1").max_connections, 1);
-    // The budget of §7.10: 554 × 384 KiB + 48 MiB fits 256 MiB, 555 and 560 do not.
+    // The budget of §7.10: 580 × 480 KiB + 48 MiB fits 320 MiB, 581 and 600 do not.
     assert_eq!(
-        on("MIMIC_GATEWAY_MAX_CONNECTIONS", "554").max_connections,
-        554
+        on("MIMIC_GATEWAY_MAX_CONNECTIONS", "580").max_connections,
+        580
     );
     let fits = |connections: &str, memory: &str| {
         let resources = format!(r#"{{"limits":{{"memory":"{memory}"}}}}"#);
@@ -96,26 +96,26 @@ fn gw_16_each_variable_is_checked() {
         )
         .map(|s| s.expect("on").max_connections)
     };
-    // Exactly the budget: 512 × 384 KiB + 48 MiB = 240 MiB = 251_658_240 B, in each notation.
-    assert_eq!(fits("512", "240Mi"), Ok(512));
-    assert_eq!(fits("512", "245760Ki"), Ok(512));
-    assert_eq!(fits("512", "251658240"), Ok(512));
-    assert_eq!(fits("512", "251658.24k"), Ok(512));
-    assert_eq!(fits("512", "251658240000m"), Ok(512));
-    assert_eq!(fits("512", "2.5165824e8"), Ok(512));
-    assert_eq!(fits("1000000", "400Gi"), Ok(1_000_000));
+    // Exactly the budget: 512 × 480 KiB + 48 MiB = 288 MiB = 301_989_888 B, in each notation.
+    assert_eq!(fits("512", "288Mi"), Ok(512));
+    assert_eq!(fits("512", "294912Ki"), Ok(512));
+    assert_eq!(fits("512", "301989888"), Ok(512));
+    assert_eq!(fits("512", "301989.888k"), Ok(512));
+    assert_eq!(fits("512", "301989888000m"), Ok(512));
+    assert_eq!(fits("512", "3.01989888e8"), Ok(512));
+    assert_eq!(fits("1000000", "500Gi"), Ok(1_000_000));
     for (connections, memory) in [
-        ("513", "240Mi"),
-        ("555", "256Mi"),
-        ("560", "256Mi"),
-        ("512", "251658239"),
-        ("512", "251M"),
+        ("513", "288Mi"),
+        ("581", "320Mi"),
+        ("600", "320Mi"),
+        ("512", "301989887"),
+        ("512", "301M"),
         ("1", "48Mi"),
-        ("512", "251658239999m"),
+        ("512", "301989887999m"),
     ] {
         let error = fits(connections, memory).expect_err(memory);
         assert!(
-            error.contains("MIMIC_GATEWAY_MAX_CONNECTIONS") && error.contains("384 KiB"),
+            error.contains("MIMIC_GATEWAY_MAX_CONNECTIONS") && error.contains("480 KiB"),
             "{connections} with {memory}: {error}"
         );
     }

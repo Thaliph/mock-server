@@ -45,7 +45,7 @@ helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mim
 | `gateway.maxReplicas` | `10` | Highest replica count that a Gateway can ask for (`MIMIC_GATEWAY_MAX_REPLICAS`), 1 to 100. |
 | `gateway.maxConnections` | `512` | Connections that one gateway pod serves at once (`MIMIC_GATEWAY_MAX_CONNECTIONS`, given to the pod as `MIMIC_MAX_CONNECTIONS`). It must fit the memory limit: see [the memory rule](#the-memory-rule). |
 | `gateway.admittedAnnotations` | `[]` | Annotation keys that a mutating webhook of your platform adds to the gateway objects, for example `cloud.google.com/neg`. The admission policy admits these keys. The controller never writes them. |
-| `gateway.resources` | requests `100m` / `128Mi`; limit memory `256Mi` | `resources` of the gateway container (`MIMIC_GATEWAY_RESOURCES`). It must have `limits.memory`. |
+| `gateway.resources` | requests `100m` / `128Mi`; limit memory `320Mi` | `resources` of the gateway container (`MIMIC_GATEWAY_RESOURCES`). It must have `limits.memory`. |
 
 With `gateway.enabled: false` the chart renders none of these objects. The controller then watches no Gateway API
 object other than those of the mesh (`HTTPRoute`, `ReferenceGrant`).
@@ -304,7 +304,7 @@ connection closes after it. On HTTP/2 only the stream ends.
 | An absolute-form target whose authority differs from `Host`, or an HTTP/2 `host` that differs from `:authority` | `400` `invalid-request` | The gateway and a backend can choose two hosts. |
 | A path with a `.` or `..` segment (plain or `%2e`, also with a `;` or `%3b` parameter such as `..;x`, or next to `%2F` such as `..%2F`), or with `\`, `%5c` or `#` | `400` `invalid-request` | A backend can read another path than the one that the route matched. |
 | A head that is not valid HTTP/1 (for example an `obs-fold`) | `400` `invalid-request` | The head reader refuses it. |
-| A head of more than 64 KiB, or HTTP/2 heads of more than 64 KiB or 80 KiB of memory in progress on one connection | `431` `invalid-request` | The memory of a held connection is bounded ([the memory rule](#the-memory-rule)). |
+| A head of more than 64 KiB (48 KiB on HTTP/2), or HTTP/2 heads of more than 64 KiB or 80 KiB of memory in progress on one connection | `431` `invalid-request` | The memory of a held connection is bounded ([the memory rule](#the-memory-rule)). |
 | `Upgrade` (any value) or the method `CONNECT` | `501` `unsupported` | The gateway does not relay WebSocket or tunnels. |
 
 The gateway does not normalise other paths. `%2F` in other places, `//`, other percent-encoded bytes and the `;`
@@ -693,11 +693,11 @@ The listeners face clients that mimic does not trust, so they have bounds:
 | Connections over all listeners | `MIMIC_MAX_CONNECTIONS`, which the controller sets from `gateway.maxConnections` (default 512); the gateway closes the next ones at accept |
 | Socket buffers | `SO_RCVBUF` and `SO_SNDBUF` set to 16 KiB before `listen` (autotuning off; ~32 KiB each on Linux) |
 | Time for a request head | `MIMIC_GATEWAY_HEADER_TIMEOUT` (default `10s`), from the accept and again after each answer, for HTTP/1 and HTTP/2. An HTTP/2 connection that sends no `HEADERS` is closed at this timeout. |
-| Size of a request head | 64 KiB, else `431` or the connection is closed. On HTTP/2 also 128 field lines, else `431` without the field `x-mimic-error` and without an access line. |
+| Size of a request head | 64 KiB, or 48 KiB on HTTP/2, else `431` or the connection is closed. On HTTP/2 also 128 field lines, else `431` without the field `x-mimic-error` and without an access line. |
 | Heads in progress on one HTTP/2 connection | 64 KiB together, and 80 KiB of memory, else `431`. Eight requests with 40 field lines and 2 KiB each fit. |
 | Trailers of an HTTP/2 request | 8 field lines and 1 KiB, else the stream is reset with `PROTOCOL_ERROR` |
 | Idle keep-alive connection | closed after `MIMIC_GATEWAY_IDLE_TIMEOUT` (default `60s`), once the connection has had its first answer |
-| HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 64 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, the reset-flood limits of `hyper`, and a budget of 100 requests that the client resets or breaks, or that an HTTP/1.1 backend answers before the end of the body, for each connection, plus 10 each second (over it, the connection closes with the INFO line `the client reset or did not end too many requests`) |
+| HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 48 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, the reset-flood limits of `hyper`, and a budget of 100 requests that the client resets or breaks, or that an HTTP/1.1 backend answers before the end of the body, for each connection, plus 10 each second (over it, the connection closes with the INFO line `the client reset or did not end too many requests`) |
 
 The refusals of the gateway (`no-route`, `invalid-request`, `unsupported` and `misdirected`) and its redirects write at
 most 10 access lines per second for each reason (`redirect` for the redirects), so a flood of bad requests writes one WARN `refusal log limit reached` with the count of the lines not
@@ -711,18 +711,19 @@ variables. The admission policy admits no other value, so the gateway view has t
 
 ### The memory rule
 
-One held connection uses at most 384 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
-together), in the worst case: a 63 KiB request head without its end, a pipelined HTTP/1 connection whose answers the
-client does not read, or an HTTP/2 connection with 64 KiB of unread data and unread answers. The process itself uses at
-most 48 MiB: 32 MiB for the process, 8 MiB for the retry and mirror bodies and 8 MiB for 256 mirror copies. So
-`gateway.maxConnections` × 384 KiB + 48 MiB must fit `gateway.resources.limits.memory`:
+One held connection uses at most 480 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
+together). The worst case is an HTTP/2 connection with TLS: 8 requests that wait, one more request head without its end,
+and a client that does not read the answers. The process itself uses at most 48 MiB: 32 MiB for the process, 8 MiB for
+the retry and mirror bodies and 8 MiB for 256 mirror copies. So
+`gateway.maxConnections` × 480 KiB + 48 MiB must fit `gateway.resources.limits.memory`:
 
 | `limits.memory` | Highest `gateway.maxConnections` |
 |---|---|
-| `128Mi` | 213 |
-| `192Mi` | 384 |
-| `256Mi` (default) | 554 |
-| `512Mi` | 1237 |
+| `128Mi` | 170 |
+| `192Mi` | 307 |
+| `256Mi` | 443 |
+| `320Mi` (default) | 580 |
+| `512Mi` | 989 |
 
 The chart fails when the cap does not fit, or when `gateway.resources` has no `limits.memory`. The controller
 checks the same rule on `MIMIC_GATEWAY_MAX_CONNECTIONS` and exits 2. The cap counts every client together: a
