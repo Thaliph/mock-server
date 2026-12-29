@@ -33,7 +33,7 @@ mimic sees the traffic of the applications, so this is the most important questi
 - **The traffic between pods is still plain, and each application can call the others.** #927 and #928 change this.
 - **The capture is not a security barrier.** An application with `NET_ADMIN` or the UID 1337 escapes it.
   An application that runs as root with the default rights of Docker can take this UID (tested on 2026-12-29 with the same
-  type of rule). It cannot do so as another user, or without the capability `SETUID`. Istio has the same limit, and calls it
+  type of rule). [Two settings together](../wiki/Security.md#accepted-limits) prevent it in this test. Istio has the same limit, and calls it
   [expected](https://www.pulsesecurity.co.nz/advisories/istio-egress-bypass). To stop a hostile application, also use a rule
   outside its container, such as a `NetworkPolicy`.
 

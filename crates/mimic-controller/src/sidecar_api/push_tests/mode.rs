@@ -470,8 +470,22 @@ async fn noted_soon(namespace: &str, deployment: &str) {
     panic!("the pull of {deployment} was never noted");
 }
 
+/// The deployments that have a place in the namespace of `s`, by name.
+async fn places(s: &Setup) -> Vec<String> {
+    let mut index: Vec<String> = redis::cmd("ZRANGE")
+        .arg(keys(&s.ns, "pay").unwrap().pulls_index)
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut conn().await)
+        .await
+        .unwrap();
+    index.sort();
+    index
+}
+
 #[tokio::test]
 async fn mck_23_the_noted_pulls_of_a_namespace_are_limited() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
     let s = setup(Options {
         max_deployments: 2,
         ..Options::default()
@@ -491,6 +505,10 @@ async fn mck_23_the_noted_pulls_of_a_namespace_are_limited() {
         assert!(!noted(&s.ns, name).await, "{name} is over the limit");
     }
 
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let warned = logs.matches("pull notes limit reached").count();
+    assert_eq!(warned, 1, "one WARN per namespace");
+
     // A name that has a place keeps it.
     let key = keys(&s.ns, &names[0]).unwrap().pulls;
     let _: () = redis::cmd("DEL")
@@ -504,15 +522,7 @@ async fn mck_23_the_noted_pulls_of_a_namespace_are_limited() {
     // A `MimicWorkload` names `pay`: its pull is noted in a full namespace.
     pull_as(&s, &s.ns, &pod_of("pay"), "pay").await;
     noted_soon(&s.ns, "pay").await;
-    let mut index: Vec<String> = redis::cmd("ZRANGE")
-        .arg(keys(&s.ns, "pay").unwrap().pulls_index)
-        .arg(0)
-        .arg(-1)
-        .query_async(&mut conn().await)
-        .await
-        .unwrap();
-    index.sort();
-    assert_eq!(index, names[..2], "`pay` takes no place");
+    assert_eq!(places(&s).await, names[..2], "`pay` takes no place");
 
     let other = unique("elsewhere");
     pull_as(&s, &other, &pod, &names[2]).await;
@@ -520,17 +530,24 @@ async fn mck_23_the_noted_pulls_of_a_namespace_are_limited() {
 }
 
 #[tokio::test]
-async fn mck_23_an_old_pull_leaves_its_place() {
+async fn mck_23_an_old_pull_leaves_its_place_and_a_new_one_keeps_it() {
     let s = setup(Options {
-        max_deployments: 1,
-        ttl: Duration::from_secs(1),
+        max_deployments: 2,
+        ttl: Duration::from_secs(3),
         ..Options::default()
     });
-    let (pod, names) = long_names(2);
-    pull_as(&s, &s.ns, &pod, &names[0]).await;
-    noted_soon(&s.ns, &names[0]).await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (pod, names) = long_names(3);
+    let started = tokio::time::Instant::now();
+    for name in &names[..2] {
+        pull_as(&s, &s.ns, &pod, name).await;
+        noted_soon(&s.ns, name).await;
+    }
+    // The second name pulls again, so its place lasts until 5 s. That of the first ends at 3 s.
+    tokio::time::sleep_until(started + Duration::from_secs(2)).await;
     pull_as(&s, &s.ns, &pod, &names[1]).await;
-    noted_soon(&s.ns, &names[1]).await;
+    tokio::time::sleep_until(started + Duration::from_millis(3700)).await;
+    pull_as(&s, &s.ns, &pod, &names[2]).await;
+    noted_soon(&s.ns, &names[2]).await;
+    assert_eq!(places(&s).await, names[1..]);
     assert!(!noted(&s.ns, &names[0]).await);
 }

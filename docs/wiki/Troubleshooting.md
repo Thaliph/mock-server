@@ -552,7 +552,7 @@ The status requires a CRD with the status subresource (upgrade the chart).
 than `MIMIC_STORE_MAX_PUSH_ENDPOINTS` in a direction (256), or the namespace already has
 `MIMIC_STORE_MAX_DEPLOYMENTS` (50) deployments with data. The report is dropped whole.
 
-**`mimic_store_writes_total{result="refused"}` rises and no push gets `507`.** The namespace has more than
+**Controller WARN `pull notes limit reached`; `mimic_store_writes_total{result="refused"}` rises.** The `namespace` has more than
 `MIMIC_STORE_MAX_DEPLOYMENTS` (50) injected deployments without a `MimicWorkload`. The controller does not note the last
 pull of the others. This changes no answer and no status. Raise the variable, or create a `MimicWorkload`.
 

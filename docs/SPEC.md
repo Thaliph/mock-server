@@ -2096,7 +2096,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   | `mimic:v1:{<ns>}:mesh-tls` | hash | (From §7.13) field `<pod>` → the time in ms and the checked `Mimic-Mesh-Tls` value. They come from the last pull of the mesh view or of the gateway view by that pod. It holds no traffic content | each field 5 min, or two times `MIMIC_MESH_WATCH_TIMEOUT` if that is longer, after its last write |
   | `mimic:v1:{<ns>}:mesh-access` | hash | (From §7.14) field `<pod>` → the time in ms and the checked `Mimic-Mesh-Access` value of the last pull of the mesh view by that pod. It holds two counts and a digest, and no traffic content | as `:mesh-tls` |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
-  | `mimic:v1:ns:<ns>:pulls` | sorted set | member `<dep>` that no `MimicWorkload` names and that has a key `:pulls` (§7.7), score = the time of the last pull in ms. At most `MIMIC_STORE_MAX_DEPLOYMENTS` members. It holds no traffic content | min(24 h, `MIMIC_STORE_TTL`) after the last write; each write removes the members that are older |
+  | `mimic:v1:ns:<ns>:pulls` | sorted set | member `<dep>` that no `MimicWorkload` named at its last noted pull (§7.7), score = the time of the last pull in ms. At most `MIMIC_STORE_MAX_DEPLOYMENTS` members. It holds no traffic content | min(24 h, `MIMIC_STORE_TTL`) after the last write; each write removes the members that are older |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
   | `mimic:v1:loads:active` | sorted set | (F11) member `<ns>/<dep>/<uid>`, score = the run's deadline (ms: start + `activeDeadlineSeconds`); the admission script removes members past their score, then refuses a member of a deployment already present (`Busy`) or past `MIMIC_LOAD_MAX_RUNS` members (`ClusterBusy`); the end of a run removes it | none (members expire by score) |
@@ -3226,8 +3226,11 @@ held, measured and summarised, never used to answer a request.
     for a deployment that a `MimicWorkload` names. For another deployment, it first adds the
     deployment to `mimic:v1:ns:<ns>:pulls` (§7.3). When this index already holds
     `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments, the task writes nothing and counts one
-    `mimic_store_writes_total{result="refused"}`. The answer does not change. The status (§7.4) and the
-    load tests (§7.8) read these keys only for a deployment with a `MimicWorkload`, so they lose nothing.
+    `mimic_store_writes_total{result="refused"}`. It also writes one WARN `pull notes limit reached`
+    (`namespace`, `limit`) per namespace per process. The answer does not change. The status (§7.4) and the
+    load tests (§7.8) read these keys only for a deployment with a `MimicWorkload`. When a user creates the
+    `MimicWorkload` of a deployment over the limit, the status shows its pods after their next pull. Before
+    the first list of the `MimicWorkload`s, the limit applies to each deployment.
   - (#609) When the answer carries `mock`, the same task also runs one Lua script, after the
     `:pulls` write. The script does nothing when the deployment is not in the index
     `mimic:v1:ns:<ns>` with a score that is not older than `MIMIC_STORE_TTL`. Otherwise it sets
@@ -9435,8 +9438,9 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   not possible on a TLS stream.
 - Capture is an observability and test tool, not a security boundary: an app container with
   `NET_ADMIN`, or whose image runs as UID 1337 without declaring it in the pod spec, escapes it.
-  A process that runs as root with the capability `SETUID` can take the UID 1337, so it can escape too.
-  Container runtimes give `SETUID` to root by default. The same limit exists in the sidecars of other meshes.
+  A process that runs as root with the default rights of a container runtime can take the UID 1337, so it can
+  escape too. A process that is not root can do so if its image holds a file that gives this UID. The same limit
+  exists in the sidecars of other meshes.
 - `exec` probes are left as they are. A `tcpSocket` probe only checks that the sidecar can
   connect to the app, a `grpc` probe only supports the cleartext `grpc.health.v1` protocol.
 - Rewritten probes depend on the sidecar: while it restarts, the app's liveness probe can fail
@@ -11356,7 +11360,7 @@ Controller integration tests run against a real Valkey and the fake API server a
 | MCK-20 | **C.** A fuzz target feeds arbitrary request parts (method, authority, path, query, headers, body bytes) and egress sets accepted by `EgressSet::from_json` to the signature, lookup, tiers and answer: no panic, and every answer is a miss or satisfies the MCK-04 property. Same CI schedule as DSC-23. |
 | MCK-21 | **I** (controller, then sidecar; #900). Mode on a refusal (§7.7). <ul><li>Controller: with a `MimicWorkload` in `mock` (factor 0.5) and Valkey down, the pull answers `503` with `Mimic-Mode: mock`, `Mimic-Latency-Factor: 0.5`, `Mimic-Mock-Tcp`, `Mimic-Mock-Match` and `Retry-After: 1`, and with no `ETag`. A `507` and a `500` carry the mode headers too. When the mode changes from `discovery` to `mock` while Valkey holds the pull, the `503` carries `mock`. With a cache that is not synced, the `503` carries no mode header.</li><li>Sidecar: with no saved state and no `MIMIC_MODE`, and a controller that answers only `503` with `Mimic-Mode: mock`, the mode becomes `mock` and the state file holds it. The pull still counts as failed. A later `503` without the header, and a `403` with `Mimic-Mode: discovery`, keep `mock` and write no `mode unknown`. A `500` and a `507` with `Mimic-Mode: mock` also change the mode.</li></ul> |
 | MCK-22 | **U** (controller, the watch of the `MimicWorkload`s). The watch can list all the objects again, for example after a restart of the API server. While 200 new lists of the same objects replace the cache, a reader always gets the mode `mock`, the TCP policy `refuse` and the service account of the VM of a deployment. After a list without one of the objects, its deployment is in no `MimicWorkload`. |
-| MCK-23 | **I** (controller, Valkey). Limit of the notes of the pulls (§7.7), with `MIMIC_STORE_MAX_DEPLOYMENTS` at 2. <ul><li>One pod pulls for 5 deployment names that TLS-06 accepts for it. Each answer is `200`. Only 2 names have a key `:pulls`, `:relayed` or `:sets`, and `mimic_store_writes_total{result="refused"}` is 3.</li><li>A name that has a place keeps it: its next pull is noted.</li><li>In the same full namespace, the pull of a deployment that a `MimicWorkload` names is noted, and it takes no place.</li><li>Another namespace has its own places.</li><li>A place is free again when its last pull is older than min(24 h, `MIMIC_STORE_TTL`).</li></ul> |
+| MCK-23 | **I** (controller, Valkey). Limit of the notes of the pulls (§7.7), with `MIMIC_STORE_MAX_DEPLOYMENTS` at 2. <ul><li>One pod pulls for 5 deployment names that TLS-06 accepts for it. Each answer is `200`. Only 2 names have a key `:pulls`, `:relayed` or `:sets`, `mimic_store_writes_total{result="refused"}` is 3, and the log has one WARN.</li><li>A name that has a place keeps it: its next pull is noted.</li><li>In the same full namespace, the pull of a deployment that a `MimicWorkload` names is noted, and it takes no place.</li><li>Another namespace has its own places.</li><li>A place is free again when its last pull is older than min(24 h, `MIMIC_STORE_TTL`), also while another deployment pulls. A deployment that pulls again keeps its place.</li></ul> |
 
 ### 12.12 F11 — Load test of a mocked deployment
 

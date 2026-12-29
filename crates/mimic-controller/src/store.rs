@@ -2337,6 +2337,11 @@ impl Store {
             match admitted {
                 Ok(0) => {
                     self.metrics.write("refused");
+                    let namespace = k.member.split('/').next().unwrap_or_default();
+                    if self.once(namespace, "", "pull notes limit reached") {
+                        let limit = self.config.max_deployments;
+                        tracing::warn!(namespace, limit, "pull notes limit reached");
+                    }
                     return;
                 }
                 Ok(_) => {}
