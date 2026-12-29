@@ -35,7 +35,7 @@ pub use capture::{CaptureBudget, Tap};
 pub use config::DiscoveryConfig;
 pub(crate) use config::parse_names;
 pub use metrics::DiscoveryMetrics;
-pub(crate) use ship::retry_after;
+pub(crate) use ship::retry_after_of;
 pub use ship::{ShipConfig, Shipper, Target};
 pub(crate) use ship::{controller_server_name, controller_target};
 

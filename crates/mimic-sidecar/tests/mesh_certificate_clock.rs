@@ -19,8 +19,6 @@ use certificate_api::{
 use common::{Logs, capture_logs};
 use mimic_core::mesh::tls::TlsMode;
 use mimic_runtime::metrics::Metrics;
-use mimic_sidecar::discovery::Target;
-use mimic_sidecar::mesh::MeshConfig;
 use mimic_sidecar::mesh::certificate::{CertificateClient, CertificateState};
 use rcgen::CertificateParams;
 use tokio::time::{Instant, sleep};
@@ -56,17 +54,7 @@ impl Rig {
         let token = tempfile::tempdir().unwrap();
         let token_file = token.path().join("token");
         std::fs::write(&token_file, "token").unwrap();
-        let config = MeshConfig {
-            enabled: true,
-            target: Some(Target {
-                url: format!("https://{}", api.addr),
-                ca: api.ca_pem.clone(),
-                server_name: None,
-                token_file,
-                workload: "pay".to_string(),
-            }),
-            ..MeshConfig::default()
-        };
+        let url = format!("https://{}", api.addr);
         let state = CertificateState::new(TlsMode::Permissive);
         let mut metrics = Metrics::new("sidecar", "test");
         state.register(&mut metrics);
@@ -78,8 +66,7 @@ impl Rig {
             let by = Duration::from_secs(ahead.unsigned_abs());
             if ahead < 0 { now - by } else { now + by }
         };
-        let client = CertificateClient::new(&config, state.clone())
-            .unwrap()
+        let client = CertificateClient::new(&url, &api.ca_pem, None, token_file, state.clone())
             .unwrap()
             .with_clock(Arc::new(clock), Duration::from_millis(50));
         tokio::spawn(client.run(pending()));

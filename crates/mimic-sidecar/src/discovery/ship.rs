@@ -198,9 +198,15 @@ enum Attempt {
 }
 
 /// A `Retry-After` in seconds, capped at 300 s (spec §7.2); `None` for another form.
-pub(crate) fn retry_after(value: &str) -> Option<Duration> {
+fn retry_after(value: &str) -> Option<Duration> {
     let secs = value.trim().parse::<u64>().ok()?;
     Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+/// The `Retry-After` of `response`, if it is a number of seconds.
+pub(crate) fn retry_after_of(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    retry_after(value.to_str().ok()?)
 }
 
 /// The answer of the controller, or why there is none.
@@ -874,11 +880,7 @@ impl Shipper {
             }
         };
         let code = response.status().as_u16();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(retry_after);
+        let retry_after = retry_after_of(&response);
         let answer = read_capped(response).await;
         let applied = if code == 200 {
             // An acknowledgement says whether it applied the report: nothing else settles it.

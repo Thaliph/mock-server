@@ -248,11 +248,18 @@ async fn run(
         state.register(&mut metrics);
         state
     });
-    let certificates = match &certificate {
-        Some(state) => {
-            CertificateClient::new(&mesh, state.clone()).map_err(std::io::Error::other)?
-        }
-        None => None,
+    let certificates = match (&certificate, &mesh.target) {
+        (Some(state), Some(target)) => Some(
+            CertificateClient::new(
+                &target.url,
+                &target.ca,
+                target.server_name.as_deref(),
+                target.token_file.clone(),
+                state.clone(),
+            )
+            .map_err(std::io::Error::other)?,
+        ),
+        _ => None,
     };
     let follower = match &mesh_state {
         Some(state) => {

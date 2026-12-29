@@ -2,6 +2,7 @@
 //! certification by the controller, renewal at half-life, and leaf certificates issued per SNI.
 
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -401,6 +402,55 @@ pub(crate) fn api_client(
     }
 }
 
+/// Upper bound on a projected service-account token file (kubelet tokens are a few KiB).
+const MAX_TOKEN_BYTES: usize = 64 * 1024;
+
+/// Reads a token file up to [`MAX_TOKEN_BYTES`], refusing oversized or non-UTF-8 files without
+/// reading unbounded bytes into memory.
+pub(crate) async fn read_token_capped(path: &Path) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("token file: {}", e.kind()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TOKEN_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("token file: {}", e.kind()))?;
+    if bytes.len() > MAX_TOKEN_BYTES {
+        return Err("token file: too large".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "token file: not UTF-8".to_string())
+}
+
+/// Why [`post_json`] gives no response.
+pub(crate) enum PostError {
+    /// The token file, with the cause.
+    Token(String),
+    Http(reqwest::Error),
+}
+
+/// Posts the JSON `body` to `url` with the token of `token_file`, which is read for each request: the
+/// kubelet or the operator changes it.
+pub(crate) async fn post_json(
+    http: &reqwest::Client,
+    url: &str,
+    token_file: &Path,
+    body: String,
+) -> Result<reqwest::Response, PostError> {
+    let token = read_token_capped(token_file)
+        .await
+        .map_err(PostError::Token)?;
+    http.post(url)
+        .bearer_auth(token.trim())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(PostError::Http)
+}
+
 /// The body of `response`, read chunk by chunk: an endless answer is refused at the cap, not
 /// buffered.
 pub(crate) async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
@@ -523,7 +573,7 @@ impl CaClient {
 pub(crate) async fn fetch_intermediate(
     http: &reqwest::Client,
     controller_url: &str,
-    token_file: &std::path::Path,
+    token_file: &Path,
     deployment: &str,
     root_der: &[u8],
     now: u64,
@@ -535,7 +585,7 @@ pub(crate) async fn fetch_intermediate(
 pub(crate) async fn fetch_with_root(
     http: &reqwest::Client,
     controller_url: &str,
-    token_file: &std::path::Path,
+    token_file: &Path,
     deployment: &str,
     now: u64,
 ) -> Result<(String, Vec<u8>, Current), Failure> {
@@ -553,27 +603,22 @@ pub(crate) async fn fetch_with_root(
 async fn request_intermediate(
     http: &reqwest::Client,
     controller_url: &str,
-    token_file: &std::path::Path,
+    token_file: &Path,
     deployment: &str,
 ) -> Result<(KeyPair, Answer), Failure> {
     let key = KeyPair::generate().map_err(|e| Failure::Error(e.to_string()))?;
-    // Read for every request: the operator/kubelet rotates the credential file.
-    let token = tokio::fs::read_to_string(token_file)
-        .await
-        .map_err(|e| Failure::Error(format!("token file: {}", e.kind())))?;
     let body = serde_json::json!({
         "deployment": deployment,
         "public_key": STANDARD.encode(key.subject_public_key_info()),
     });
-    let response = http
-        .post(format!("{controller_url}{ENDPOINT}"))
-        .bearer_auth(token.trim())
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body.to_string())
-        .send()
+    let url = format!("{controller_url}{ENDPOINT}");
+    let response = post_json(http, &url, token_file, body.to_string())
         .await
-        // Without the URL: it is the configured one, and nothing else is useful here.
-        .map_err(|e| Failure::Error(e.without_url().to_string()))?;
+        .map_err(|e| match e {
+            PostError::Token(error) => Failure::Error(error),
+            // Without the URL: it is the configured one, and nothing else is useful here.
+            PostError::Http(error) => Failure::Error(error.without_url().to_string()),
+        })?;
     let status = response.status();
     if !status.is_success() {
         return Err(Failure::Error(format!("status {status}")));
