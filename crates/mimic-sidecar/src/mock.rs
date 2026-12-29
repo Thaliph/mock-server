@@ -292,8 +292,10 @@ impl Mock {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mode = self.0.snapshot.mode();
+        // The epoch first: with a switch between the two reads, the table keeps its calls.
+        let epoch = mode.epoch();
         if mode.mode() == Mode::Mock {
-            table.enter(mode.epoch());
+            table.enter(epoch);
         }
         table
     }
