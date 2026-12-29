@@ -21,33 +21,35 @@ MAX_BYTES = 150 * 1024
 DS = {"type": "prometheus", "uid": "${datasource}"}
 UNITS = {"s", "bytes", "Bps", "reqps", "ops", "percentunit", "short"}
 PANEL_TYPES = {"timeseries", "stat", "table", "bargauge", "text"}
-TARGET_LABELS = {"job", "namespace", "pod", "deployment", "load_test"}
+TARGET_LABELS = {"cluster", "job", "namespace", "pod", "deployment", "load_test"}
 # The selectors of section 9.1, expanded in the queries of its tables.
 SELECTORS = {
-    "C": 'job="$controller"',
-    "S": 'job="mimic-sidecar", namespace="$namespace", deployment="$deployment"',
-    "V": 'job="mimic-valkey", namespace="$namespace"',
-    "L": 'job="mimic-load", namespace="$namespace", load_test=~"$load_test"',
+    "C": 'cluster=~"$cluster", job="$controller"',
+    "S": 'cluster=~"$cluster", job="mimic-sidecar", namespace="$namespace", deployment="$deployment"',
+    "V": 'cluster=~"$cluster", job="mimic-valkey", namespace="$namespace"',
+    "L": 'cluster=~"$cluster", job="mimic-load", namespace="$namespace", load_test=~"$load_test"',
 }
 
-Q_CONTROLLER = 'label_values(mimic_build_info{component="controller"}, job)'
-Q_NS_CONTROLLER = 'label_values(mimic_build_info{job="$controller"}, namespace)'
-Q_NS_SIDECAR = 'label_values(mimic_build_info{job="mimic-sidecar"}, namespace)'
-Q_DEPLOYMENT = 'label_values(mimic_build_info{job="mimic-sidecar", namespace="$namespace"}, deployment)'
-Q_LOAD_TEST = 'label_values(mimic_load_in_flight{job="mimic-load", namespace="$namespace"}, load_test)'
+Q_CLUSTER = "label_values(mimic_build_info, cluster)"
+Q_CONTROLLER = 'label_values(mimic_build_info{cluster=~"$cluster", component="controller"}, job)'
+Q_NS_CONTROLLER = 'label_values(mimic_build_info{cluster=~"$cluster", job="$controller"}, namespace)'
+Q_NS_SIDECAR = 'label_values(mimic_build_info{cluster=~"$cluster", job="mimic-sidecar"}, namespace)'
+Q_DEPLOYMENT = 'label_values(mimic_build_info{cluster=~"$cluster", job="mimic-sidecar", namespace="$namespace"}, deployment)'
+Q_LOAD_TEST = 'label_values(mimic_load_in_flight{cluster=~"$cluster", job="mimic-load", namespace="$namespace"}, load_test)'
 # uid -> the variables after `datasource`, with their queries (section 9.1).
 EXPECTED_VARIABLES = {
-    "mimic-controller": [("controller", Q_CONTROLLER)],
-    "mimic-valkey": [("controller", Q_CONTROLLER), ("namespace", Q_NS_CONTROLLER)],
-    "mimic-sidecar": [("namespace", Q_NS_SIDECAR), ("deployment", Q_DEPLOYMENT)],
-    "mimic-discovery": [("controller", Q_CONTROLLER), ("namespace", Q_NS_SIDECAR), ("deployment", Q_DEPLOYMENT)],
+    "mimic-controller": [("cluster", Q_CLUSTER), ("controller", Q_CONTROLLER)],
+    "mimic-valkey": [("cluster", Q_CLUSTER), ("controller", Q_CONTROLLER), ("namespace", Q_NS_CONTROLLER)],
+    "mimic-sidecar": [("cluster", Q_CLUSTER), ("namespace", Q_NS_SIDECAR), ("deployment", Q_DEPLOYMENT)],
+    "mimic-discovery": [("cluster", Q_CLUSTER), ("controller", Q_CONTROLLER), ("namespace", Q_NS_SIDECAR), ("deployment", Q_DEPLOYMENT)],
     "mimic-mock-load": [
+        ("cluster", Q_CLUSTER),
         ("controller", Q_CONTROLLER),
         ("namespace", Q_NS_SIDECAR),
         ("deployment", Q_DEPLOYMENT),
         ("load_test", Q_LOAD_TEST),
     ],
-    "mimic-diagnostic": [("namespace", Q_NS_SIDECAR), ("deployment", Q_DEPLOYMENT)],
+    "mimic-diagnostic": [("cluster", Q_CLUSTER), ("namespace", Q_NS_SIDECAR), ("deployment", Q_DEPLOYMENT)],
 }
 # uid -> {annotation name: expression} that section 9.1 fixes.
 PROCESS_STARTED = "count(time() - process_start_time_seconds{%s} < 60) > 0"
@@ -437,8 +439,11 @@ def check_variables(doc, uid, spec):
     for v in variables[1:]:
         if v.get("type") != "query" or v.get("refresh") != 2 or not v.get("sort"):
             errors.append(f"variable `{v.get('name')}` is not a sorted query variable refreshed on time-range change")
-        if bool(v.get("multi")) != (v.get("name") == "load_test") or bool(v.get("includeAll")) != (v.get("name") == "load_test"):
+        is_multi = v.get("name") in ("cluster", "load_test")
+        if bool(v.get("multi")) != is_multi or bool(v.get("includeAll")) != is_multi:
             errors.append(f"variable `{v.get('name')}` has the wrong multi-value and All setting")
+        if v.get("name") == "cluster" and v.get("allValue") != ".*":
+            errors.append("variable `cluster` must set allValue to `.*` for single-cluster Prometheus")
         errors += [f"variable `{v.get('name')}`: {e}" for e in check_label_values(query_text(v) or "", spec)]
     return errors
 
