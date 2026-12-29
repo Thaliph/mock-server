@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Capped open-model load-test default and closed-loop refusal backoff (#992).** `MimicLoadTest` adds immutable
+  `spec.model` (`open` | `closed`, default `open`) and `spec.maxConsecutiveRefusals`. Omitting `spec.rate` in `open`
+  mode derives `min(MIMIC_LOAD_MAX_RATE, max(pods, concurrency * 10))` with `missed` tracking. Setting `spec.model: closed`
+  enables exponential refusal backoff (`10 ms` to `1000 ms`, reset on non-refused answers) and optional per-worker stop.
 - **Map namespace and time-window filtering with freshness indicators (#973).** `GET /v1/map` and `/ui/map` now accept
   `?namespace=<ns>` (enforced against `MIMIC_UI_AUTHZ_POLICY` when enabled) and `?window=cumulative|5m|15m|1h|24h`,
   backed by bounded 1-minute outbound call buckets in Valkey (`:map_buckets`, 25 h field TTL), and return `window`,

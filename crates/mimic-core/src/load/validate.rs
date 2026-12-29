@@ -9,6 +9,7 @@ const MAX_TIMEOUT_MS: u64 = 60_000;
 /// The numbers of a `MimicLoadTest` spec, durations in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Params {
+    pub model: super::schedule::LoadModel,
     pub concurrency: u64,
     pub rate: Option<u64>,
     pub duration_ms: u64,
@@ -16,6 +17,7 @@ pub struct Params {
     pub timeout_ms: u64,
     pub max_refusal_percent: Option<u64>,
     pub max_error_percent: Option<u64>,
+    pub max_consecutive_refusals: Option<u64>,
 }
 
 /// `MIMIC_LOAD_MAX_CONCURRENCY`, `MIMIC_LOAD_MAX_RATE`, `MIMIC_LOAD_MAX_DURATION`,
@@ -60,6 +62,13 @@ pub fn validate(params: &Params, limits: &Limits) -> Result<(), Invalid> {
             ),
         );
     }
+    if params.model == super::schedule::LoadModel::Closed && params.rate.is_some() {
+        return invalid(
+            "spec.rate",
+            "spec.rate cannot be set when spec.model is closed".to_string(),
+        );
+    }
+    let min_pods = super::schedule::pods(params.concurrency, limits.pod_concurrency);
     if params
         .rate
         .is_some_and(|r| !(1..=limits.max_rate).contains(&r))
@@ -72,14 +81,21 @@ pub fn validate(params: &Params, limits: &Limits) -> Result<(), Invalid> {
             ),
         );
     }
-    if params
-        .rate
-        .is_some_and(|r| r < super::schedule::pods(params.concurrency, limits.pod_concurrency))
-    {
+    if params.rate.is_some_and(|r| r < min_pods) {
         return invalid(
             "spec.rate",
             "spec.rate must be at least the number of generator pods \
              (spec.concurrency / MIMIC_LOAD_POD_CONCURRENCY, rounded up)"
+                .to_string(),
+        );
+    }
+    if params.model == super::schedule::LoadModel::Open
+        && params.rate.is_none()
+        && min_pods > limits.max_rate
+    {
+        return invalid(
+            "spec.rate",
+            "default open-model rate cannot satisfy the generator pod count within MIMIC_LOAD_MAX_RATE"
                 .to_string(),
         );
     }
@@ -119,6 +135,12 @@ pub fn validate(params: &Params, limits: &Limits) -> Result<(), Invalid> {
         return invalid(
             "spec.thresholds.maxErrorPercent",
             "spec.thresholds.maxErrorPercent must be 0 to 100".to_string(),
+        );
+    }
+    if params.max_consecutive_refusals == Some(0) {
+        return invalid(
+            "spec.maxConsecutiveRefusals",
+            "spec.maxConsecutiveRefusals must be at least 1".to_string(),
         );
     }
     Ok(())
