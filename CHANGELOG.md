@@ -13,6 +13,10 @@ All notable changes to mimic are documented in this file. The format follows
   per direction in `mimic_discovery_samples_total{direction,result="stripped"}`, and the controller store now exposes
   `mimic_store_samples_total{direction,result}` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`,
   `dropped_authority_limit`, `evicted`) backed by `Bounded.samples` in `mimic-core`.
+- **Per-parent Gateway API `HTTPRoute` diagnostic view (#1004).** Added `mimic_core::gateway::diagnose::diagnose_routes`
+  and read-only `GET /v1/gateway/routes` (`?namespace=<ns>`) to report `accepted`, `resolved_refs`, `programmed`,
+  listener `allowedRoutes`/hostname checks, backend status (`RefNotPermitted`, `BackendNotFound`, `invalid_kind`), and
+  observed traffic separately from GAMMA mesh `Service` parents.
 - **Capped open-model load-test default and closed-loop refusal backoff (#992).** `MimicLoadTest` adds immutable
   `spec.model` (`open` | `closed`, default `open`) and `spec.maxConsecutiveRefusals`. Omitting `spec.rate` in `open`
   mode derives `min(MIMIC_LOAD_MAX_RATE, max(pods, concurrency * 10))` with `missed` tracking. Setting `spec.model: closed`
