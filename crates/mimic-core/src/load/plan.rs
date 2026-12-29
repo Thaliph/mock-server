@@ -108,12 +108,25 @@ pub struct Plan {
     pub endpoints: Vec<Endpoint>,
 }
 
+/// Weighted traffic coverage of a load plan against all inbound endpoints (spec §7.8, #990).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Coverage {
+    pub total_exchanges: u64,
+    pub covered_exchanges: u64,
+    pub skipped_exchanges: u64,
+    pub coverage_permille: u64,
+    pub coverage_percent: f64,
+    pub skipped_by_reason: BTreeMap<&'static str, u64>,
+}
+
 /// A plan and why the other endpoints are not in it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Planned {
     pub plan: Plan,
     /// Endpoints left out, by reason (`status.skipped`).
     pub skipped: BTreeMap<&'static str, u64>,
+    /// Weighted traffic coverage across all inbound endpoints (`status.coverage`, #990).
+    pub coverage: Coverage,
 }
 
 // Why an endpoint is left out: the keys of `status.skipped`.
@@ -246,24 +259,37 @@ pub fn plan(report: &Report, spec: &Spec) -> Planned {
 /// `plan` with an explicit byte limit, not raised to `MIN_PLAN` (tests).
 pub(super) fn build(report: &Report, spec: &Spec, max_plan: usize) -> Planned {
     let mut skipped: BTreeMap<&'static str, u64> = BTreeMap::new();
-    // Usable endpoints in report order.
-    let mut usable: Vec<Endpoint> = Vec::new();
+    let mut skipped_by_reason: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut total_exchanges: u64 = 0;
+    let mut skip = |reason: &'static str, exchanges: u64| {
+        *skipped.entry(reason).or_default() += 1;
+        let entry = skipped_by_reason.entry(reason).or_default();
+        *entry = entry.saturating_add(exchanges);
+    };
+    // Usable endpoints in report order, paired with their exact observed exchange count.
+    let mut usable: Vec<(Endpoint, u64)> = Vec::new();
     for e in report.endpoints() {
         if e.direction != Direction::Inbound {
             continue;
         }
+        let observed = e
+            .stats
+            .statuses
+            .values()
+            .fold(0u64, |n, c| n.saturating_add(*c));
+        total_exchanges = total_exchanges.saturating_add(observed);
         let key = format!("{} {}", e.method, e.template);
         if e.grpc {
-            *skipped.entry(GRPC).or_default() += 1;
+            skip(GRPC, observed);
             continue;
         }
         if e.stats.statuses.contains_key(&101) {
-            *skipped.entry(UPGRADE).or_default() += 1;
+            skip(UPGRADE, observed);
             continue;
         }
         let listed = spec.include.as_ref().is_none_or(|i| i.contains(&key));
         if !listed || spec.exclude.contains(&key) {
-            *skipped.entry(EXCLUDED).or_default() += 1;
+            skip(EXCLUDED, observed);
             continue;
         }
         let all: Vec<(u64, &recorded::Sample)> = e.stats.samples().iter().collect();
@@ -276,7 +302,7 @@ pub(super) fn build(report: &Report, spec: &Spec, max_plan: usize) -> Planned {
                 .collect()
         };
         if by_class.is_empty() {
-            *skipped.entry(NO_SAMPLE).or_default() += 1;
+            skip(NO_SAMPLE, observed);
             continue;
         }
         let mut samples = Vec::new();
@@ -298,64 +324,89 @@ pub(super) fn build(report: &Report, spec: &Spec, max_plan: usize) -> Planned {
             } else {
                 OPAQUE_BODY
             };
-            *skipped.entry(reason).or_default() += 1;
+            skip(reason, observed);
             continue;
         }
         let fields = e.stats.observed().volatility();
-        usable.push(Endpoint {
-            method: e.method.to_string(),
-            port: e.port,
-            template: e.template.clone(),
-            host: e
-                .stats
-                .hosts
-                .iter()
-                .map(|h| h.as_str())
-                .find(|h| host_ok(h))
-                .map(str::to_string),
-            weight: e
-                .stats
-                .statuses
-                .values()
-                .fold(0u64, |n, c| n.saturating_add(*c))
-                .max(1),
-            volatile: fields
-                .fields()
-                .into_iter()
-                .filter(|f| {
-                    fields.is_volatile(f)
-                        && !fields.is_redacted(f)
-                        && ["query/", "request.header/", "request.body/"]
-                            .iter()
-                            .any(|p| f.starts_with(p))
-                })
-                .map(str::to_string)
-                .collect(),
-            samples,
-        });
+        usable.push((
+            Endpoint {
+                method: e.method.to_string(),
+                port: e.port,
+                template: e.template.clone(),
+                host: e
+                    .stats
+                    .hosts
+                    .iter()
+                    .map(|h| h.as_str())
+                    .find(|h| host_ok(h))
+                    .map(str::to_string),
+                weight: observed.max(1),
+                volatile: fields
+                    .fields()
+                    .into_iter()
+                    .filter(|f| {
+                        fields.is_volatile(f)
+                            && !fields.is_redacted(f)
+                            && ["query/", "request.header/", "request.body/"]
+                                .iter()
+                                .any(|p| f.starts_with(p))
+                    })
+                    .map(str::to_string)
+                    .collect(),
+                samples,
+            },
+            observed,
+        ));
     }
     // The endpoints with the most exchanges, ties in key (report) order.
     if usable.len() > spec.max_endpoints {
         let mut order: Vec<usize> = (0..usable.len()).collect();
-        order.sort_by(|a, b| usable[*b].weight.cmp(&usable[*a].weight).then(a.cmp(b)));
+        order.sort_by(|a, b| usable[*b].0.weight.cmp(&usable[*a].0.weight).then(a.cmp(b)));
         let keep: BTreeSet<usize> = order.into_iter().take(spec.max_endpoints).collect();
-        *skipped.entry(LIMIT).or_default() += (usable.len() - keep.len()) as u64;
-        usable = usable
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| keep.contains(i))
-            .map(|(_, e)| e)
-            .collect();
+        let mut kept = Vec::with_capacity(keep.len());
+        for (i, (ep, observed)) in usable.into_iter().enumerate() {
+            if keep.contains(&i) {
+                kept.push((ep, observed));
+            } else {
+                skip(LIMIT, observed);
+            }
+        }
+        usable = kept;
     }
+    let (endpoints, mut observed_weights): (Vec<Endpoint>, Vec<u64>) = usable.into_iter().unzip();
     let mut plan = Plan {
         credentials: spec.credentials.clone(),
-        endpoints: usable,
+        endpoints,
     };
-    let emptied = shrink(&mut plan, max_plan);
+    let (emptied, shrunk_exchanges) = shrink(&mut plan, &mut observed_weights, max_plan);
     if emptied > 0 {
         *skipped.entry(PLAN_SIZE).or_default() += emptied;
+        let entry = skipped_by_reason.entry(PLAN_SIZE).or_default();
+        *entry = entry.saturating_add(shrunk_exchanges);
     }
-    Planned { plan, skipped }
+    let covered_exchanges = observed_weights
+        .iter()
+        .fold(0u64, |acc, n| acc.saturating_add(*n));
+    let skipped_exchanges = total_exchanges.saturating_sub(covered_exchanges);
+    let coverage_permille = if total_exchanges == 0 {
+        0
+    } else {
+        u64::try_from(u128::from(covered_exchanges) * 1000 / u128::from(total_exchanges))
+            .unwrap_or(1000)
+    };
+    let coverage_percent = (coverage_permille as f64) / 10.0;
+    Planned {
+        plan,
+        skipped,
+        coverage: Coverage {
+            total_exchanges,
+            covered_exchanges,
+            skipped_exchanges,
+            coverage_permille,
+            coverage_percent,
+            skipped_by_reason,
+        },
+    }
 }
 
 fn size(plan: &Plan) -> usize {
@@ -363,13 +414,14 @@ fn size(plan: &Plan) -> usize {
 }
 
 /// Drops the sample with the highest content hash until the plan fits. Returns how many
-/// endpoints were left without sample, and removed.
-fn shrink(plan: &mut Plan, max: usize) -> u64 {
-    let mut emptied = 0;
+/// endpoints were left without sample and removed, along with their summed observed exchanges.
+fn shrink(plan: &mut Plan, observed_weights: &mut Vec<u64>, max: usize) -> (u64, u64) {
+    let mut emptied = 0u64;
+    let mut dropped_exchanges = 0u64;
     loop {
         let excess = size(plan).saturating_sub(max);
         if excess == 0 {
-            return emptied;
+            return (emptied, dropped_exchanges);
         }
         let mut hashes: Vec<(u64, usize)> = plan
             .endpoints
@@ -381,7 +433,7 @@ fn shrink(plan: &mut Plan, max: usize) -> u64 {
         if hashes.is_empty() {
             // Only the skeleton is left, and it does not fit.
             plan.credentials.clear();
-            return emptied;
+            return (emptied, dropped_exchanges);
         }
         // Drop at least the excess in one round, then measure again.
         let mut freed = 0usize;
@@ -393,9 +445,19 @@ fn shrink(plan: &mut Plan, max: usize) -> u64 {
                 samples.remove(at);
             }
         }
-        let before = plan.endpoints.len();
-        plan.endpoints.retain(|e| !e.samples.is_empty());
-        emptied += (before - plan.endpoints.len()) as u64;
+        let mut kept_eps = Vec::with_capacity(plan.endpoints.len());
+        let mut kept_weights = Vec::with_capacity(observed_weights.len());
+        for (ep, obs) in plan.endpoints.drain(..).zip(observed_weights.drain(..)) {
+            if ep.samples.is_empty() {
+                emptied += 1;
+                dropped_exchanges = dropped_exchanges.saturating_add(obs);
+            } else {
+                kept_eps.push(ep);
+                kept_weights.push(obs);
+            }
+        }
+        plan.endpoints = kept_eps;
+        *observed_weights = kept_weights;
     }
 }
 
