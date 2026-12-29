@@ -106,9 +106,11 @@ Do not ask these questions again. A newer decision on an issue wins.
 3. A failing test with the name of the criterion, committed red. Then the code.
 4. A pull request to `main`, from a branch. No stacked pull requests.
 5. One review, with the marker `mimic-review`. A security audit when [`policy.md`](../../.claude/skills/deliver-feature/references/policy.md) asks for it.
-6. `bash .claude/skills/deliver-feature/ship.sh <pr>`: green `ci-ok` and an `APPROVE` newer than the head. Full CI takes about
-   35 minutes. For documentation, `changes` compares the commands and tables that tests read with those at the base of
-   the change. See the log of **Classify the change** for the selected jobs. The weekly and manual CI runs test everything.
+6. `bash .claude/skills/deliver-feature/ship.sh <pr>`: green `ci-ok` and an `APPROVE` newer than the head. Routine pull
+   requests run compile, tests, chart, fuzz, and security checks; cluster, VM, and Compose e2e suites run on pull requests
+   with the `run-e2e` label, on `push` to `main` touching `CHANGELOG.md` (release prep), on workflow/unknown changes,
+   and on the weekly and manual CI runs. For documentation, `changes` compares the commands and tables that tests read
+   with those at the base of the change. See the log of **Classify the change** for the selected jobs.
 7. A release, in this order. Each step needs the one before:
    1. The pull request with the version and the CHANGELOG section. Merge it.
    2. Wait until the CI of `main` is green **on that commit**. The release gates check it.
