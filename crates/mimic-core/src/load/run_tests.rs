@@ -1,6 +1,6 @@
 //! LDT-03, LDT-04 and LDT-05: schedule, results, validation, gate and the run's objects.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use serde_json::{Value, json};
@@ -314,6 +314,76 @@ mod results_tests {
         assert!(serde_json::from_value::<Stats>(bad).is_err());
         let bad = json!({"requests": 1, "missed": 0, "statuses": {}, "errors": {"dns": 1}, "latency": {}});
         assert!(serde_json::from_value::<Stats>(bad).is_err());
+    }
+
+    /// The paths of `status.results` in the MimicLoadTest CRD, each with its type.
+    /// `scripts/check-chart.sh` compares this file with the CRD.
+    const RESULTS_KEYS: &str = include_str!("results_keys.txt");
+
+    /// One line `<path> <type>` for each leaf of `value`; the items of a list have the path `<list>[]`.
+    fn leaves(path: &str, value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    leaves(&format!("{path}.{key}"), value, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    leaves(&format!("{path}[]"), item, out);
+                }
+            }
+            Value::String(_) => {
+                out.insert(format!("{path} string"));
+            }
+            Value::Number(n) if n.is_u64() => {
+                out.insert(format!("{path} integer"));
+            }
+            _ => panic!("{path} is not a text or a whole number"),
+        }
+    }
+
+    #[test]
+    fn crv_04_the_summary_has_the_paths_of_results_keys_and_no_other() {
+        let mut stats = Stats::default();
+        for status in [200, 300, 400, 500] {
+            stats.response(status, 10);
+        }
+        // A new kind does not compile here until the list has it.
+        let kinds = [
+            ErrorKind::Timeout,
+            ErrorKind::Connect,
+            ErrorKind::Reset,
+            ErrorKind::Protocol,
+            ErrorKind::Refused,
+            ErrorKind::Unverified,
+        ];
+        for kind in kinds {
+            match kind {
+                ErrorKind::Timeout
+                | ErrorKind::Connect
+                | ErrorKind::Reset
+                | ErrorKind::Protocol
+                | ErrorKind::Refused
+                | ErrorKind::Unverified => stats.error(kind),
+            }
+        }
+        for reason in Reason::trusted_inbound() {
+            stats.refusal(MimicError::new(reason).expect("an inbound refusal"));
+        }
+        let plan = Plan {
+            endpoints: vec![endpoint("GET", "/a"); 64],
+            ..plan2()
+        };
+        let pods = [PodResults {
+            endpoints: vec![stats; 64],
+        }];
+        let results = serde_json::to_value(summary(&plan, &pods, 1_000)).expect("JSON");
+        assert_eq!(results["endpoints"].as_array().map(Vec::len), Some(64));
+        let mut got = BTreeSet::new();
+        leaves("results", &results, &mut got);
+        let want: BTreeSet<String> = RESULTS_KEYS.lines().map(str::to_string).collect();
+        assert_eq!(got, want);
     }
 
     /// Every object key and string of a JSON value.

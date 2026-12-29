@@ -918,8 +918,8 @@ mc_denied "mesh with only a Service target" msh-d12 "$mc_svc
   mesh: {enabled: false}"
 mc_denied "loadBalancer with only a Deployment target" msh-d13 "$mc_dep
   loadBalancer: {slowStart: 30s}"
-mc_denied "a slowStart that is not <n>s" msh-d14 "$mc_svc
-  loadBalancer: {slowStart: 5m}"
+mc_denied "a slowStart that is not a duration" msh-d14 "$mc_svc
+  loadBalancer: {slowStart: soon}"
 mc_denied "a slowStart over 3600s" msh-d17 "$mc_svc
   loadBalancer: {slowStart: 9999s}"
 mc_denied "a targetRef with an empty namespace" msh-d18 '  targetRefs: [{group: apps, kind: Deployment, name: cart, namespace: ""}]'
@@ -971,6 +971,29 @@ mc_denied_with retries "retries with only a Deployment target" rty-d9 "$mc_dep
   retries: 3"
 mc_denied_with retryBudget "retryBudget with only a Deployment target" rty-d10 "$mc_dep
   retryBudget: {percent: 10}"
+# CRV-02 (#930): the durations with h, m and s, and their bounds.
+log "crv_02: the durations of a MimicConfig accept h, m and s within their bounds"
+mc_id=crv_02
+mc_duration() { # mc_duration <field> <value>: the spec that sets one of the three durations, as a string
+  case $1 in
+    slowStart) printf '%s\n  loadBalancer: {slowStart: "%s"}' "$mc_svc" "$2" ;;
+    window) printf '%s\n  retryBudget: {window: "%s"}' "$mc_svc" "$2" ;;
+    baseEjectionTime) printf '%s\n  outlierDetection: {baseEjectionTime: "%s"}' "$mc_svc" "$2" ;;
+  esac
+}
+for item in "slowStart 0s" "slowStart 30s" "slowStart 1m" "slowStart 1m30s" "slowStart 1h" "window 1m" "baseEjectionTime 5m"; do
+  read -r field value <<<"$item"
+  mc_accepted "$field $value" crv-a1 "$(mc_duration "$field" "$value")"
+done
+for item in "slowStart 1h1s" "window 0s" "window 61s" "baseEjectionTime 0s" "baseEjectionTime 5m1s"; do
+  read -r field value <<<"$item"
+  mc_denied_with "$field" "$field $value" crv-d1 "$(mc_duration "$field" "$value")"
+done
+for field in slowStart window baseEjectionTime; do
+  for value in 500ms 1.5s -1s 30 "" 1s1s1s1s; do
+    mc_denied_with "$field" "$field '$value'" crv-d1 "$(mc_duration "$field" "$value")"
+  done
+done
 # FLT-05 (#452): faults, bounds and target kinds.
 log "flt_05: the MimicConfig CRD accepts faults within their bounds and refuses each one out of them"
 mc_id=flt_05
@@ -1040,7 +1063,7 @@ mc_id=msh_17
 kubectl -n default delete mimicconfig adm-a1 adm-a2 adm-a3 --ignore-not-found >/dev/null
 kubectl -n default delete mimicconfig flt-a1 flt-a2 flt-a3 flt-a4 flt-a5 --ignore-not-found >/dev/null
 kubectl -n default delete mimicconfig rty-a1 rty-a2 rty-a3 rty-a4 rty-a5 rty-a6 rty-a7 rty-a8 --ignore-not-found >/dev/null
-kubectl -n default delete mimicconfig msh1 msh2 msh3 msh4 --ignore-not-found >/dev/null
+kubectl -n default delete mimicconfig msh1 msh2 msh3 msh4 crv-a1 --ignore-not-found >/dev/null
 
 # The webhook configuration: three webhooks, one per path, fail open (HA-01), 2 s, pods only, system namespaces excluded.
 hooks=$(kubectl get mutatingwebhookconfiguration $cfg -o jsonpath='{range .webhooks[*]}{.failurePolicy} {.sideEffects} {.reinvocationPolicy} {.timeoutSeconds} {.rules[0].operations[*]} {.rules[0].resources[*]} {.clientConfig.service.path} {.clientConfig.service.port}{"\n"}{end}')
