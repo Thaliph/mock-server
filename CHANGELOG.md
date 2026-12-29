@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Capped open-model load-test default and closed-loop refusal backoff (#992).** `MimicLoadTest` adds immutable
+  `spec.model` (`open` | `closed`, default `open`) and `spec.maxConsecutiveRefusals`. Omitting `spec.rate` in `open`
+  mode derives `min(MIMIC_LOAD_MAX_RATE, max(pods, concurrency * 10))` with `missed` tracking. Setting `spec.model: closed`
+  enables exponential refusal backoff (`10 ms` to `1000 ms`, reset on non-refused answers) and optional per-worker stop.
 - **Map namespace and time-window filtering with freshness indicators (#973).** `GET /v1/map` and `/ui/map` now accept
   `?namespace=<ns>` (enforced against `MIMIC_UI_AUTHZ_POLICY` when enabled) and `?window=cumulative|5m|15m|1h|24h`,
   backed by bounded 1-minute outbound call buckets in Valkey (`:map_buckets`, 25 h field TTL), and return `window`,
@@ -138,6 +142,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Security
 
+- **Zeroized mesh key generation (#934).** `MeshKey::generate` now draws scalar bytes into `zeroize::Zeroizing` and
+  encodes temporary PKCS#8 DER bytes with `p256::SecretKey` and `SecretDocument` (`ZeroizeOnDrop`) instead of leaving an
+  unzeroized `ring::pkcs8::Document` buffer on the stack.
 - **Images of the monitoring (#1022).** Prometheus 3.17.0, Grafana 13.3.3 and Redis exporter 1.100.0. CI now scans the images of
   other projects that the chart installs, each week and when a pin changes. `images/trivyignore.yaml` lists the CVEs that remain,
   with a reason and an end date for each one.
