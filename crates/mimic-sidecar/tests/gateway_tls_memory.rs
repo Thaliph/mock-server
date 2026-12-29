@@ -290,6 +290,10 @@ impl TlsPump {
 
 fn open_stalled_tls(port: u16, cfg: &Arc<ClientConfig>) -> Vec<TlsPump> {
     let mut pumps: Vec<TlsPump> = (0..CAP).map(|_| TlsPump::handshake(port, cfg)).collect();
+    let peers: Vec<u16> = pumps
+        .iter()
+        .map(|p| p.stream.local_addr().unwrap().port())
+        .collect();
     let batch = b"GET / HTTP/1.1\r\nHost: app.example\r\n\r\n".repeat(64);
     let deadline = Instant::now() + Duration::from_secs(90);
     while Instant::now() < deadline {
@@ -308,12 +312,13 @@ fn open_stalled_tls(port: u16, cfg: &Arc<ClientConfig>) -> Vec<TlsPump> {
         }
         if !wrote_any {
             std::thread::sleep(Duration::from_millis(50));
-            if server_is_stalled(port, CAP) {
+            if server_is_stalled(port, &peers) {
                 break;
             }
         }
     }
-    server_stalled(port, CAP, Duration::from_secs(10));
+    server_stalled(port, &peers, Duration::from_secs(10))
+        .unwrap_or_else(|snap| panic!("TLS connections did not stall on {port}: {snap:?}"));
     pumps
 }
 
@@ -333,8 +338,12 @@ fn open_stalled_h2(port: u16, cfg: &Arc<ClientConfig>) -> Vec<TlsPump> {
             (pump, 3)
         })
         .collect();
+    let peers: Vec<u16> = pumps
+        .iter()
+        .map(|(p, _)| p.stream.local_addr().unwrap().port())
+        .collect();
     let deadline = Instant::now() + Duration::from_secs(90);
-    while Instant::now() < deadline && !server_is_stalled(port, CAP) {
+    while Instant::now() < deadline && !server_is_stalled(port, &peers) {
         let queues = server_queues_by_peer(port);
         for (pump, next) in &mut pumps {
             let peer = pump.stream.local_addr().unwrap().port();
@@ -355,7 +364,8 @@ fn open_stalled_h2(port: u16, cfg: &Arc<ClientConfig>) -> Vec<TlsPump> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    server_stalled(port, CAP, Duration::from_secs(10));
+    server_stalled(port, &peers, Duration::from_secs(10))
+        .unwrap_or_else(|snap| panic!("TLS H2 connections did not stall on {port}: {snap:?}"));
     pumps.into_iter().map(|(pump, _)| pump).collect()
 }
 

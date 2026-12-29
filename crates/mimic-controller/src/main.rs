@@ -66,6 +66,8 @@ struct Config {
     /// `MIMIC_ASSET_IMPORT`: the import route of mock asset files is open (spec §7.5, #709).
     asset_import: bool,
     ui_peers: ui::Peers,
+    /// `MIMIC_UI_AUTHZ_POLICY`, `MIMIC_MUTATION_API`, `MIMIC_MUTATION_MAX_DURATION` (spec §7.5, §10.2, #1003).
+    ui_authz: ui::mutations::AuthzConfig,
     /// `MIMIC_ENVIRONMENT`: the environment named in an exported asset file (spec §10.2).
     environment: Option<String>,
 }
@@ -109,6 +111,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         &webhook.inject.controller_url,
     )?;
     let ui_peers = ui::Peers::from_env(env, local.is_some())?;
+    let ui_authz = ui::mutations::AuthzConfig::from_env(env)?;
     Ok(Config {
         local,
         common: CommonConfig::from_env(env, DEFAULT_ADMIN)?,
@@ -124,6 +127,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         gateway,
         asset_import: env.parse_or("MIMIC_ASSET_IMPORT", false)?,
         ui_peers,
+        ui_authz,
         environment: ui::environment(env)?,
     })
 }
@@ -398,6 +402,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     .layer(axum::Extension(ui::asset_import::Import::new(
         config.asset_import,
     )))
+    .layer(axum::Extension(Arc::new(config.ui_authz)))
     .layer(axum::Extension(config.ui_peers));
     let (sink, reader): (
         Arc<dyn status::StatusSink>,
