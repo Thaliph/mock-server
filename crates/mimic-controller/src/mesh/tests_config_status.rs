@@ -135,7 +135,11 @@ fn controller(cluster: &Cluster) -> Arc<Hub> {
 async fn crv_03_each_condition_has_the_six_fields_and_an_empty_message_is_present() {
     let cluster = Cluster::new(&["scoring"]);
     let hub = controller(&cluster);
-    assert!(status::pass(&hub, &mut Default::default(), &cluster, T1).await);
+    assert!(
+        status::pass(&hub, &mut Default::default(), &cluster, T1)
+            .await
+            .is_none()
+    );
     assert_eq!(
         cluster.condition("Accepted"),
         json!({"type": "Accepted", "status": "True", "reason": "Accepted", "message": "",
@@ -166,13 +170,13 @@ async fn crv_03_only_a_change_of_the_status_moves_the_transition_time_of_that_co
     let cluster = Cluster::new(&["scoring"]);
     let hub = controller(&cluster);
     let mut sent = Default::default();
-    assert!(status::pass(&hub, &mut sent, &cluster, T1).await);
+    assert!(status::pass(&hub, &mut sent, &cluster, T1).await.is_none());
     cluster.deliver(&hub);
 
     // `Accepted` goes from True to False.
     hub.feed_deployments(Event::Delete(key("shop", "cart")));
     hub.publish_now();
-    assert!(status::pass(&hub, &mut sent, &cluster, T2).await);
+    assert!(status::pass(&hub, &mut sent, &cluster, T2).await.is_none());
     assert_eq!(cluster.condition("Accepted")["reason"], "TargetNotFound");
     assert_eq!(cluster.since("Accepted"), T2);
     assert_eq!(cluster.since("ResolvedRefs"), T1);
@@ -182,7 +186,7 @@ async fn crv_03_only_a_change_of_the_status_moves_the_transition_time_of_that_co
     let before = cluster.condition("ResolvedRefs")["message"].clone();
     cluster.edit(&["scoring", "other"]);
     cluster.deliver(&hub);
-    assert!(status::pass(&hub, &mut sent, &cluster, T3).await);
+    assert!(status::pass(&hub, &mut sent, &cluster, T3).await.is_none());
     let refs = cluster.condition("ResolvedRefs");
     assert_ne!(refs["message"], before, "the message did not change");
     assert_eq!(refs["observedGeneration"], 2);
@@ -197,15 +201,15 @@ async fn crv_03_two_controllers_end_with_one_time_and_send_nothing_more() {
     let (a, b) = (controller(&cluster), controller(&cluster));
     let (mut sent_a, mut sent_b) = (Default::default(), Default::default());
     // Both read the object without a status, so both apply it, a second apart.
-    assert!(status::pass(&a, &mut sent_a, &cluster, T1).await);
-    assert!(status::pass(&b, &mut sent_b, &cluster, T2).await);
+    assert!(status::pass(&a, &mut sent_a, &cluster, T1).await.is_none());
+    assert!(status::pass(&b, &mut sent_b, &cluster, T2).await.is_none());
     // Before the watch delivers the result, a pass does not send the same thing again.
-    assert!(status::pass(&a, &mut sent_a, &cluster, T3).await);
+    assert!(status::pass(&a, &mut sent_a, &cluster, T3).await.is_none());
     assert_eq!(cluster.requests(), 2);
     cluster.deliver(&a);
     cluster.deliver(&b);
-    assert!(status::pass(&a, &mut sent_a, &cluster, T3).await);
-    assert!(status::pass(&b, &mut sent_b, &cluster, T3).await);
+    assert!(status::pass(&a, &mut sent_a, &cluster, T3).await.is_none());
+    assert!(status::pass(&b, &mut sent_b, &cluster, T3).await.is_none());
     assert_eq!(cluster.requests(), 2);
     assert_eq!(cluster.since("Accepted"), T2);
 }
@@ -214,16 +218,20 @@ async fn crv_03_two_controllers_end_with_one_time_and_send_nothing_more() {
 async fn crv_03_a_new_controller_keeps_the_transition_times_that_it_lists() {
     let cluster = Cluster::new(&["scoring"]);
     let old = controller(&cluster);
-    assert!(status::pass(&old, &mut Default::default(), &cluster, T1).await);
+    assert!(
+        status::pass(&old, &mut Default::default(), &cluster, T1)
+            .await
+            .is_none()
+    );
 
     let new = controller(&cluster);
     let mut sent = Default::default();
-    assert!(status::pass(&new, &mut sent, &cluster, T3).await);
+    assert!(status::pass(&new, &mut sent, &cluster, T3).await.is_none());
     assert_eq!(cluster.requests(), 1, "nothing changed");
     // Its first apply keeps the times too.
     cluster.edit(&["other"]);
     cluster.deliver(&new);
-    assert!(status::pass(&new, &mut sent, &cluster, T3).await);
+    assert!(status::pass(&new, &mut sent, &cluster, T3).await.is_none());
     assert_eq!(cluster.requests(), 2);
     assert_eq!(cluster.condition("Accepted")["observedGeneration"], 2);
     for kind in ["Accepted", "ResolvedRefs"] {
@@ -245,6 +253,7 @@ async fn crv_03_the_writer_follows_the_watch_and_tries_a_failed_apply_again() {
     assert_eq!(cluster.condition("Accepted")["status"], "True");
 
     // Somebody empties the status: the event of the watch is enough, the config is the same.
+    tokio::time::sleep(Duration::from_secs(30)).await;
     {
         let mut object = cluster.object.lock().unwrap();
         object["status"] = json!({});
@@ -255,4 +264,72 @@ async fn crv_03_the_writer_follows_the_watch_and_tries_a_failed_apply_again() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(cluster.requests(), 3);
     assert_eq!(cluster.condition("Accepted")["status"], "True");
+}
+
+#[tokio::test]
+async fn crv_03_a_status_of_another_generation_than_the_config_waits() {
+    let cluster = Cluster::new(&["scoring"]);
+    let hub = controller(&cluster);
+    let mut sent = Default::default();
+    // The status of generation 2 is there before the spec of generation 2.
+    cluster.edit(&["other"]);
+    let (key, value) = convert::config_and_status(&cluster.typed()).unwrap();
+    let (config, observed) = Event::Apply(key, value).split();
+    hub.feed_config_status(observed);
+    hub.publish_now();
+    assert!(status::pass(&hub, &mut sent, &cluster, T1).await.is_none());
+    assert_eq!(cluster.requests(), 0);
+    hub.feed_configs(config);
+    hub.publish_now();
+    assert!(status::pass(&hub, &mut sent, &cluster, T1).await.is_none());
+    assert_eq!(cluster.requests(), 1);
+    assert_eq!(cluster.condition("Accepted")["observedGeneration"], 2);
+}
+
+/// The watch of each hub delivers each new version of the object after 5 ms.
+async fn watch(cluster: Arc<Cluster>, hubs: [Arc<Hub>; 2]) {
+    let mut seen = Value::Null;
+    loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let object = cluster.typed();
+        let version = json!(object.metadata.resource_version);
+        if version == seen {
+            continue;
+        }
+        seen = version;
+        for hub in &hubs {
+            let (key, (_, observed)) = convert::config_and_status(&object).unwrap();
+            hub.feed_config_status(Event::Apply(key, observed));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn crv_03_two_controllers_that_do_not_agree_write_every_30_seconds_at_most() {
+    let cluster = Arc::new(Cluster::new(&[]));
+    let (a, b) = (controller(&cluster), controller(&cluster));
+    // `b` does not know the Deployment.
+    b.feed_deployments(Event::Delete(key("shop", "cart")));
+    b.publish_now();
+    for hub in [&a, &b] {
+        tokio::spawn(status::run(hub.clone(), cluster.clone()));
+    }
+    tokio::spawn(watch(cluster.clone(), [a.clone(), b.clone()]));
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert_eq!(cluster.requests(), 2);
+    tokio::time::sleep(Duration::from_secs(271)).await;
+    let requests = cluster.requests();
+    assert!(
+        (12..=22).contains(&requests),
+        "{requests} requests in 300 s"
+    );
+
+    // A new result does not wait, and then nothing more is sent.
+    put_deployment(&b, "shop", "cart");
+    b.publish_now();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(cluster.condition("Accepted")["status"], "True");
+    let settled = cluster.requests();
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(cluster.requests(), settled);
 }

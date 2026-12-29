@@ -417,13 +417,13 @@ async fn msh_25_statuses_are_applied_by_mimic_mesh_once_and_a_failed_apply_is_re
     let mut sent = Default::default();
     *sink.fail.lock().unwrap() = true;
     assert!(
-        !status::pass(&hub, &mut sent, &sink, NOW).await,
+        status::pass(&hub, &mut sent, &sink, NOW).await.is_some(),
         "a failure is reported"
     );
     assert!(sink.applied.lock().unwrap().is_empty());
     *sink.fail.lock().unwrap() = false;
-    assert!(status::pass(&hub, &mut sent, &sink, NOW).await);
-    assert!(status::pass(&hub, &mut sent, &sink, NOW).await);
+    assert!(status::pass(&hub, &mut sent, &sink, NOW).await.is_none());
+    assert!(status::pass(&hub, &mut sent, &sink, NOW).await.is_none());
     let applied = sink.applied.lock().unwrap();
     assert_eq!(applied.len(), 1, "an unchanged status is not applied again");
     let (ns, name, body) = &applied[0];

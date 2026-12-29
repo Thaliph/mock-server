@@ -1666,8 +1666,6 @@ jq -e '."x-kubernetes-validations"[0].rule | contains("self.thresholds")' <<<"$l
   || fail "ldt_21: spec.thresholds is missing from MimicLoadTest immutability CEL rule"
 echo "ldt_21: MimicLoadTest spec.thresholds schema and immutability rule match spec"
 
-echo "chart checks passed"
-
 # CRV-01 (#930): each CRD of mimic lists v1alpha1 (served, stored) and v1 (listed only), with one schema.
 crv_01() { # crv_01 <rendered file>: prints one line for each CRD that breaks a rule, and the number of CRDs on the last line
   yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .spec.group == "mimic.platform.io")' "$1" | jq -rs '
@@ -1719,3 +1717,5 @@ echo "crv_04: status.results of MimicLoadTest has the fields of load::summary, a
 # the step Serve of §7.16; until then, only its unit tests run.
 python3 -I scripts/test_check_crd_compat.py >/dev/null 2>&1 || fail "crv_05: scripts/test_check_crd_compat.py"
 echo "crv_05: the unit tests of scripts/check-crd-compat.py pass"
+
+echo "chart checks passed"

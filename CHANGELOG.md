@@ -21,6 +21,8 @@ All notable changes to mimic are documented in this file. The format follows
   serves `v1`.
 - **Durations of `MimicConfig` (#930).** `loadBalancer.slowStart`, `retryBudget.window` and
   `outlierDetection.baseEjectionTime` also accept hours and minutes, for example `1m30s`. The limits do not change.
+  Before you go back to an older release, write these durations in seconds again (`90s`): its CRD refuses each edit of an
+  object that has the new form.
 - **Conditions of `MimicConfig` (#930).** Each condition of the status now has `lastTransitionTime` and `message`, as a standard
   Kubernetes condition. During the update of the controller, an old pod can log `MimicConfig status not applied`. The new
   pod then writes the status. The settings of the mesh do not change.

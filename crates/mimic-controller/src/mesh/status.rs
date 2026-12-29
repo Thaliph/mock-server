@@ -30,7 +30,8 @@ use crate::lenient::Lenient;
 
 pub const FIELD_MANAGER: &str = "mimic-mesh";
 
-/// A failed apply is tried again after this long without another change.
+/// A failed apply is tried again after this long without another change. The same result is applied
+/// again to one config after this long at the earliest.
 const RETRY: Duration = Duration::from_secs(30);
 
 /// Forced: `status.conditions` belongs to this manager alone, so a conflict is no second owner
@@ -105,20 +106,32 @@ fn body(name: &str, conditions: &[Value]) -> Value {
     })
 }
 
+/// The last status that this process applied to a config.
+pub struct Applied {
+    /// The `resourceVersion` that the apply was computed from: the config is not decided again
+    /// before the watch delivers another one.
+    resource_version: String,
+    generation: i64,
+    status: ConfigStatus,
+    at: Instant,
+}
+
 /// One pass over the published snapshot: applies the conditions that differ from the cluster's
-/// (spec §7.4 "Mode applied", "Write only on change"). `sent` holds the `resourceVersion` that an
-/// apply was computed from: a config is not decided again before the watch delivers another one.
-/// False when an apply failed: it is tried again at the next pass.
+/// (spec §7.4 "Mode applied", "Write only on change"). When the cluster no longer holds a result
+/// of this process that is still the same, another writer replaced it: that result waits `RETRY`
+/// (spec §7.16), so that two replicas that do not agree do not write without end.
+/// Returns when the next pass must run without another change.
 pub async fn pass(
     hub: &Hub,
-    sent: &mut BTreeMap<Key, String>,
+    sent: &mut BTreeMap<Key, Applied>,
     sink: &dyn StatusSink,
     now: &str,
-) -> bool {
+) -> Option<Instant> {
     let published = hub.published();
     let statuses = statuses(&published.snapshot);
     sent.retain(|key, _| statuses.contains_key(key));
-    let mut all = true;
+    let mut again: Option<Instant> = None;
+    let mut wake = |at: Instant| again = Some(again.map_or(at, |before| before.min(at)));
     for config in &published.snapshot.configs {
         let key = (config.namespace.clone(), config.name.clone());
         let (Some(status), Some(observed)) = (statuses.get(&key), hub.observed_config(&key)) else {
@@ -126,7 +139,9 @@ pub async fn pass(
         };
         // The snapshot or the watch is behind the other: the next publication decides.
         if observed.generation != config.generation
-            || sent.get(&key) == Some(&observed.resource_version)
+            || sent
+                .get(&key)
+                .is_some_and(|a| a.resource_version == observed.resource_version)
         {
             continue;
         }
@@ -134,12 +149,26 @@ pub async fn pass(
         if conditions.iter().all(|c| observed.conditions.contains(c)) {
             continue;
         }
+        if let Some(last) = sent.get(&key)
+            && last.generation == config.generation
+            && last.status == *status
+            && last.at.elapsed() < RETRY
+        {
+            wake(last.at + RETRY);
+            continue;
+        }
         match sink.apply(&key.0, &key.1, &body(&key.1, &conditions)).await {
             Ok(()) => {
-                sent.insert(key, observed.resource_version);
+                let applied = Applied {
+                    resource_version: observed.resource_version,
+                    generation: config.generation,
+                    status: status.clone(),
+                    at: Instant::now(),
+                };
+                sent.insert(key, applied);
             }
             Err(error) => {
-                all = false;
+                wake(Instant::now() + RETRY);
                 tracing::warn!(
                     namespace = key.0,
                     name = key.1,
@@ -149,7 +178,7 @@ pub async fn pass(
             }
         }
     }
-    all
+    again
 }
 
 /// Applies the statuses for every publication and every config read, for ever.
@@ -160,7 +189,10 @@ pub async fn run(hub: Arc<Hub>, sink: Arc<dyn StatusSink>) {
     loop {
         let synced = published.borrow_and_update().synced;
         observed.borrow_and_update();
-        let settled = !synced || pass(&hub, &mut sent, &*sink, &clock()).await;
+        let again = match synced {
+            true => pass(&hub, &mut sent, &*sink, &clock()).await,
+            false => None,
+        };
         tokio::select! {
             changed = published.changed() => {
                 if changed.is_err() {
@@ -172,7 +204,7 @@ pub async fn run(hub: Arc<Hub>, sink: Arc<dyn StatusSink>) {
                     return;
                 }
             }
-            () = tokio::time::sleep(RETRY), if !settled => {}
+            () = tokio::time::sleep_until(again.unwrap_or_else(Instant::now)), if again.is_some() => {}
         }
     }
 }
