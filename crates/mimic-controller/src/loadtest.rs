@@ -408,6 +408,12 @@ impl Tests {
             .collect()
     }
 
+    /// What `pick` takes from each test, without a copy of the others.
+    pub fn select<T>(&self, pick: impl Fn(&Test) -> Option<T>) -> Vec<T> {
+        let items = self.items.read().unwrap_or_else(PoisonError::into_inner);
+        items.values().filter_map(pick).collect()
+    }
+
     /// Every test, oldest first (then by namespace and name).
     pub fn list(&self) -> Vec<Test> {
         let mut tests: Vec<Test> = self

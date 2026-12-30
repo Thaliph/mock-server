@@ -23,11 +23,41 @@ pub const KEPT_MS: u64 = 10 * 60 * 1000;
 /// The most runs in the series; the last ones to end stay.
 pub const MAX_RUNS: usize = 64;
 
+/// A clock of another replica can be ahead by this much; a later end is not an end.
+const AHEAD_MS: u64 = 60 * 1000;
+/// The reasons of a run that ended (spec §7.8). A status can hold any text, and a label must
+/// have few values: another reason is `other`.
+pub const REASONS: [&str; 18] = [
+    "Busy",
+    "ClusterBusy",
+    "Completed",
+    "Disabled",
+    "Invalid",
+    "IsolationViolation",
+    "JobFailed",
+    "ModeLeft",
+    "NamespaceBusy",
+    "NoEndpoints",
+    "NoReport",
+    "NoTargets",
+    "NotMock",
+    "Stopped",
+    "StoreFull",
+    "ThresholdExceeded",
+    "TooManyPending",
+    "Unverified",
+];
+
 #[derive(Debug)]
 pub struct RunResults(pub Arc<Tests>);
 
 struct Run {
-    test: Test,
+    namespace: String,
+    deployment: String,
+    name: String,
+    uid: String,
+    phase: String,
+    reason: &'static str,
     ended_ms: u64,
     total: Row,
 }
@@ -38,29 +68,36 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// The run of `test`, when it ended with results.
-fn run(test: Test) -> Option<Run> {
+/// The run of `test`, when it ended with results in the [`KEPT_MS`] before `now_ms`.
+fn run(test: &Test, now_ms: u64) -> Option<Run> {
     if !test.ended() {
         return None;
     }
     let end = OffsetDateTime::parse(test.status.get("endTime")?.as_str()?, &Rfc3339).ok()?;
+    let ended_ms = u64::try_from(end.unix_timestamp_nanos() / 1_000_000).ok()?;
+    if now_ms.saturating_sub(ended_ms) >= KEPT_MS || ended_ms.saturating_sub(now_ms) > AHEAD_MS {
+        return None;
+    }
     let total = Row::deserialize(test.status.get("results")?.get("total")?).ok()?;
     Some(Run {
-        ended_ms: u64::try_from(end.unix_timestamp_nanos() / 1_000_000).ok()?,
+        namespace: test.namespace.clone(),
+        deployment: test.deployment.clone(),
+        name: test.name.clone(),
+        uid: test.uid.clone(),
+        phase: test.phase().to_string(),
+        reason: REASONS
+            .into_iter()
+            .find(|known| *known == test.reason())
+            .unwrap_or("other"),
+        ended_ms,
         total,
-        test,
     })
 }
 
 /// The runs of the series at `now_ms`, the last one to end first.
 fn recent(tests: &Tests, now_ms: u64) -> Vec<Run> {
-    let mut runs: Vec<Run> = tests
-        .list()
-        .into_iter()
-        .filter_map(run)
-        .filter(|run| now_ms.saturating_sub(run.ended_ms) < KEPT_MS)
-        .collect();
-    runs.sort_by(|a, b| (b.ended_ms, &b.test.uid).cmp(&(a.ended_ms, &a.test.uid)));
+    let mut runs = tests.select(|test| run(test, now_ms));
+    runs.sort_by(|a, b| (b.ended_ms, &b.uid).cmp(&(a.ended_ms, &a.uid)));
     runs.truncate(MAX_RUNS);
     runs
 }
@@ -92,10 +129,10 @@ fn family<const N: usize>(
     for run in runs {
         for (own, value) in values(run) {
             let mut labels = vec![
-                ("run_namespace", run.test.namespace.clone()),
-                ("deployment", run.test.deployment.clone()),
-                ("load_test", run.test.name.clone()),
-                ("run", run_id(&run.test.uid)),
+                ("run_namespace", run.namespace.clone()),
+                ("deployment", run.deployment.clone()),
+                ("load_test", run.name.clone()),
+                ("run", run_id(&run.uid)),
             ];
             labels.extend(own);
             ConstGauge::new(value).encode(metric.encode_family(&labels)?)?;
@@ -132,8 +169,8 @@ impl RunResults {
             &runs,
             |run| {
                 let labels = [
-                    ("phase", run.test.phase().to_string()),
-                    ("reason", run.test.reason().to_string()),
+                    ("phase", run.phase.clone()),
+                    ("reason", run.reason.to_string()),
                 ];
                 vec![(labels, run.total.rps as f64)]
             },

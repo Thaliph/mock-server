@@ -240,6 +240,10 @@ fn exp_15_the_load_tests_tab_reads_the_routes_and_has_its_texts() {
         "\"Name\", \"Run\", \"Phase\"",
         "\"Deployment\", \"Run\", \"Phase\"",
         "\"Deployment\", \"Name\", \"Run\"",
+        // The cells under these headers.
+        "[r.name, r.run, r.phase, r.reason, r.start, r.end,",
+        "runPath(ns, dep, r.uid)), r.run, r.phase, r.reason,",
+        "[ns + \"/\" + dep, run.run, run.phase, run.reason, run.start, run.end]",
     ] {
         assert!(js.contains(needle), "mimic.js lacks {needle}");
     }

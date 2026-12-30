@@ -282,7 +282,8 @@ same name, one after the other, thus stay apart in the dashboard.
 **A short run is not lost.** A run of 10 seconds can end before Prometheus reads the generator. The controller gives the
 final results of the last runs for 10 minutes as `mimic_load_run_requests`, `mimic_load_run_rps` and
 `mimic_load_run_latency_seconds`. The dashboard shows them in the panels "Final …". Keep the `MimicLoadTest` for some
-minutes: when you delete it, its series stop.
+minutes: when you delete it, its series stop. A run that failed before it had results is
+not there. A run that ended up to 10 minutes before the selected time range can also be there.
 
 The results are also in Valkey (the last 20 runs per deployment, shown in the UI and served by the read API), in the
 generator's `/metrics`, and in the [Mock mode and load tests dashboard](Monitoring#dashboards). Latencies are bucket bounds, at most 4.4 %
