@@ -295,7 +295,7 @@ the caller's sidecar ([Mesh](Mesh#mirroring)); a copy is best effort and each re
   body is mirrored.
 - `skipped_limit`: 256 copies to that Service port, or 1024 for the sidecar, were already in flight: the
   mirror is slow or silent. The primary is not affected. A gateway also counts here a request with a head of more
-  than about 15 KiB, which it does not mirror.
+  than about 15 KiB (less with many field lines), which it does not mirror.
 - `error`: no copy got a response head: the mirror Service has no ready endpoint, refuses connections, resets,
   or did not answer within 10 s (or the rule's `timeouts`). Over intercepted TLS the mirror pods must present a
   certificate valid for the name the app sent. A copy is never retried.

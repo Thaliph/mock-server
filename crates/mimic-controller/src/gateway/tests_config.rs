@@ -40,7 +40,7 @@ fn gw_16_each_variable_is_checked() {
             image: "mimic-sidecar:test".into(),
             log: "debug".into(),
             resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"},
-                              "limits": {"memory": "384Mi"}}),
+                              "limits": {"memory": "448Mi"}}),
             max_connections: 512,
             controller_url: "https://mimic-controller.mimic-system.svc:8444".into(),
         }
@@ -91,26 +91,26 @@ fn gw_16_each_variable_is_checked() {
         )
         .map(|s| s.expect("on").max_connections)
     };
-    // Exactly the budget: 512 × 672 KiB + 48 MiB = 384 MiB = 402_653_184 B, in each notation.
-    assert_eq!(fits("512", "384Mi"), Ok(512));
-    assert_eq!(fits("512", "393216Ki"), Ok(512));
-    assert_eq!(fits("512", "402653184"), Ok(512));
-    assert_eq!(fits("512", "402653.184k"), Ok(512));
-    assert_eq!(fits("512", "402653184000m"), Ok(512));
-    assert_eq!(fits("512", "4.02653184e8"), Ok(512));
-    assert_eq!(fits("1000000", "641Gi"), Ok(1_000_000));
+    // Exactly the budget: 512 × 768 KiB + 48 MiB = 432 MiB = 452_984_832 B, in each notation.
+    assert_eq!(fits("512", "432Mi"), Ok(512));
+    assert_eq!(fits("512", "442368Ki"), Ok(512));
+    assert_eq!(fits("512", "452984832"), Ok(512));
+    assert_eq!(fits("512", "452984.832k"), Ok(512));
+    assert_eq!(fits("512", "452984832000m"), Ok(512));
+    assert_eq!(fits("512", "4.52984832e8"), Ok(512));
+    assert_eq!(fits("1000000", "733Gi"), Ok(1_000_000));
     for (connections, memory) in [
-        ("513", "384Mi"),
+        ("513", "432Mi"),
         // It fits 32 MiB, but not the 48 MiB of the budget (GW-51).
-        ("536", "384Mi"),
-        ("512", "402653183"),
-        ("512", "402M"),
+        ("554", "448Mi"),
+        ("512", "452984831"),
+        ("512", "452M"),
         ("1", "48Mi"),
-        ("512", "402653183999m"),
+        ("512", "452984831999m"),
     ] {
         let error = fits(connections, memory).expect_err(memory);
         assert!(
-            error.contains("MIMIC_GATEWAY_MAX_CONNECTIONS") && error.contains("672 KiB"),
+            error.contains("MIMIC_GATEWAY_MAX_CONNECTIONS") && error.contains("768 KiB"),
             "{connections} with {memory}: {error}"
         );
     }

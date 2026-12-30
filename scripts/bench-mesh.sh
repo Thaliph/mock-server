@@ -384,7 +384,7 @@ gateway:
   namespaces: [edge]
   serviceType: NodePort
   maxConnections: 13000
-  resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 9Gi}}
+  resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 10Gi}}
 YAML
   kubectl create namespace mimic-system >/dev/null
   chart mimic deploy/helm/mimic -n mimic-system -f "$WORK/mimic.yaml"

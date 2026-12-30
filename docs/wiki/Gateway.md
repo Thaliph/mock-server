@@ -45,7 +45,7 @@ helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mim
 | `gateway.maxReplicas` | `10` | Highest replica count that a Gateway can ask for (`MIMIC_GATEWAY_MAX_REPLICAS`), 1 to 100. |
 | `gateway.maxConnections` | `512` | Connections that one gateway pod serves at once (`MIMIC_GATEWAY_MAX_CONNECTIONS`, given to the pod as `MIMIC_MAX_CONNECTIONS`). It must fit the memory limit: see [the memory rule](#the-memory-rule). |
 | `gateway.admittedAnnotations` | `[]` | Annotation keys that a mutating webhook of your platform adds to the gateway objects, for example `cloud.google.com/neg`. The admission policy admits these keys. The controller never writes them. |
-| `gateway.resources` | requests `100m` / `128Mi`; limit memory `384Mi` | `resources` of the gateway container (`MIMIC_GATEWAY_RESOURCES`). It must have `limits.memory`. |
+| `gateway.resources` | requests `100m` / `128Mi`; limit memory `448Mi` | `resources` of the gateway container (`MIMIC_GATEWAY_RESOURCES`). It must have `limits.memory`. |
 
 With `gateway.enabled: false` the chart renders none of these objects. The controller then watches no Gateway API
 object other than those of the mesh (`HTTPRoute`, `ReferenceGrant`).
@@ -712,21 +712,21 @@ variables. The admission policy admits no other value, so the gateway view has t
 
 ### The memory rule
 
-One held connection uses at most 672 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
+One held connection uses at most 768 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
 together). The worst case is an HTTP/2 connection with TLS: 8 requests that wait, one more request head without its end,
-and a client that does not read the answers. Leave more room if your pods send answers with more than 40 field lines: they are not
+and a client that does not read the answers. The worst load of our tests uses about 680 KiB. Leave more room if your pods send answers with more than 40 field lines: they are not
 in this maximum. The process itself uses at most 48 MiB: 32 MiB for the process, 8 MiB for
 the retry and mirror bodies and 8 MiB for 256 mirror copies. To keep this value, the gateway does not mirror a request with a
-very large head (about 15 KiB), and counts it as `skipped_limit`. So
-`gateway.maxConnections` × 672 KiB + 48 MiB must fit `gateway.resources.limits.memory`:
+very large head (about 15 KiB, or less with many field lines), and counts it as `skipped_limit`. So
+`gateway.maxConnections` × 768 KiB + 48 MiB must fit `gateway.resources.limits.memory`:
 
 | `limits.memory` | Highest `gateway.maxConnections` |
 |---|---|
-| `128Mi` | 121 |
-| `192Mi` | 219 |
-| `256Mi` | 316 |
-| `384Mi` (default) | 512 |
-| `512Mi` | 707 |
+| `128Mi` | 106 |
+| `192Mi` | 192 |
+| `256Mi` | 277 |
+| `448Mi` (default) | 533 |
+| `512Mi` | 618 |
 
 The chart fails when the cap does not fit, or when `gateway.resources` has no `limits.memory`. The controller
 checks the same rule on `MIMIC_GATEWAY_MAX_CONNECTIONS` and exits 2. The cap counts every client together: a

@@ -51,13 +51,13 @@ use tokio::sync::Notify;
 /// `gateway.maxConnections`, the cap of the generated pod.
 const CAP: usize = 512;
 /// `limits.memory` of the default `gateway.resources`.
-const LIMIT: u64 = 384 << 20;
+const LIMIT: u64 = 448 << 20;
 /// What the shapes of GW-19 and GW-59 stay below.
 const TARGET: u64 = 192 << 20;
-/// Hard ceiling from GW-59 (512 * 672 KiB + 48 MiB).
-const HARD_LIMIT: u64 = 384 << 20;
+/// Hard ceiling from GW-59 (512 * 768 KiB + 48 MiB).
+const HARD_LIMIT: u64 = 432 << 20;
 /// The budget of §7.10: per held connection (process + kernel socket buffers), and base (#457).
-const PER_CONNECTION: u64 = 672 << 10;
+const PER_CONNECTION: u64 = 768 << 10;
 /// The most that the two kernel queues of one connection hold: about 40 KiB to send and 32 KiB
 /// received. GW-59 measures with empty queues, so it adds this (`GW-152`).
 const SOCKETS: u64 = 72 << 10;
@@ -924,12 +924,17 @@ struct Load<'a> {
     small: Option<(usize, usize)>,
     /// With `unread`: the pod does not read the body of the request with the answer, and the mirror
     /// has as many copies as the gateway sends at once. One of the connections sends only the
-    /// requests of these copies.
+    /// requests of these copies. Before that, each connection fills its HPACK table, and sends
+    /// `REFUSED` requests that are reset.
     busy: bool,
 }
 
 /// Bytes of the body that a pod does not read, in a `busy` load.
 const UPLOAD: usize = 60_000;
+/// Requests that the gateway refuses before a `busy` load, for each connection: `h2` keeps the memory
+/// of their streams. The later streams have an identifier over `REFUSED_IDS`.
+const REFUSED: u32 = 60;
+const REFUSED_IDS: u32 = 1_000;
 /// Mirror copies in flight in one gateway.
 const MIRROR_COPIES: usize = 256;
 
@@ -1030,6 +1035,7 @@ fn gw_152_unread_answers_to_large_heads_stay_in_the_budget() {
     let busy = [
         (path(31_900), small.clone()),
         (long(20_000, 8, 2_000), small.clone()),
+        (long(15_000, 24, 900), small.clone()),
         ([h2_post(None), hpack_lines(1, 46_000)].concat(), small),
     ];
     let loads = loads.into_iter().map(|load| (load, false));
@@ -1124,6 +1130,42 @@ fn head_frames(stream: u32, block: &[u8]) -> Vec<u8> {
         }
     });
     frames.flatten().collect()
+}
+
+/// In round 0, a request that fills the HPACK table with its field lines. In each other round, four
+/// requests with more trailers than the limit. No pod gets them.
+fn refused_requests(round: u32) -> Vec<u8> {
+    let mut head = Vec::new();
+    for (name, value) in [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":authority", "app.example"),
+        (":path", "/a/../b"),
+    ] {
+        hpack_line(&mut head, name, value.as_bytes());
+    }
+    if round == 0 {
+        // The table has 4096 bytes. An entry with a name of one byte uses 33.
+        for i in 0..124 {
+            head.extend([0x40, 1, b'a' + i % 26, 0]);
+        }
+        return h2_frames::frame(HEADERS, END_HEADERS | END_STREAM, 1, &head);
+    }
+    hpack_line(&mut head, "content-length", b"5");
+    (0..4)
+        .flat_map(|i| {
+            let id = 8 * round + 2 * i + 1;
+            let mut request = h2_frames::frame(HEADERS, END_HEADERS, id, &head);
+            let trailers = hpack_lines(9, 0);
+            request.extend(h2_frames::frame(
+                HEADERS,
+                END_HEADERS | END_STREAM,
+                id,
+                &trailers,
+            ));
+            request
+        })
+        .collect()
 }
 
 /// Writes all of `bytes`, and gives what the gateway sends meanwhile.
@@ -1492,23 +1534,39 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
     let (conn_rss, _) = rss(gateway.pid());
     let conn_cg = scoped.then(|| cgroup_mem(gateway.pid()));
 
-    let mut received = Vec::new();
+    let mut received = vec![Vec::new(); conns.len()];
+    let base = if busy { REFUSED_IDS } else { 0 };
+    if busy {
+        for round in 0..=REFUSED / 4 {
+            let requests = refused_requests(round);
+            for (i, (c, session)) in conns.iter_mut().zip(&mut sessions).enumerate() {
+                received[i].extend(send(c, &encrypt(session, &requests)));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            server_connections(port, &peers),
+            CAP,
+            "phase=setup: a refused request ended its connection"
+        );
+    }
     let mut mirrored = busy.then(|| (conns.pop().unwrap(), sessions.pop().unwrap()));
     if let Some(head) = unread {
         // The request that gets the answer is alone on its connection until a pod has it.
-        let mut request = head_frames(1, head);
+        let mut request = head_frames(base + 1, head);
         if busy {
             request[4] &= !END_STREAM;
         }
         for (i, c) in conns.iter_mut().enumerate() {
-            received.push(match sessions.get_mut(i) {
+            received[i].extend(match sessions.get_mut(i) {
                 Some(session) => send(c, &encrypt(session, &request)),
                 None => send(c, &request),
             });
         }
         in_flight(&backend_seen, conns.len());
         if busy {
-            let part = h2_frames::frame(DATA, 0, 1, &[b'u'; UPLOAD / 6]);
+            let part = h2_frames::frame(DATA, 0, base + 1, &[b'u'; UPLOAD / 6]);
             for _ in 0..6 {
                 for (i, (c, session)) in conns.iter_mut().zip(&mut sessions).enumerate() {
                     received[i].extend(send(c, &encrypt(session, &part)));
@@ -1521,15 +1579,15 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         // Each copy waits 10 s for its pod.
         let block = mirrored_head();
         for i in 0..MIRROR_COPIES {
-            let id = 1 + 2 * u32::try_from(i).unwrap();
+            let id = base + 1 + 2 * u32::try_from(i).unwrap();
             send(c, &encrypt(session, &head_frames(id, &block)));
             in_flight(&mirror_seen, i + 1);
         }
     }
     if let Some((count, size)) = small.filter(|_| busy) {
         // The small frames take what is left of the connection window, which the gateway can open again.
-        let head = h2_frames::frame(HEADERS, END_HEADERS, 3, &h2_post(None));
-        let frame = h2_frames::frame(DATA, 0, 3, &vec![b'd'; size]);
+        let head = h2_frames::frame(HEADERS, END_HEADERS, base + 3, &h2_post(None));
+        let frame = h2_frames::frame(DATA, 0, base + 3, &vec![b'd'; size]);
         let mut opened = vec![65_535 - UPLOAD; conns.len()];
         let mut sent = 0;
         for round in 0..4 {
@@ -1553,7 +1611,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
     // The body is strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
     let body = vec![b'b'; 16_000];
     let first_id = match (unread, busy) {
-        (_, true) => 5,
+        (_, true) => base + 5,
         (Some(_), _) => 3,
         _ => 1,
     };
@@ -1599,7 +1657,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         }
     }
     if let Some(open) = open {
-        bytes.extend(open_head(401, open));
+        bytes.extend(open_head(base + 401, open));
     }
     for (i, c) in conns.iter_mut().enumerate() {
         match sessions.get_mut(i) {
@@ -1679,7 +1737,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         record_rep_log(tag, rep, &line);
         assert!(
             now_c.current < HARD_LIMIT && now_c.peak < HARD_LIMIT,
-            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB peak={} MiB >= 384 MiB",
+            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB peak={} MiB >= 432 MiB",
             now_c.current >> 20,
             now_c.peak >> 20
         );
@@ -1690,7 +1748,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         );
         assert!(
             per_conn_total <= PER_CONNECTION,
-            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 672 KiB",
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 768 KiB",
             per_conn_total >> 10
         );
     } else {
@@ -1716,12 +1774,12 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         record_rep_log(tag, rep, &line);
         assert!(
             peak_rss < HARD_LIMIT,
-            "phase=memory gw_59 rep={rep}: peak_rss={} MiB >= 384 MiB",
+            "phase=memory gw_59 rep={rep}: peak_rss={} MiB >= 432 MiB",
             peak_rss >> 20
         );
         assert!(
             per_conn_total <= PER_CONNECTION,
-            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 672 KiB",
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 768 KiB",
             per_conn_total >> 10
         );
     }
