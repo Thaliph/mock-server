@@ -1564,6 +1564,7 @@ gw_refuse "gateway.maxConnections 512" gw_on --set gateway.resources.limits.memo
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=0
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=1000001 --set gateway.resources.limits.memory=1Ti
 gw_refuse "gateway.resources.limits.memory" gw_on --set gateway.resources.limits.memory=0.5Gi
+gw_on --set gateway.maxConnections=533 > /dev/null || fail "gw_22: 533 connections in the default 448Mi fail"
 gw_on --set gateway.maxConnections=512 --set gateway.resources.limits.memory=432Mi > /dev/null || fail "gw_22: 512 connections in 432Mi, exactly the budget, fail"
 echo "gw_22: each missing prerequisite, a bad serviceType and a cap over the memory budget fail helm template, the first check in order"
 # AEX-04 (#709): the controller has MIMIC_ENVIRONMENT only when the value `environment` is set.

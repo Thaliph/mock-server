@@ -1133,7 +1133,7 @@ fn head_frames(stream: u32, block: &[u8]) -> Vec<u8> {
 }
 
 /// In round 0, a request that fills the HPACK table with its field lines. In each other round, four
-/// requests with more trailers than the limit. No pod gets them.
+/// malformed requests: `h2` resets each before the gateway sees it, so no frame comes after a reset.
 fn refused_requests(round: u32) -> Vec<u8> {
     let mut head = Vec::new();
     for (name, value) in [
@@ -1151,19 +1151,11 @@ fn refused_requests(round: u32) -> Vec<u8> {
         }
         return h2_frames::frame(HEADERS, END_HEADERS | END_STREAM, 1, &head);
     }
-    hpack_line(&mut head, "content-length", b"5");
+    hpack_line(&mut head, "connection", b"close");
     (0..4)
         .flat_map(|i| {
             let id = 8 * round + 2 * i + 1;
-            let mut request = h2_frames::frame(HEADERS, END_HEADERS, id, &head);
-            let trailers = hpack_lines(9, 0);
-            request.extend(h2_frames::frame(
-                HEADERS,
-                END_HEADERS | END_STREAM,
-                id,
-                &trailers,
-            ));
-            request
+            h2_frames::frame(HEADERS, END_HEADERS | END_STREAM, id, &head)
         })
         .collect()
 }

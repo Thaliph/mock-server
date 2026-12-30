@@ -714,7 +714,7 @@ variables. The admission policy admits no other value, so the gateway view has t
 
 One held connection uses at most 768 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
 together). The worst case is an HTTP/2 connection with TLS: 8 requests that wait, one more request head without its end,
-and a client that does not read the answers. The worst load of our tests uses about 680 KiB. Leave more room if your pods send answers with more than 40 field lines: they are not
+and a client that does not read the answers. The worst load of our tests uses about 700 KiB. Leave more room if your pods send answers with more than 40 field lines: they are not
 in this maximum. The process itself uses at most 48 MiB: 32 MiB for the process, 8 MiB for
 the retry and mirror bodies and 8 MiB for 256 mirror copies. To keep this value, the gateway does not mirror a request with a
 very large head (about 15 KiB, or less with many field lines), and counts it as `skipped_limit`. So
