@@ -43,6 +43,7 @@ use crate::discovery::Target;
 use signal::Signals;
 
 pub(crate) use admit::{Admitter, Slot};
+pub(crate) use dial::Dialed;
 pub use follow::Follower;
 pub(crate) use gate::{Gate, Progress};
 pub(crate) use metrics::{INVALID_BACKEND, NO_BACKEND, REDIRECT_BACKEND};
