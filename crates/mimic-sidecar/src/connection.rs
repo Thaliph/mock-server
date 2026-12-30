@@ -1719,8 +1719,10 @@ async fn read_watch(upstream: Option<&mut Stream>, into: &mut [u8]) -> io::Resul
 
 /// The length of the header of an HTTP/2 frame.
 const FRAME_HEADER: usize = 9;
-/// The time between two looks at a part of a frame header that the destination wrote.
+/// The time between the first two looks at a part of a frame header that the destination wrote. It
+/// doubles after each look, up to [`PEEK_AGAIN_MAX`]: this wait can last for the whole stall.
 const PEEK_AGAIN: Duration = Duration::from_millis(10);
+const PEEK_AGAIN_MAX: Duration = Duration::from_millis(250);
 
 /// Whether `bytes`, the start of what a destination wrote first, can be the header of the
 /// initial SETTINGS frame of an HTTP/2 server: a length that is a multiple of 6 up to 16384,
@@ -1746,6 +1748,7 @@ fn could_be_h2_settings(bytes: &[u8]) -> bool {
 /// Waits until `s` has more than `seen` bytes to read, and copies the first ones into `head`: they
 /// stay in the socket. Gives how many there are, and `true` when no more can come.
 async fn peek_more(s: &TcpStream, head: &mut [u8], seen: usize) -> io::Result<(usize, bool)> {
+    let mut pause = PEEK_AGAIN;
     loop {
         let ended = s.ready(Interest::READABLE).await?.is_read_closed();
         let n = s.peek(head).await?;
@@ -1753,7 +1756,8 @@ async fn peek_more(s: &TcpStream, head: &mut [u8], seen: usize) -> io::Result<(u
             return Ok((n, n == 0 || ended));
         }
         // The socket stays ready with the same bytes: look again, do not spin.
-        tokio::time::sleep(PEEK_AGAIN).await;
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(PEEK_AGAIN_MAX);
     }
 }
 

@@ -7017,7 +7017,8 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   mesh ClientHello, the held bytes go into the mesh connection.
 - **Late ClientHello.** If a mesh ClientHello comes after the bytes of the app left as plain, the receiver resets the
   connection, in `off` and in `permissive`. The app gets a reset too, and no byte of the ClientHello. The access line has
-  the result `client_abort`. The caller then tries another pod.
+  the result `client_abort`. The caller then tries another pod. If the client stops for the detection stall inside the
+  ClientHello, after the bytes of the app left as plain, the connection is a plain tunnel, and the app gets these bytes.
 - **`strict`.** The receiver does not connect to the app before the handshake is complete and the identity is
   checked. It closes a plain connection with a reset, and a silent connection after 5 s. On a port of `plainPorts`,
   it does as in `permissive`.
@@ -11607,7 +11608,7 @@ the wait for the HTTP/2 SETTINGS.
 | GRP-69 | **I** (sidecar, `Snapshot`, captured logs). Installing a snapshot with two samples that hold the trailer `x-bad` with a control character, `secret-value` as part of the value, writes one WARN `mock trailer invalid` with `count` 1 and `names` `x-bad`. The line has no part of the value. A set with 17 such names writes `count` 17 and in `names` the first 16 in byte order. Installing a snapshot without such a trailer writes none. |
 | GRP-70 | **I** (sidecar, as GRP-42, a real `h2c` gRPC server). The server answers a stream of 5 messages 100 ms apart with `content-type: Application/GRPC`. The sample of the next push has 4 steps, as for `application/grpc`. A request with `content-type: Application/GRPC` is a gRPC call for the recorder too: its sample keeps the response trailers, as for `application/grpc`. |
 | GRP-71 | **I** (sidecar in mock, as GRP-44) and **U**. A set whose latency histogram draws about 1.6 s and whose stream paces 400 ms is answered with the head after the latency, then each message 430 ms after the one before (from 250 ms to 581 ms): the pace counts from the head, not from the request. `mimic_core::mock::offsets` of two delays of 200 s gives 200 000 and 300 000 ms. |
-| GRP-72 | **U** (sidecar, `first_bytes`, a local server that writes its HTTP/2 SETTINGS header at accept, no client byte). A shutdown during the wait of §4.1 for the client preface ends the detection within 500 ms with `Early::Shutdown`, not after the stall. |
+| GRP-72 | **U** (sidecar, `first_bytes`, a local server that writes its HTTP/2 SETTINGS header at accept, no client byte). A shutdown during the wait of §4.1 for the client preface ends the detection within 500 ms with `Early::Shutdown`, not after the stall. When the server writes one byte of this header and no more, the sidecar looks at the socket at most 15 times in 2 s: the time between two looks doubles from 10 ms to 250 ms. |
 
 ### 12.17 F15 — Explorer UI shell and the Workloads tab (#465)
 
