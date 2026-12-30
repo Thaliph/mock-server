@@ -527,6 +527,7 @@ const MODE: HeaderName = HeaderName::from_static("mimic-mode");
 const LATENCY_FACTOR: HeaderName = HeaderName::from_static("mimic-latency-factor");
 const MOCK_TCP: HeaderName = HeaderName::from_static("mimic-mock-tcp");
 const MOCK_MATCH: HeaderName = HeaderName::from_static("mimic-mock-match");
+const MOCK_MATCH_HEADERS: HeaderName = HeaderName::from_static("mimic-mock-match-headers");
 const DISCOVERY_UNTIL: HeaderName = HeaderName::from_static("mimic-discovery-until");
 const RELAYED: HeaderName = HeaderName::from_static("mimic-relayed");
 /// The workload lists of an external sidecar and the most entries of each (spec §7.7, #887), in the
@@ -553,6 +554,15 @@ fn with_mode(mut response: Response, mode: &Effective, discovery_until: Option<u
             headers.insert(LATENCY_FACTOR, factor);
         }
         headers.insert(MOCK_TCP, HeaderValue::from_static(mode.tcp.as_str()));
+    }
+    response
+}
+
+/// Adds `Mimic-Mock-Match-Headers` (spec §7.7, #989): outside the `ETag` and the projection.
+fn with_match_headers(mut response: Response, match_headers: &[String]) -> Response {
+    let encoded = mimic_core::mock::format_match_headers_header(match_headers);
+    if let Ok(value) = HeaderValue::from_str(&encoded) {
+        response.headers_mut().insert(MOCK_MATCH_HEADERS, value);
     }
     response
 }
@@ -889,7 +899,13 @@ impl SidecarApi {
         };
         match mode {
             Some((mode, discovery_until)) => {
-                self.with_lists(with_mode(response, &mode, discovery_until), &caller)
+                let match_headers = self
+                    .workloads
+                    .match_headers(&caller.namespace, &caller.deployment);
+                self.with_lists(
+                    with_match_headers(with_mode(response, &mode, discovery_until), &match_headers),
+                    &caller,
+                )
             }
             // The mode does not need Valkey: without it, a sidecar that never got a `200` would
             // stay in `discovery` and make real calls (#900). It is read now, not before the
@@ -899,7 +915,10 @@ impl SidecarApi {
                 let (mode, discovery_until) = self
                     .workloads
                     .effective_with_deadline(&caller.namespace, &caller.deployment);
-                with_mode(response, &mode, discovery_until)
+                let match_headers = self
+                    .workloads
+                    .match_headers(&caller.namespace, &caller.deployment);
+                with_match_headers(with_mode(response, &mode, discovery_until), &match_headers)
             }
             None => response,
         }
