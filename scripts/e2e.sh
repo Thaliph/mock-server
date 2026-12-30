@@ -22,15 +22,22 @@ source scripts/e2e/lib.sh
 source scripts/e2e/mesh_marks.sh
 
 E2E_SUITE=${E2E_SUITE:-all}
+E2E_SECTION=${E2E_SECTION:-}
 LIST_SUITES=0
+LIST_SECTIONS=0
+USAGE="usage: $0 [--suite all|core|discovery|mock|mesh|resilience] [--section <sec_name>] [--list-suites] [--list-sections]"
 while (( $# > 0 )); do
   case "$1" in
     --list-suites)
       LIST_SUITES=1
       shift
       ;;
+    --list-sections)
+      LIST_SECTIONS=1
+      shift
+      ;;
     --suite)
-      (( $# >= 2 )) || { echo "usage: $0 [--suite all|core|discovery|mesh-ha] [--list-suites]" >&2; exit 2; }
+      (( $# >= 2 )) || { echo "$USAGE" >&2; exit 2; }
       E2E_SUITE=$2
       shift 2
       ;;
@@ -38,31 +45,63 @@ while (( $# > 0 )); do
       E2E_SUITE=${1#--suite=}
       shift
       ;;
+    --section)
+      (( $# >= 2 )) || { echo "$USAGE" >&2; exit 2; }
+      E2E_SECTION=$2
+      shift 2
+      ;;
+    --section=*)
+      E2E_SECTION=${1#--section=}
+      shift
+      ;;
     -h|--help)
-      echo "usage: $0 [--suite all|core|discovery|mesh-ha] [--list-suites]"
+      echo "$USAGE"
       exit 0
       ;;
     *)
-      echo "usage: $0 [--suite all|core|discovery|mesh-ha] [--list-suites]" >&2
+      echo "$USAGE" >&2
       exit 2
       ;;
   esac
 done
 
-SUITES=(core discovery mesh-ha)
+SUITES=(core discovery mock mesh resilience)
 SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_mesh_marks sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18 sec_trc_06)
-SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress sec_grpc sec_mock_load)
-SUITE_MESH_HA=(sec_mesh_lb sec_retries sec_gateway_routes sec_resilience sec_failure_modes sec_prod_valkey_ha)
+SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress)
+SUITE_MOCK=(sec_grpc sec_mock_load)
+SUITE_MESH=(sec_mesh_lb sec_retries sec_gateway_routes)
+SUITE_RESILIENCE=(sec_resilience sec_failure_modes sec_prod_valkey_ha)
+
+ALL_SECTIONS=("${SUITE_CORE[@]}" "${SUITE_DISCOVERY[@]}" "${SUITE_MOCK[@]}" "${SUITE_MESH[@]}" "${SUITE_RESILIENCE[@]}")
 
 if (( LIST_SUITES == 1 )); then
   printf '%s\n' "${SUITES[@]}"
   exit 0
 fi
 
+if (( LIST_SECTIONS == 1 )); then
+  printf '%s\n' "${ALL_SECTIONS[@]}"
+  exit 0
+fi
+
+if [[ -n $E2E_SECTION ]]; then
+  section_valid=0
+  for sec in "${ALL_SECTIONS[@]}"; do
+    if [[ $sec == "$E2E_SECTION" ]]; then
+      section_valid=1
+      break
+    fi
+  done
+  if (( section_valid == 0 )); then
+    echo "unknown E2E_SECTION: $E2E_SECTION (run --list-sections to see valid names)" >&2
+    exit 2
+  fi
+fi
+
 case "$E2E_SUITE" in
-  all|core|discovery|mesh-ha) ;;
+  all|core|discovery|mock|mesh|resilience) ;;
   *)
-    echo "unknown E2E_SUITE: $E2E_SUITE (expected: all, core, discovery, mesh-ha)" >&2
+    echo "unknown E2E_SUITE: $E2E_SUITE (expected: all, core, discovery, mock, mesh, resilience)" >&2
     exit 2
     ;;
 esac
@@ -264,13 +303,26 @@ cleanup() {
 }
 trap cleanup EXIT
 
+CHART_DIRTY=0
 install() {
   # The injector must use the images under test too: otherwise injected pods pull the chart's default
   # mimic-init tag from the registry. Extra arguments are further helm flags. INSTALL_CHART: another chart directory.
+  if (( $# > 0 )) || [[ -n ${INSTALL_CHART:-} ]]; then
+    CHART_DIRTY=1
+  else
+    CHART_DIRTY=0
+  fi
   helm upgrade --install "$RELEASE" "${INSTALL_CHART:-deploy/helm/mimic}" -n "$NS" \
     --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
     --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
     "$@" --wait --timeout 4m && wait_for 60 controller_settled "$NS"
+}
+
+ensure_baseline_chart() {
+  if [[ ${CHART_DIRTY:-0} == 1 ]]; then
+    install >/dev/null
+    kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
+  fi
 }
 
 # admin_forward: (re)starts the port-forward to the controller's admin port on localhost:18081.
@@ -9023,29 +9075,39 @@ echo "ha_14: the failover and the deletion of the primary kept the store, the re
 run_suite() {
   local sec
   for sec in "$@"; do
+    ensure_baseline_chart
     "$sec"
   done
 }
 
 e2e_bootstrap
-case "$E2E_SUITE" in
-  all)
-    run_suite "${SUITE_CORE[@]}"
-    run_suite "${SUITE_DISCOVERY[@]}"
-    # Reset ctl_21 podWindow=30s and e2e-load loadTest.enabled=true before mesh-ha.
-    install >/dev/null
-    kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
-    run_suite "${SUITE_MESH_HA[@]}"
-    ;;
-  core)
-    run_suite "${SUITE_CORE[@]}"
-    ;;
-  discovery)
-    run_suite "${SUITE_DISCOVERY[@]}"
-    ;;
-  mesh-ha)
-    run_suite "${SUITE_MESH_HA[@]}"
-    ;;
-esac
+if [[ -n $E2E_SECTION ]]; then
+  run_suite "$E2E_SECTION"
+else
+  case "$E2E_SUITE" in
+    all)
+      run_suite "${SUITE_CORE[@]}"
+      run_suite "${SUITE_DISCOVERY[@]}"
+      run_suite "${SUITE_MOCK[@]}"
+      run_suite "${SUITE_MESH[@]}"
+      run_suite "${SUITE_RESILIENCE[@]}"
+      ;;
+    core)
+      run_suite "${SUITE_CORE[@]}"
+      ;;
+    discovery)
+      run_suite "${SUITE_DISCOVERY[@]}"
+      ;;
+    mock)
+      run_suite "${SUITE_MOCK[@]}"
+      ;;
+    mesh)
+      run_suite "${SUITE_MESH[@]}"
+      ;;
+    resilience)
+      run_suite "${SUITE_RESILIENCE[@]}"
+      ;;
+  esac
+fi
 
-log "e2e passed on kubernetes $server (suite: $E2E_SUITE)"
+log "e2e passed on kubernetes $server (suite: ${E2E_SECTION:-$E2E_SUITE})"
