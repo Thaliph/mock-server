@@ -469,7 +469,11 @@ impl Pod {
     }
 
     async fn pass(&mut self) {
-        route_pass(&self.hub, &mut self.state, &self.sink, NOW).await;
+        self.pass_at(NOW).await;
+    }
+
+    async fn pass_at(&mut self, now: &str) {
+        route_pass(&self.hub, &mut self.state, &self.sink, now).await;
     }
 }
 
@@ -654,14 +658,7 @@ fn grant_of_other() -> ReferenceGrant {
 #[tokio::test(start_paused = true)]
 async fn rte_16_two_replicas_that_do_not_agree_patch_every_30_seconds_at_most() {
     let api = Arc::new(Api::default());
-    let rules = to(vec![backend(Some("other"), "pay")]);
-    let stored = Stored {
-        route: route("cross", vec![parent("cart")], rules),
-        version: 10,
-        parents: vec![other("cart")],
-    };
-    let cross = key("shop", "cross");
-    api.objects.lock().unwrap().insert(cross, stored);
+    cross_route(&api);
     let pods = [Pod::new(0, &api), Pod::new(1, &api)];
     // Only the first replica reads the grant.
     put_grant(&pods[0].hub, "g", grant_of_other());
@@ -698,6 +695,71 @@ async fn rte_16_two_replicas_that_do_not_agree_patch_every_30_seconds_at_most() 
     let settled = api.sent.lock().unwrap().len();
     run(120).await;
     assert_eq!(api.sent.lock().unwrap().len(), settled);
+}
+
+/// A route of `shop` to a Service of `other`, whose status holds an entry of another controller.
+fn cross_route(api: &Api) {
+    let stored = Stored {
+        route: route(
+            "cross",
+            vec![parent("cart")],
+            to(vec![backend(Some("other"), "pay")]),
+        ),
+        version: 10,
+        parents: vec![other("cart")],
+    };
+    api.objects
+        .lock()
+        .unwrap()
+        .insert(key("shop", "cross"), stored);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rte_16_the_time_of_a_condition_makes_no_new_result() {
+    let api = Arc::new(Api::default());
+    cross_route(&api);
+    let mut pods = [Pod::new(0, &api), Pod::new(1, &api)];
+    put_grant(&pods[0].hub, "g", grant_of_other());
+    // Each pass has another time, and each patch changes `ResolvedRefs`.
+    for second in 0..59 {
+        for pod in &mut pods {
+            pod.read();
+            pod.pass_at(&format!("2026-12-30T10:00:{second:02}Z")).await;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    for replica in [0, 1] {
+        assert_eq!(ok_of(&api, "shop/cross", replica), 2, "replica {replica}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rte_16_a_result_that_waits_is_sent_without_another_event() {
+    let api = Arc::new(Api::default());
+    cross_route(&api);
+    let pod = Pod::new(0, &api);
+    let sink = Replica {
+        id: 0,
+        api: api.clone(),
+    };
+    tokio::spawn(run_routes(pod.hub.clone(), Arc::new(sink)));
+    pod.read();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(ok_of(&api, "shop/cross", 0), 1);
+    // Another tool removes the entries of mimic, and another controller adds one of its own: the
+    // result of mimic stays the same.
+    {
+        let mut objects = api.objects.lock().unwrap();
+        let stored = objects.get_mut(&key("shop", "cross")).unwrap();
+        stored.version += 1;
+        stored.parents = vec![other("cart"), other("pay")];
+    }
+    pod.read();
+    tokio::time::sleep(Duration::from_secs(28)).await;
+    assert_eq!(ok_of(&api, "shop/cross", 0), 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(ok_of(&api, "shop/cross", 0), 2);
+    assert_eq!(conditions_of(&api, "shop/cross").len(), 2);
 }
 
 // RTE-17: failures.

@@ -34,6 +34,8 @@ hour, and remove a line when a script or a hook makes it impossible.
 - **A pipe hides the exit status.** Never `check | tail && git push`. Write the output to a file, keep `$?`, then push.
 - **`pgrep -f <text>` finds its own shell.** A loop that waits on it never ends. Chain the steps in one command, with a `timeout`.
 - **A loop that waits for one text** hangs if the task ends in another way. Also stop on the end of the task.
+- **A test with a paused clock needs a `now` that moves,** and one case where only a timer wakes the loop. Without them, two
+  properties of the status writers had no test (#1038). Remove each property one time to see a test fail.
 - **With `pipefail`, `long command | grep -q` fails** when it finds the text, because the writer gets SIGPIPE. Use `grep -c`.
 
 ## Git and GitHub

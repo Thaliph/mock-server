@@ -550,6 +550,25 @@ async fn gw_127_a_rollout_without_a_change_of_the_gateway_keeps_programmed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn gw_11_the_same_class_status_is_written_again_after_30_seconds() {
+    let rig = fixture(1);
+    converged(&rig).await;
+    let writes = |rig: &Rig| {
+        let calls = rig.api.whats();
+        calls.iter().filter(|w| w.contains("GatewayClass")).count()
+    };
+    rig.api.clear();
+    rig.api.edit("GatewayClass", "", "mimic", |c| {
+        c["status"]["conditions"][0]["message"] = json!("edited");
+    });
+    rig.round(0).await;
+    assert_eq!(writes(&rig), 0);
+    tokio::time::advance(crate::written::HOLD).await;
+    rig.round(0).await;
+    assert_eq!(writes(&rig), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn gw_10_a_gateway_status_change_alone_applies_no_object() {
     let rig = fixture(1);
     converged(&rig).await;
