@@ -287,6 +287,16 @@ impl Drop for Rig {
 }
 
 async fn http1_get(port: u16, host: &str, path: &str) -> (u16, hyper::HeaderMap, Bytes) {
+    http1_get_with(port, host, path, 0).await
+}
+
+/// As `http1_get`, with one more field of `size` bytes.
+async fn http1_get_with(
+    port: u16,
+    host: &str,
+    path: &str,
+    size: usize,
+) -> (u16, hyper::HeaderMap, Bytes) {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -299,6 +309,7 @@ async fn http1_get(port: u16, host: &str, path: &str) -> (u16, hyper::HeaderMap,
     });
     let req = Request::get(path)
         .header(hyper::header::HOST, host)
+        .header("x-pad", "a".repeat(size))
         .body(Full::new(Bytes::new()))
         .unwrap();
     let res = sender.send_request(req).await.unwrap();
@@ -805,6 +816,16 @@ async fn gw_55_mesh_client_retries_clusterip_fallback_timeout_mirror_fault_break
         assert!(Instant::now() < wait_m, "mirror did not fire");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
+    // The gateway does not send a copy of a very large head (its memory budget).
+    let copies = mirror.hits.load(Ordering::SeqCst);
+    let (st, _, body) = http1_get_with(rig.port, "a.example.com", "/mirror", 17 * 1024).await;
+    assert_eq!((st, &body[..]), (200, &b"live"[..]));
+    assert!(rig.metrics.encode().contains(
+        "mimic_mesh_mirrored_total{backend=\"shop/mirror:80\",result=\"skipped_limit\"} 1"
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(mirror.hits.load(Ordering::SeqCst), copies);
 
     // 100% abort fault -> 503 fault-injected.
     let (st, hdr, _) = http1_get(rig.port, "a.example.com", "/abort").await;
