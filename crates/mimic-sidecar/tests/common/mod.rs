@@ -259,6 +259,31 @@ pub async fn closed_by_peer(mut c: TcpStream) {
     assert_eq!(n, 0);
 }
 
+/// Fails when a connection of this process polled a future again after its end: this panic ends the
+/// task of the connection, and nothing else shows it. Call it once before the connections: the
+/// result is the check.
+pub fn no_poll_after_the_end() -> impl Fn() {
+    static SEEN: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<String>>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (hook, sink) = (std::panic::take_hook(), seen.clone());
+        std::panic::set_hook(Box::new(move |info| {
+            let what = info.to_string();
+            if what.contains("resumed after completion") {
+                sink.lock().unwrap().push(what);
+            }
+            hook(info);
+        }));
+        seen
+    });
+    || {
+        // Not under the lock: the hook sees the panic of this assert too.
+        let seen = seen.lock().unwrap().len();
+        assert_eq!(seen, 0, "a finished future was polled again");
+    }
+}
+
 /// Captures this thread's logs as the sidecar writes them (JSON lines). The test runtime is
 /// single-threaded, so every task of the test logs here.
 pub struct Logs {

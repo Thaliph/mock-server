@@ -36,7 +36,7 @@ mod common;
 mod mesh_api;
 
 use crate::common::admission::from_env;
-use crate::common::{capture_logs, closed_port};
+use crate::common::{capture_logs, closed_port, no_poll_after_the_end};
 use certificate_api::{Authority, IDENTITY, leaf};
 
 const CART: &str = "spiffe://cluster.local/ns/shop/app/cart";
@@ -903,6 +903,36 @@ async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
 }
 
 #[tokio::test]
+async fn mtl_18_the_app_of_a_late_client_hello_gets_a_reset_and_no_byte_of_it() {
+    let authority = Authority::new();
+    let hello = real_mesh_client_hello(&creds_for(&authority, CART), IDENTITY);
+    for mode in [TlsMode::Off, TlsMode::Permissive] {
+        let logs = capture_logs();
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = app.local_addr().unwrap();
+        let running = Rig::new(mode, &authority).spawn(dst).await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        let (mut app, _) = app.accept().await.unwrap();
+        app.write_all(b"220 ready\r\n").await.unwrap();
+        client.read_exact(&mut [0u8; 11]).await.unwrap();
+        // In two parts: the first one does not reach the app before the second one decides.
+        client.write_all(&hello[..100]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client.write_all(&hello[100..]).await.unwrap();
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(5), app.read_to_end(&mut got));
+        let end = end.await.expect("the app sees the end in time");
+        assert!(is_reset(&end), "{mode:?}: the app got {end:?}");
+        assert_eq!(got.len(), 0, "{mode:?}: bytes of the ClientHello");
+        let line = &logs.access_exactly(1).await[0];
+        assert_eq!(line["result"], "client_abort", "{mode:?}");
+        assert!(line["mesh_tls"].is_null(), "{mode:?}: a plain connection");
+        assert_eq!(line["bytes_out"], 11, "{mode:?}");
+        running.shared.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn mtl_18_a_mesh_client_hello_after_the_settings_of_the_app_is_not_late() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     // The header of the SETTINGS that an HTTP/2 server sends at the accept.
@@ -1630,8 +1660,35 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
 }
 
 #[tokio::test]
+async fn mtl_16_the_end_of_the_grace_closes_the_client_of_an_app_that_refuses() {
+    let _logs = capture_logs();
+    let check = no_poll_after_the_end();
+    let authority = Authority::new();
+    let hello = real_mesh_client_hello(&creds_for(&authority, CART), IDENTITY);
+    // A silent client, then one that stopped inside a ClientHello.
+    for sent in [&[][..], &hello[..100]] {
+        let running = Rig {
+            mesh: Some(common::mesh_pods::meshed(None, |_| {})),
+            ..Rig::new(TlsMode::Permissive, &authority)
+        }
+        .spawn(closed_port().await)
+        .await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        client.write_all(sent).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        running.shared.shutdown();
+        let left = running.shared.drain(Duration::from_millis(100)).await;
+        assert_eq!(left, 1, "the client waited until the end of the grace");
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut got));
+        let _ = end.await.expect("closed at the end of the grace");
+        assert_eq!(got.len(), 0, "no answer");
+        check();
+    }
+}
+
+#[tokio::test]
 async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_ports() {
-    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let logs = capture_logs();

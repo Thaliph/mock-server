@@ -235,6 +235,7 @@ async fn mtl_17_a_half_close_passes_and_the_other_side_still_answers() {
 
 #[tokio::test]
 async fn mtl_17_the_two_sockets_are_prepared_before_the_first_byte_of_the_client() {
+    let _logs = capture_logs();
     for mode in MODES {
         for banner in [false, true] {
             let rig = rig(mode, LONG).await;
@@ -255,6 +256,7 @@ async fn mtl_17_the_two_sockets_are_prepared_before_the_first_byte_of_the_client
 
 #[tokio::test]
 async fn mtl_17_the_app_gets_the_bytes_of_a_client_that_does_not_read() {
+    let _logs = capture_logs();
     for mode in MODES {
         let rig = rig(mode, LONG).await;
         let (mut client, app) = rig.connect().await;
@@ -288,6 +290,7 @@ async fn mtl_17_the_app_gets_the_bytes_of_a_client_that_does_not_read() {
 
 #[tokio::test]
 async fn mtl_17_settings_of_the_app_wait_for_the_client_for_the_stall_at_most() {
+    let _logs = capture_logs();
     for mode in MODES {
         for first in [SETTINGS, &SETTINGS[..1]] {
             let rig = rig(mode, Duration::from_millis(500)).await;
@@ -310,6 +313,7 @@ async fn mtl_17_settings_of_the_app_wait_for_the_client_for_the_stall_at_most() 
 
 #[tokio::test]
 async fn mtl_17_bytes_of_the_app_that_are_not_settings_after_all_leave_at_once() {
+    let _logs = capture_logs();
     for mode in MODES {
         let rig = rig(mode, LONG).await;
         let (mut client, mut app) = rig.connect().await;
@@ -334,6 +338,7 @@ async fn mtl_17_bytes_of_the_app_that_are_not_settings_after_all_leave_at_once()
 
 #[tokio::test]
 async fn mtl_17_a_part_of_settings_does_not_wait_after_the_client_spoke() {
+    let _logs = capture_logs();
     for mode in MODES {
         let rig = rig(mode, LONG).await;
         let (mut client, mut app) = rig.connect().await;
@@ -401,6 +406,7 @@ async fn mtl_17_a_part_of_a_record_after_the_banner_reaches_the_app_after_the_st
 
 #[tokio::test]
 async fn mtl_17_an_app_that_refuses_closes_a_silent_client_at_once() {
+    let _logs = capture_logs();
     for mode in MODES {
         let dead = closed_port().await;
         let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");

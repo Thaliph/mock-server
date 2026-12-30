@@ -472,6 +472,26 @@ async fn mck_14_a_head_that_stalls_after_the_silence_falls_back_to_the_mock() {
     assert_eq!(decision(&rig, "passthrough"), 0);
 }
 
+#[tokio::test]
+async fn mck_14_the_end_of_the_grace_closes_a_client_that_stopped_inside_a_head() {
+    let check = common::no_poll_after_the_end();
+    let rig = rig_with(users_set(5), 100, 1024, None, passthrough_options(None)).await;
+    let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 1, "connected at 1 s");
+    tcp.write_all(b"GET /users/1 HTTP/1.1\r\nhost: users.te")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.shared.shutdown();
+    let left = rig.shared.drain(Duration::from_millis(100)).await;
+    assert_eq!(left, 1, "the client waited until the end of the grace");
+    let end = tokio::time::timeout(TIMEOUT, tcp.read_to_end(&mut Vec::new())).await;
+    let _ = end.expect("closed at the end of the grace");
+    check();
+    assert_eq!(decision(&rig, "mocked"), 0, "no request to answer");
+}
+
 const OK: Dest = Dest::Hold {
     greeting: b"",
     reply: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nok",
