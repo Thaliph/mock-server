@@ -170,6 +170,7 @@ async fn announce(rig: &Rig, mode: Mode) {
             factor: None,
             tcp: None,
             matching: None,
+            discovery_until: None,
         })
         .await;
 }

@@ -1548,6 +1548,16 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   the latency factor is the
   `spec.mock.latencyFactor` of the first `mock` one in name order; `spec.mock.passthrough` is
   the sorted, deduplicated union over all of them (cut to its first 256, as `spec.tls.exclude`).
+  (#985) A `MimicWorkload` with `spec.deployment: "*"` defines a time-bounded *namespace discovery
+  policy* for Deployments in the same namespace that have no concrete `MimicWorkload`. `spec.mode:
+  mock` is forbidden on `spec.deployment: "*"` (rejected by the CRD and ignored by the controller
+  and core). `spec.mode: discovery` on `spec.deployment: "*"` requires `spec.discovery.until` (a
+  UTC RFC 3339 timestamp). `spec.discovery.excludeDeployments` (up to 256 DNS-1123 Deployment
+  names) excludes named Deployments from the namespace default, and an exclusion wins across
+  multiple `"*"` policies. Any concrete `MimicWorkload` naming a Deployment overrides the
+  namespace default for that Deployment (whether its mode is `none`, `discovery`, or `mock`). A
+  concrete `MimicWorkload` in `discovery` may also set `spec.discovery.until`. When `now >= until`,
+  the effective mode reverts to `none`.
   (#608) The effective TCP policy is `refuse` when at least one of them has `spec.mock.tcp:
   refuse`, whatever its `spec.mode`. Else it is `relay`. `refuse` wins for the same reason as
   mock.
@@ -3228,6 +3238,13 @@ held, measured and summarised, never used to answer a request.
     the sidecar holds the policy before a view (§7.9) switches it to mock. The policy is not
     part of the `ETag` nor of the cached projection. No other answer carries the header, except the
     refusals of #900 above.
+  - (#985) every `200`, `304` and authorized `500`, `503` or `507` refusal (#900) also carries
+    `Mimic-Discovery-Until`: decimal Unix epoch seconds (`u64 > 0`) when the effective `discovery`
+    mode is time-bounded, or an empty value when unbounded or not in `discovery`. Refusals `400`,
+    `401`, `403`, `405` and `429` carry no `Mimic-Discovery-Until`. When the webhook injects a pod
+    in time-bounded `discovery`, it sets `MIMIC_DISCOVERY_UNTIL` to the same epoch seconds. The
+    sidecar persists the deadline in its state file and switches `discovery` to `none`
+    (`source: expiry`) as soon as `now >= until`, even if the controller is disconnected.
   - (#887) every `200` and `304` of the VM listener (§7.11) and of the local listener (§7.12) also
     carries the *workload lists*. These are the three lists that the webhook gives to a pod in
     variables:
@@ -11238,6 +11255,7 @@ with a fake original destination (as in F2) and read `GET /discovery` from loopb
 | DSC-23 | **C.** A `cargo-fuzz` target feeds arbitrary request and response heads and bodies to the recorder (parse, decode-free inference, redaction, merge); CI runs it 60 s on PRs touching `crates/mimic-core/src/discovery/` and 10 min weekly, like PRX-28 (same `ci-ok` path-filter rule). |
 | DSC-24 | **I** (webhook, then sidecar binary; #890). <ul><li>Two `MimicWorkload`s of one deployment have 64 names and one other name. The pod gets the 65 names in `MIMIC_DISCOVERY_REDACT_NAMES`, and the sidecar becomes ready with them.</li><li>A union of 1025 names: the webhook gives the first 1024 in sorted order. `WorkloadCache::redact`, which the controller uses to redact a push again, still gives the 1025 names.</li><li>The sidecar becomes ready with 1024 names of 64 characters.</li></ul> |
 | DSC-25 | **U/I** (#987). <ul><li>In `mimic-core` bounded merges, `Bounded.samples` reports per-direction counts for `observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`, `dropped_authority_limit` and `evicted`. For each direction, `observed == retained + dropped_budget + dropped_endpoint_limit + dropped_authority_limit`. Stored samples displaced by authority, endpoint or budget limits count under `evicted`.</li><li>On a `413` resend in the sidecar, `mimic_discovery_samples_total{direction,result="stripped"}` increments by the exact number of samples removed in each direction before the resend.</li><li>In the controller store, `mimic_store_samples_total{direction,result}` records the committed per-direction sample outcomes of each applied push (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`, `dropped_authority_limit`, `evicted`) with no namespace, deployment or pod labels.</li></ul> |
+| DSC-26 | **U/I** (#985). <ul><li>`spec.deployment: "*"` defines a time-bounded namespace discovery default policy. `spec.mode: mock` is forbidden on `"*"` (rejected by the CRD and ignored by the controller and core). `spec.mode: discovery` on `"*"` requires `spec.discovery.until` (a UTC RFC 3339 timestamp).</li><li>A concrete `MimicWorkload` (`none`, `discovery`, or `mock`) and `spec.discovery.excludeDeployments` always override the namespace default. Across multiple `"*"` policies, exclusions win, and active discovery uses the earliest non-expired `until` deadline.</li><li>The controller sends `Mimic-Discovery-Until` (decimal Unix epoch seconds or empty) on every `200`, `304`, and authorized `500`/`503`/`507` egress response, and omits it on `400`/`401`/`403`/`405`/`429`. The webhook sets `MIMIC_DISCOVERY_UNTIL` for injected pods in time-bounded discovery.</li><li>The sidecar persists the deadline in its state file and switches `discovery` to `none` (`source: expiry`) when `now >= until`, even if the controller is disconnected.</li></ul> |
 
 ### 12.6 F5 — Controller collects and merges endpoints
 
@@ -11441,6 +11459,7 @@ Controller integration tests run against a real Valkey and the fake API server a
 | MCK-22 | **U** (controller, the watch of the `MimicWorkload`s). The watch can list all the objects again, for example after a restart of the API server. While 200 new lists of the same objects replace the cache, a reader always gets the mode `mock`, the TCP policy `refuse` and the service account of the VM of a deployment. After a list without one of the objects, its deployment is in no `MimicWorkload`. |
 | MCK-23 | **U, I** (#984). Pure OTLP collector passthrough preflight (`mimic_core::mock::otlp::check_otlp_passthrough`, no I/O) matches the sidecar's `MIMIC_MOCK_PASSTHROUGH` rules (`Exclusions::matches`). For `http` (default `:4318`), it accepts a matching collector IP, hostname, or wildcard entry. For `https` and `grpc-tls`, it matches hostname or wildcard when `host` (SNI) is set, or IP only when `host` is absent, and adds a hint when only IP is listed while SNI is present. For `grpc` (cleartext `h2c`, default `:4317`), it requires `ip` (otherwise `invalid_target`) and matches by IP only, returning `intercepted` with an actionable hint when only a hostname entry is listed. Malformed `spec.mock.passthrough` entries (such as `host:port` or URLs) appear in `invalid_passthrough_entries`. Outside `mock` mode (`none` or `discovery`), it returns `not_applicable` while still reporting invalid entries. When strict load isolation (`allowedPassthrough`) is evaluated and the matched entry is absent (trimmed, case-insensitive), it returns `blocked_by_strict_isolation`. The read-only loopback endpoint `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` validates bounded query parameters (`protocol`, `host`, `ip`, `strict`, `allowed`), enforces `MIMIC_UI_AUTHZ_POLICY` namespace authorization (`403` on unauthorized namespace), returns `400` on invalid input, and returns `200` JSON with no outbound network calls. |
 | MCK-24 | **I** (controller, Valkey). Limit of the notes of the pulls (§7.7), with `MIMIC_STORE_MAX_DEPLOYMENTS` at 2. <ul><li>One pod pulls for 5 deployment names that TLS-06 accepts for it. Each answer is `200`. Only 2 names have a key `:pulls`, `:relayed` or `:sets`, `mimic_store_writes_total{result="refused"}` is 3, and the log has one WARN.</li><li>A name that has a place keeps it: its next pull is noted.</li><li>In the same full namespace, the pull of a deployment that a `MimicWorkload` names is noted, and it takes no place.</li><li>Another namespace has its own places.</li><li>A place is free again when its last pull is older than min(24 h, `MIMIC_STORE_TTL`), also while another deployment pulls. A deployment that pulls again keeps its place.</li></ul> |
+| MCK-26 | **U** (#988, #1047). Pure `mimic-core::mock::breakdown` aggregates mock match tier counts (`exact`, `endpoint`, `fallback`, `miss`) with saturating arithmetic, computes integer floor permille shares (`0..=1000`) in `u128` using the combined floor `((endpoint + fallback) * 1000) / total` for `approximate` (for example `4, 1, 1, 0` gives `endpoint=166`, `fallback=166`, `approximate=333`), validates optional `MatchThresholds` (`None` or `Some(0..=1000)`) in field order returning `MatchThresholdError::OutOfRange { field, value }` whose `Display` names both `field` and `value`, evaluates thresholds overall then per ascending `BTreeMap` endpoint key (skipping zero-total endpoints) in fixed order `approximate`, `fallback`, `miss` (`observed <= limit` passes), sets `passed = violations.is_empty()`, and serialises deterministic camelCase JSON with `byEndpoint` as an object `{ "<key>": { "total", "counts", "sharesPermille" } }`. |
 
 ### 12.12 F11 — Load test of a mocked deployment
 

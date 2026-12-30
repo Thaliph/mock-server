@@ -1224,6 +1224,7 @@ async fn shp_02_http_push_defaults_missing_final_to_false_and_honors_final_true(
 }
 
 mod disconnect;
+mod discovery_policy;
 mod egress;
 mod egress_cache;
 mod grpc;
