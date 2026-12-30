@@ -255,7 +255,8 @@ impl<'a> Receiver<'a> {
     }
 
     /// The client of an app that refused its connection: the decrypted stream of a mesh
-    /// connection, or the client with the bytes that it sent.
+    /// connection, or the client with the bytes that it sent. `None`: there is no client to answer,
+    /// and `abort` can have ended, so nobody polls it again.
     pub(crate) async fn unserved(
         &self,
         mut client: Stream,
@@ -266,11 +267,14 @@ impl<'a> Receiver<'a> {
         let heard = self
             .hear(&mut client, &mut hello, self.stall, abort.as_mut())
             .await;
-        if let Heard::Decided(ReceiverDecision::MeshTls) = heard {
-            let decrypted = self.handshake(client, hello, abort).await;
-            return decrypted.map(|(client, _)| client);
+        match heard {
+            Heard::Shutdown => None,
+            Heard::Decided(ReceiverDecision::MeshTls) => {
+                let decrypted = self.handshake(client, hello, abort).await;
+                decrypted.map(|(client, _)| client)
+            }
+            Heard::Decided(_) | Heard::Gone(_) | Heard::TimedOut => Some(client.with_prefix(hello)),
         }
-        Some(client.with_prefix(hello))
     }
 
     /// Bytes of the app left as plain: reads the client, which sent `held` until now, until its

@@ -355,7 +355,9 @@ async fn outbound(
             // stall) to know its authority, as before connecting.
             if matches!(pick(mock, &detection, &buf, dst, true), Pick::More) {
                 let deadline = tokio::time::Instant::now() + stall;
-                hold_head(&mut client, &mut buf, deadline, abort.as_mut()).await;
+                if !hold_head(&mut client, &mut buf, deadline, abort.as_mut()).await {
+                    return;
+                }
             }
             match pick(mock, &detection, &buf, dst, false) {
                 Pick::Passthrough => {
@@ -1040,13 +1042,13 @@ fn tunnel_kind(interception: Option<&str>) -> &'static str {
 }
 
 /// Reads from `client` until `buf` holds a whole HTTP/1 request head, the detection limit is
-/// reached, or `deadline` passes, the client ends or the connection is aborted.
+/// reached, `deadline` passes or the client ends. `false`: the connection is aborted.
 async fn hold_head(
     client: &mut TcpStream,
     buf: &mut Vec<u8>,
     deadline: tokio::time::Instant,
     abort: impl Future<Output = ()>,
-) {
+) -> bool {
     let mut abort = pin!(abort);
     let deadline = tokio::time::sleep_until(deadline);
     let mut deadline = pin!(deadline);
@@ -1055,18 +1057,19 @@ async fn hold_head(
         let mut chunk = [0u8; READ_CHUNK];
         let want = READ_CHUNK.min(DETECT_LIMIT - buf.len());
         tokio::select! {
-            () = &mut deadline => return,
+            () = &mut deadline => return true,
             read = client.read(&mut chunk[..want]) => match read {
                 Ok(n) if n > 0 => {
                     let old = buf.len();
                     buf.extend_from_slice(&chunk[..n]);
                     ended = head_ended(buf, old);
                 }
-                _ => return,
+                _ => return true,
             },
-            () = &mut abort => return,
+            () = &mut abort => return false,
         }
     }
+    true
 }
 
 /// What the client said first on an outbound connection in mock mode, before any connection
@@ -1318,6 +1321,11 @@ impl<'a> Conn<'a> {
                 if let Some(e) = &relayed.error {
                     tracing::debug!(direction = direction.as_str(), %dst, error = %e, "http relay ended");
                 }
+                // `abort` ended: nothing below may wait for it again.
+                if relayed.outcome == access::Outcome::Shutdown {
+                    tracing::debug!(direction = direction.as_str(), %dst, unanswered = relayed.unanswered, "http relay closed at the end of the grace");
+                    return;
+                }
                 if let Some(refused) = relayed.refused {
                     // Refused by the load marker or the admission (spec §4.1): answered by this
                     // side after the earlier answers; nothing of it reached the app, whose
@@ -1351,9 +1359,6 @@ impl<'a> Conn<'a> {
                         .await;
                         return;
                     }
-                }
-                if relayed.outcome == access::Outcome::Shutdown {
-                    tracing::debug!(direction = direction.as_str(), %dst, unanswered = relayed.unanswered, "http relay closed at the end of the grace");
                 }
                 return;
             }

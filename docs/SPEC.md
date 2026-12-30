@@ -282,7 +282,8 @@ would see without mimic, except for the limits listed at the end of this section
   of the app until 100 ms after the accept at the latest. In `off`, it adds no wait. In `strict`, it connects to the app
   only after it checked the identity of the caller. Detection then runs on the decrypted stream (§7.13 "The receiver").
   A part of the header of a SETTINGS frame waits as the whole header does. When more bytes come and it is not this header,
-  or when the destination closes, the bytes leave at once.
+  or when the destination closes after a part only, the bytes leave at once. When the destination closes after the whole
+  header, these bytes can still wait for the client, for the stall at most.
   (From §7.14, inbound only) With an enforced set of access rules, the receiver connects to the app only after the decision for
   the connection. A refused call gets `403` `access-denied` or a reset (§7.14 "The enforced set").
 - **Listeners**: the accept queue (`listen` backlog) is `/proc/sys/net/core/somaxconn` when
