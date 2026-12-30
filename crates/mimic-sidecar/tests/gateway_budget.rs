@@ -54,10 +54,10 @@ const CAP: usize = 512;
 const LIMIT: u64 = 384 << 20;
 /// What the shapes of GW-19 and GW-59 stay below.
 const TARGET: u64 = 192 << 20;
-/// Hard ceiling from GW-59 (512 * 576 KiB + 48 MiB).
-const HARD_LIMIT: u64 = 336 << 20;
+/// Hard ceiling from GW-59 (512 * 640 KiB + 48 MiB).
+const HARD_LIMIT: u64 = 368 << 20;
 /// The budget of §7.10: per held connection (process + kernel socket buffers), and base (#457).
-const PER_CONNECTION: u64 = 576 << 10;
+const PER_CONNECTION: u64 = 640 << 10;
 /// The most that the two kernel queues of one connection hold: about 40 KiB to send and 32 KiB
 /// received. GW-59 measures with empty queues, so it adds this (`GW-152`).
 const SOCKETS: u64 = 72 << 10;
@@ -806,13 +806,13 @@ fn many_fields() -> Vec<Vec<Vec<u8>>> {
     ]
 }
 
-/// `heads` heads with a method and a path of these sizes, which the access line copies. The first is
-/// for a body of 64,000 bytes if `body`.
-fn long_line_heads(heads: usize, method: usize, path: usize, body: bool) -> Vec<Vec<u8>> {
-    (0..heads)
+/// Seven heads with a path of this size, which the access line copies. The first is for a body of
+/// 64,000 bytes if `body`.
+fn long_path_heads(path: usize, body: bool) -> Vec<Vec<u8>> {
+    (0..7)
         .map(|i| {
             let mut block = Vec::new();
-            hpack_line(&mut block, ":method", "M".repeat(method).as_bytes());
+            hpack_line(&mut block, ":method", b"POST");
             hpack_line(&mut block, ":scheme", b"http");
             hpack_line(&mut block, ":authority", b"app.example");
             hpack_line(&mut block, ":path", format!("/{:a>path$}", "").as_bytes());
@@ -901,8 +901,8 @@ struct Load<'a> {
     open: Option<OpenHead>,
     /// The listener is `HTTPS`.
     tls: bool,
-    /// One request gets an answer of 1 MiB that the client does not read.
-    unread: bool,
+    /// The head of one more request, which gets an answer of 1 MiB that the client does not read.
+    unread: Option<&'a [u8]>,
     /// In place of the body, one more request, which waits, gets this number of `DATA` frames of this
     /// size, each before a large frame that is ignored (not with `unread`: it would take too long).
     small: Option<(usize, usize)>,
@@ -963,31 +963,46 @@ fn gw_152_the_routing_reserve_holds_over_tls() {
 /// so each answer waits.
 #[test]
 fn gw_152_unread_answers_stay_in_the_budget() {
-    for heads in [
-        many_fields_heads(7, 48, 32),
-        long_line_heads(7, 4, 8900, true),
-    ] {
+    for heads in [many_fields_heads(7, 48, 32), long_path_heads(8900, true)] {
         routing_reserve(&Load {
             heads: &heads,
             trailers: Some(&hpack_lines(8, 90)),
             open: Some(OPEN_HEADS[3]),
             tls: true,
-            unread: true,
+            unread: Some(&h2_post(None)),
             ..Load::default()
         });
     }
 }
 
-/// As the run above, with long methods, and with small body frames that wait.
+/// As the run above, but the request with the answer has a head near the limit, the other heads fill
+/// the rest of the 80 KiB, and small body frames wait too.
 #[test]
-fn gw_152_unread_answers_and_small_body_frames_stay_in_the_budget() {
-    for open in [OPEN_HEADS[0], OPEN_HEADS[2]] {
+fn gw_152_unread_answers_to_large_heads_stay_in_the_budget() {
+    let small = vec![h2_post(None); 6];
+    let path = |n| long_path_heads(n, false).swap_remove(1);
+    let lines = |lines, value| many_fields_heads(1, lines, value).swap_remove(0);
+    for (first, heads) in [
+        (path(39_500), small.clone()),
+        (path(20_000), long_path_heads(2_900, false)[1..].to_vec()),
+        (h2_post(None), long_path_heads(5_700, false)[1..].to_vec()),
+        (
+            [h2_post(None), hpack_lines(8, 5_700)].concat(),
+            small.clone(),
+        ),
+        (
+            [h2_post(None), hpack_lines(1, 46_000)].concat(),
+            small.clone(),
+        ),
+        ([h2_post(None), hpack_lines(120, 300)].concat(), small),
+        (h2_post(None), vec![lines(48, 32); 6]),
+    ] {
         routing_reserve(&Load {
-            heads: &long_line_heads(6, 10_500, 1, false),
+            heads: &heads,
             trailers: Some(&hpack_lines(8, 90)),
-            open: Some(open),
+            open: Some(OPEN_HEADS[2]),
             tls: true,
-            unread: true,
+            unread: Some(&first),
             small: Some((255, 256)),
         });
     }
@@ -1060,6 +1075,19 @@ fn in_flight(seen: &AtomicUsize, n: usize) {
     }
 }
 
+/// The frames of a request without a body.
+fn head_frames(stream: u32, block: &[u8]) -> Vec<u8> {
+    let last = block.chunks(16_384).count() - 1;
+    let frames = block.chunks(16_384).enumerate().map(|(i, part)| {
+        let end = if i == last { END_HEADERS } else { 0 };
+        match i {
+            0 => h2_frames::frame(HEADERS, END_STREAM | end, stream, part),
+            _ => h2_frames::frame(CONTINUATION, end, stream, part),
+        }
+    });
+    frames.flatten().collect()
+}
+
 /// Writes all of `bytes`, and reads what the gateway sends meanwhile.
 fn send(c: &mut TcpStream, bytes: &[u8]) {
     c.set_nonblocking(true).unwrap();
@@ -1116,7 +1144,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
     let backend_seen = Arc::new(AtomicUsize::new(0));
     let mirror_seen = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Notify::new());
-    let answer = Bytes::from(vec![b'z'; if unread { 1 << 20 } else { 0 }]);
+    let answer = Bytes::from(vec![b'z'; if unread.is_some() { 1 << 20 } else { 0 }]);
 
     let port = free_port();
     let (api_addr, api_ca, _api_tx, pod_ports) = rt.block_on(async {
@@ -1142,6 +1170,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
                         if tls {
                             let _ = hyper::server::conn::http1::Builder::new()
                                 .max_buf_size(64 * 1024)
+                                .max_headers(256)
                                 .serve_connection(TokioIo::new(tcp), service)
                                 .await;
                             return;
@@ -1302,14 +1331,14 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
     let mut conns: Vec<TcpStream> = Vec::with_capacity(CAP);
     let mut sessions: Vec<ClientConnection> = Vec::new();
     for _ in 0..CAP {
-        let mut c = if unread {
+        let mut c = if unread.is_some() {
             connect_stalled(port)
         } else {
             connect(port)
         };
         c.set_nonblocking(false).unwrap();
         let mut start = h2_frames::client_start();
-        if unread {
+        if unread.is_some() {
             // The windows of the client do not hold the answer back: only its socket does.
             start = h2_frames::H2_PREFACE.to_vec();
             start.extend(h2_frames::frame(
@@ -1379,7 +1408,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
 
     // The body is strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
     let body = vec![b'b'; 16_000];
-    let first_id = if unread { 3 } else { 1 };
+    let first_id = if unread.is_some() { 3 } else { 1 };
     let ids = (first_id..).step_by(2);
     let mut bytes = Vec::with_capacity(256 * 1024);
     for (id, head) in ids.clone().zip(heads) {
@@ -1404,7 +1433,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
             let mut refused = h2_post(None);
             refused.extend(hpack_lines(120, 0));
             for (id, _) in ids.zip(heads) {
-                if !unread && small.is_none() {
+                if unread.is_none() && small.is_none() {
                     bytes.extend(h2_frames::frame(HEADERS, LAST, id + 100, &refused));
                 }
                 bytes.extend(h2_frames::frame(HEADERS, LAST, id, trailers));
@@ -1416,7 +1445,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         bytes.extend(h2_frames::frame(HEADERS, END_HEADERS, 301, &h2_post(None)));
         for _ in 0..count {
             bytes.extend(h2_frames::frame(DATA, 0, 301, &vec![b'd'; size]));
-            if !unread {
+            if unread.is_none() {
                 bytes.extend(h2_frames::frame(UNKNOWN, 0, 0, &[0; 16_384]));
             }
         }
@@ -1424,9 +1453,9 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
     if let Some(open) = open {
         bytes.extend(open_head(401, open));
     }
-    if unread {
+    if let Some(head) = unread {
         // The request that gets the answer is alone on its connection until a pod has it.
-        let request = h2_frames::frame(HEADERS, LAST, 1, &h2_post(None));
+        let request = head_frames(1, head);
         for (i, c) in conns.iter_mut().enumerate() {
             match sessions.get_mut(i) {
                 Some(session) => send(c, &encrypt(session, &request)),
@@ -1455,7 +1484,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         "phase=setup gw_59 rep={rep}: connections dropped"
     );
 
-    if unread {
+    if unread.is_some() {
         release.notify_waiters();
         std::thread::sleep(Duration::from_secs(2));
         // The gateway does not read now, so any bytes fill its receive queue.
@@ -1470,7 +1499,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
     }
 
     // Phase 3: memory accounting + structured diagnostic log.
-    let unsent = match (unread, tls) {
+    let unsent = match (unread.is_some(), tls) {
         // A cgroup counts the sockets itself.
         (true, _) if scoped => 0,
         (true, _) => {
@@ -1513,7 +1542,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         record_rep_log(tag, rep, &line);
         assert!(
             now_c.current < HARD_LIMIT && now_c.peak < HARD_LIMIT,
-            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB peak={} MiB >= 336 MiB",
+            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB peak={} MiB >= 368 MiB",
             now_c.current >> 20,
             now_c.peak >> 20
         );
@@ -1524,7 +1553,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         );
         assert!(
             per_conn_total <= PER_CONNECTION,
-            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 576 KiB",
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 640 KiB",
             per_conn_total >> 10
         );
     } else {
@@ -1550,12 +1579,12 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         record_rep_log(tag, rep, &line);
         assert!(
             peak_rss < HARD_LIMIT,
-            "phase=memory gw_59 rep={rep}: peak_rss={} MiB >= 336 MiB",
+            "phase=memory gw_59 rep={rep}: peak_rss={} MiB >= 368 MiB",
             peak_rss >> 20
         );
         assert!(
             per_conn_total <= PER_CONNECTION,
-            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 576 KiB",
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 640 KiB",
             per_conn_total >> 10
         );
     }

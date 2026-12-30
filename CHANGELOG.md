@@ -114,11 +114,11 @@ All notable changes to mimic are documented in this file. The format follows
   heads or bodies that wait. **New limits for HTTP/2, in the gateway, the sidecars and the controller:** a head or trailers have at most
   128 field lines, and the trailers of a request at most 8 field lines and 1 KiB. A request head over the limit gets
   `431`. For the other cases, the stream is reset, so a response of a pod over the limit is an error. In the gateway, an
-  HTTP/2 request head is at most 48 KiB (it was 64 KiB).
-  - **Upgrade:** the memory rule is now `gateway.maxConnections` × 576 KiB + 48 MiB (it was 384 KiB), and the default
+  HTTP/2 request head is at most 48 KiB (it was 64 KiB), and a request with a method of more than 64 bytes gets `400`.
+  - **Upgrade:** the memory rule is now `gateway.maxConnections` × 640 KiB + 48 MiB (it was 384 KiB), and the default
     memory limit of a gateway pod is `384Mi` (it was `256Mi`). The memory request does not change. If you set
     `gateway.resources.limits.memory` yourself, the chart and the controller refuse a limit that is too small: 512
-    connections need `336Mi`.
+    connections need `368Mi`.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`
   and `invalid`, as in the sidecars. **Check your alerts** if they use the old values.

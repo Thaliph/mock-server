@@ -79,10 +79,10 @@ fn gw_16_each_variable_is_checked() {
         json!({"requests": {"cpu": "0.5", "memory": "1e3"}, "limits": {"memory": "0.4e9"}})
     );
     assert_eq!(on("MIMIC_GATEWAY_MAX_CONNECTIONS", "1").max_connections, 1);
-    // The budget of §7.10: 597 × 576 KiB + 48 MiB fits 384 MiB, 598 and 600 do not.
+    // The budget of §7.10: 537 × 640 KiB + 48 MiB fits 384 MiB, 538 and 600 do not.
     assert_eq!(
-        on("MIMIC_GATEWAY_MAX_CONNECTIONS", "597").max_connections,
-        597
+        on("MIMIC_GATEWAY_MAX_CONNECTIONS", "537").max_connections,
+        537
     );
     let fits = |connections: &str, memory: &str| {
         let resources = format!(r#"{{"limits":{{"memory":"{memory}"}}}}"#);
@@ -96,26 +96,26 @@ fn gw_16_each_variable_is_checked() {
         )
         .map(|s| s.expect("on").max_connections)
     };
-    // Exactly the budget: 512 × 576 KiB + 48 MiB = 336 MiB = 352_321_536 B, in each notation.
-    assert_eq!(fits("512", "336Mi"), Ok(512));
-    assert_eq!(fits("512", "344064Ki"), Ok(512));
-    assert_eq!(fits("512", "352321536"), Ok(512));
-    assert_eq!(fits("512", "352321.536k"), Ok(512));
-    assert_eq!(fits("512", "352321536000m"), Ok(512));
-    assert_eq!(fits("512", "3.52321536e8"), Ok(512));
-    assert_eq!(fits("1000000", "550Gi"), Ok(1_000_000));
+    // Exactly the budget: 512 × 640 KiB + 48 MiB = 368 MiB = 385_875_968 B, in each notation.
+    assert_eq!(fits("512", "368Mi"), Ok(512));
+    assert_eq!(fits("512", "376832Ki"), Ok(512));
+    assert_eq!(fits("512", "385875968"), Ok(512));
+    assert_eq!(fits("512", "385875.968k"), Ok(512));
+    assert_eq!(fits("512", "385875968000m"), Ok(512));
+    assert_eq!(fits("512", "3.85875968e8"), Ok(512));
+    assert_eq!(fits("1000000", "611Gi"), Ok(1_000_000));
     for (connections, memory) in [
-        ("513", "336Mi"),
-        ("598", "384Mi"),
+        ("513", "368Mi"),
+        ("538", "384Mi"),
         ("600", "384Mi"),
-        ("512", "352321535"),
-        ("512", "352M"),
+        ("512", "385875967"),
+        ("512", "385M"),
         ("1", "48Mi"),
-        ("512", "352321535999m"),
+        ("512", "385875967999m"),
     ] {
         let error = fits(connections, memory).expect_err(memory);
         assert!(
-            error.contains("MIMIC_GATEWAY_MAX_CONNECTIONS") && error.contains("576 KiB"),
+            error.contains("MIMIC_GATEWAY_MAX_CONNECTIONS") && error.contains("640 KiB"),
             "{connections} with {memory}: {error}"
         );
     }

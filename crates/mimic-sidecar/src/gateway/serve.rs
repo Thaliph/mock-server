@@ -328,9 +328,8 @@ pub(crate) struct HeadGuard {
 impl HeadGuard {
     fn try_acquire(share: &Arc<HeadShare>, req: &Request<Incoming>) -> Option<HeadGuard> {
         let bytes = req_head_bytes(req);
-        // The access line keeps a copy of the method and of the path.
-        let copies = req.method().as_str().len() + req.uri().path().len();
-        let memory = head_memory(req.headers(), bytes + copies);
+        // The access line keeps a copy of the path. The edge checks refuse a long method.
+        let memory = head_memory(req.headers(), bytes + req.uri().path().len());
         reserve(&share.bytes, bytes, MAX_HEAD)?;
         if reserve(&share.memory, memory, H2_HEADS_MEMORY).is_none() {
             share.bytes.fetch_sub(bytes, Ordering::AcqRel);

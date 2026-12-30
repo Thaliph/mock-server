@@ -1553,19 +1553,19 @@ gw_refuse "Gateway API CRDs" render --set gateway.enabled=true --set image.diges
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=ExternalName
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=clusterip
 gw_refuse "needs mesh.enabled" gw_on --set mesh.enabled=false --set image.digest="" --set gateway.namespaces=null
-# #574, #745: the memory budget, maxConnections x 576 KiB + 48 MiB, must fit limits.memory.
+# #574, #745: the memory budget, maxConnections x 640 KiB + 48 MiB, must fit limits.memory.
 gw_refuse "gateway.resources: unknown key" gw_on --set 'gateway.resources.claims[0].name=gpu'
 gw_refuse "gateway.resources: unknown key" gw_on --set gateway.resources.cpu=1
 gw_refuse "gateway.resources needs limits.memory" gw_on --set gateway.resources.limits=null
 gw_refuse "gateway.maxConnections 2000" gw_on --set gateway.maxConnections=2000
-gw_refuse "gateway.maxConnections 513" gw_on --set gateway.maxConnections=513 --set gateway.resources.limits.memory=336Mi
-gw_refuse "gateway.maxConnections 598" gw_on --set gateway.maxConnections=598
+gw_refuse "gateway.maxConnections 513" gw_on --set gateway.maxConnections=513 --set gateway.resources.limits.memory=368Mi
+gw_refuse "gateway.maxConnections 538" gw_on --set gateway.maxConnections=538
 gw_refuse "gateway.maxConnections 600" gw_on --set gateway.maxConnections=600
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=0
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=1000001 --set gateway.resources.limits.memory=1Ti
 gw_refuse "gateway.resources.limits.memory" gw_on --set gateway.resources.limits.memory=0.5Gi
-gw_on --set gateway.maxConnections=512 --set gateway.resources.limits.memory=336Mi > /dev/null || fail "gw_22: 512 connections in 336Mi, exactly the budget, fail"
-gw_on --set gateway.maxConnections=597 > /dev/null || fail "gw_22: 597 connections in the default 384Mi fail"
+gw_on --set gateway.maxConnections=512 --set gateway.resources.limits.memory=368Mi > /dev/null || fail "gw_22: 512 connections in 368Mi, exactly the budget, fail"
+gw_on --set gateway.maxConnections=537 > /dev/null || fail "gw_22: 537 connections in the default 384Mi fail"
 echo "gw_22: each missing prerequisite, a bad serviceType and a cap over the memory budget fail helm template, the first check in order"
 # AEX-04 (#709): the controller has MIMIC_ENVIRONMENT only when the value `environment` is set.
 env_vars() { # env_vars [helm flags...]: the names of the controller variables, one line each

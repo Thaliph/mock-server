@@ -149,6 +149,15 @@ fn gw_47_smuggling_gives_400() {
 }
 
 #[test]
+fn gw_47_a_method_over_64_bytes_gives_400() {
+    for version in [Version::Http11, Version::Http2] {
+        let check = |method: &str| at(version, method, "/", Some("a.example.com"), &[HOST]);
+        assert!(check(&"M".repeat(64)).is_ok(), "64 bytes");
+        assert_eq!(check(&"M".repeat(65)), BAD, "65 bytes");
+    }
+}
+
+#[test]
 fn gw_47_ambiguous_authority_gives_400() {
     assert_eq!(h1("/", &[HOST, ("Host", b"a.example.com")]), BAD);
     assert_eq!(h1("/", &[]), BAD);

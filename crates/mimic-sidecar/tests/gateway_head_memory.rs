@@ -16,7 +16,7 @@ use common::h2_frames::{
 };
 use common::{capture_logs, peak_rss, rss};
 
-/// The most that a connection of these tests uses, inside its budget of 576 KiB (spec §7.10).
+/// The most that a connection of these tests uses, inside its budget of 640 KiB (spec §7.10).
 const PER_CONNECTION: u64 = 384 << 10;
 const CONNECTIONS: usize = 32;
 /// `:status` of the static table (RFC 7541 appendix A): 404, and the name alone.
