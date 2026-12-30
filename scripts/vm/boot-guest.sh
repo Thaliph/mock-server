@@ -27,6 +27,7 @@ fail() {
     echo "--- the journal of the units"
     journalctl -b -o short-monotonic --no-pager -u billing -u mimic-sidecar -u mimic-redirect | grep -v '"target":"access"' | tail -n 40
     echo "--- the controller"; tail -n 5 /var/log/controller.log
+    echo "--- the errors of the controller"; tail -n 20 /var/log/controller.err
     echo "--- nft"; nft list ruleset
   } >&2 2>&1 || true
   exit 1
@@ -205,7 +206,7 @@ ip -n ext addr add $CONTROLLER_IP/24 dev eth0
 ip -n ext addr add $PROVIDER_IP/24 dev eth0
 ip -n ext link set lo up
 ip -n ext link set eth0 up
-ip netns exec ext python3 $T/boot_servers.py controller $T 8445 >> /var/log/controller.log 2>&1 &
+ip netns exec ext python3 $T/boot_servers.py controller $T 8445 >> /var/log/controller.log 2>> /var/log/controller.err &
 exec ip netns exec ext python3 $T/vm_server.py 80 --tls 443 $T/provider.crt $T/provider.key >> /var/log/provider.log
 SH
   cat > "$T/cluster-ready.sh" <<SH
