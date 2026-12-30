@@ -278,3 +278,243 @@ async fn msh_26_an_older_publication_never_replaces_a_newer_view() {
     );
     assert_eq!(builds(&hub), 3, "and builds none");
 }
+
+/// Asks as a sidecar that holds `held`. `None`: the request ends at the timeout of the listener.
+async fn pull(hub: &Arc<Hub>, ns: &str, held: &Option<String>, cutoff: Duration) -> Pulled {
+    let held: Vec<&str> = held.iter().map(String::as_str).collect();
+    let request = hub.answer_format(ns, "a", "pay", FORMAT_2, &|| Mode::None, &held, &|| {});
+    match tokio::time::timeout(cutoff, request).await {
+        Ok(Answer::View(entry)) => Some((entry.etag.clone(), entry.json.clone())),
+        Ok(_) => panic!("no view"),
+        Err(_) => None,
+    }
+}
+
+type Pulled = Option<(String, String)>;
+
+/// The time of these tests goes on only while no thread builds.
+const LISTENER: Duration = Duration::from_secs(5);
+
+/// A request whose build waits for a permit until its end, then the end of this build.
+async fn pull_without_permit(hub: &Arc<Hub>, held: &Option<String>) -> Pulled {
+    let before = builds(hub);
+    let permits = hub.builds();
+    let taken = permits.acquire_many(2).await.unwrap();
+    let pulled = pull(hub, "shop", held, LISTENER).await;
+    drop(taken);
+    until("the build of the request", || builds(hub) == before + 1).await;
+    until("no turn is held", || hub.turns() == 0).await;
+    pulled
+}
+
+#[tokio::test(start_paused = true)]
+async fn msh_26_with_a_publication_after_each_build_the_requests_get_the_view_before() {
+    let hub = hub(MeshConfig::default());
+    synced(&hub);
+    put_service(&hub, svc("shop", "cart", "10.96.0.1"));
+    hub.publish_now();
+    let mut served = 0;
+    for round in 0..8 {
+        // Each request ends before its build.
+        let view = pull_without_permit(&hub, &None).await;
+        assert_eq!(view.is_some(), round > 0, "round {round}");
+        served += usize::from(view.is_some());
+        // Another namespace: the view of this one does not change.
+        put_service(&hub, svc("other", &format!("s{round}"), "10.96.1.1"));
+        hub.publish_now();
+    }
+    assert_eq!((served, builds(&hub)), (7, 8));
+}
+
+#[tokio::test(start_paused = true)]
+async fn msh_26_an_older_view_is_served_only_when_the_new_one_is_late() {
+    let hub = hub(MeshConfig::default());
+    synced(&hub);
+    put_service(&hub, svc("shop", "s0", "10.96.0.1"));
+    hub.publish_now();
+    let first = pull(&hub, "shop", &None, LISTENER).await.unwrap();
+    put_service(&hub, svc("shop", "s1", "10.96.0.2"));
+    hub.publish_now();
+    let taken = hub.builds();
+    let taken = taken.acquire_many(2).await.unwrap();
+    // The new view is asked for first, and the request waits for it.
+    let short = Duration::from_millis(900);
+    assert!(pull(&hub, "shop", &None, short).await.is_none());
+    let late = pull(&hub, "shop", &None, LISTENER).await.unwrap();
+    assert_eq!(late.0, first.0);
+    // The next pull holds this view: it gets the new one, or none.
+    let held = Some(late.0);
+    assert!(pull(&hub, "shop", &held, LISTENER).await.is_none());
+    drop(taken);
+    let next = pull(&hub, "shop", &held, LISTENER).await.unwrap();
+    assert!(next.1.contains("shop/s1"), "{}", next.1);
+    // With a permit, a new view needs no second pull.
+    put_service(&hub, svc("shop", "s2", "10.96.0.3"));
+    hub.publish_now();
+    let new = pull(&hub, "shop", &None, LISTENER).await.unwrap();
+    assert!(new.1.contains("shop/s2"), "{}", new.1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn msh_26_a_sidecar_never_goes_back_to_a_view_older_than_its_own() {
+    let hub = hub(MeshConfig::default());
+    synced(&hub);
+    let change = |n: usize| {
+        put_service(&hub, svc("shop", &format!("s{n}"), "10.96.0.1"));
+        hub.publish_now();
+    };
+    let newest = |view: &str| {
+        (0..20)
+            .rev()
+            .find(|n| view.contains(&format!("shop/s{n}\"")))
+    };
+    // The view changes at each round, and each request ends before its build.
+    change(0);
+    let (mut held, mut last, mut served) = (None, None, 0);
+    for round in 1..9 {
+        if let Some((etag, json)) = pull_without_permit(&hub, &held).await {
+            let got = newest(&json);
+            assert!(got > last, "round {round}: {got:?} after {last:?}");
+            (held, last, served) = (Some(etag), got, served + 1);
+        }
+        change(round);
+    }
+    assert_eq!(served, 7);
+    // A view that this replica does not know, for example of the other one: it can be newer than the
+    // view of the cache. After a publication and a build that follow the request, it is not.
+    let unknown = Some("\"2-of-the-other-replica\"".to_string());
+    assert!(pull_without_permit(&hub, &unknown).await.is_none());
+    change(9);
+    assert!(pull_without_permit(&hub, &unknown).await.is_none());
+    change(10);
+    let (_, view) = pull_without_permit(&hub, &unknown).await.unwrap();
+    assert_eq!(newest(&view), Some(9));
+    // A view that comes back is as new as its last build.
+    let hub_ = &hub;
+    let only = |name: &str| {
+        hub_.feed_services(super::hub::Event::Init);
+        let service = svc("back", name, "10.96.0.9");
+        hub_.feed_services(super::hub::Event::InitApply(
+            ("back".into(), name.into()),
+            service,
+        ));
+        hub_.feed_services(super::hub::Event::InitDone);
+        hub_.publish_now();
+    };
+    let mut etags = Vec::new();
+    for name in ["a", "b", "a"] {
+        only(name);
+        etags.push(pull(&hub, "back", &None, LISTENER).await.unwrap().0);
+    }
+    assert_eq!(etags[0], etags[2]);
+    only("c");
+    let taken = hub.builds();
+    let _taken = taken.acquire_many(2).await.unwrap();
+    let held = Some(etags[2].clone());
+    assert!(pull(&hub, "back", &held, LISTENER).await.is_none());
+    let held = Some(etags[1].clone());
+    let newer = pull(&hub, "back", &held, LISTENER).await.unwrap();
+    assert_eq!(newer.0, etags[2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn msh_26_an_older_view_is_served_for_one_minute() {
+    let hub = hub(MeshConfig::default());
+    synced(&hub);
+    hub.publish_now();
+    pull(&hub, "shop", &None, LISTENER).await.unwrap();
+    put_service(&hub, svc("other", "s", "10.96.1.1"));
+    hub.publish_now();
+    let taken = hub.builds();
+    let _taken = taken.acquire_many(2).await.unwrap();
+    tokio::time::advance(Duration::from_secs(50)).await;
+    assert!(pull(&hub, "shop", &None, LISTENER).await.is_some());
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(pull(&hub, "shop", &None, LISTENER).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn msh_26_a_request_that_ends_while_it_waits_does_not_lose_its_build() {
+    let hub = hub(MeshConfig::default());
+    synced(&hub);
+    hub.set_gateways(vec![parent_gateway("shop", "web", true, 80)]);
+    hub.publish_now();
+    let published = hub.published();
+    let permits = hub.builds();
+    let taken = permits.acquire_many(2).await.unwrap();
+    // The first waits for a permit, the second for the namespace, and each one ends. The others ask for
+    // the same view: they leave no more work.
+    let cutoff = Duration::from_millis(100);
+    for _ in 0..3 {
+        assert!(pull(&hub, "shop", &None, cutoff).await.is_none());
+        let gateway = hub.gateway_view(&published, "shop", "web");
+        assert!(tokio::time::timeout(cutoff, gateway).await.is_err());
+    }
+    assert_eq!(hub.turns(), 3, "two views and one namespace");
+    drop(taken);
+    until("the two builds", || builds(&hub) == 2).await;
+    until("no turn is held", || hub.turns() == 0).await;
+    let _taken = permits.acquire_many(2).await.unwrap();
+    assert!(pull(&hub, "shop", &None, cutoff).await.is_some());
+    let gateway = hub.gateway_view(&published, "shop", "web");
+    assert!(tokio::time::timeout(cutoff, gateway).await.is_ok());
+}
+
+/// More views than the builds of the time of a request, with a publication during most of them.
+#[tokio::test]
+async fn msh_26_each_of_70_namespaces_gets_its_view_when_the_builds_are_late() {
+    const NAMESPACES: usize = 70;
+    let hub = hub(MeshConfig {
+        older_view_after: Duration::from_millis(40),
+        min_view_interval: Duration::ZERO,
+        ..MeshConfig::default()
+    });
+    synced(&hub);
+    let ips: Vec<String> = (0..400_u32)
+        .map(|n| format!("10.1.{}.{}", n / 250, n % 250))
+        .collect();
+    let ips: Vec<&str> = ips.iter().map(String::as_str).collect();
+    let names: Vec<String> = (0..NAMESPACES).map(|n| format!("ns{n:02}")).collect();
+    for ns in &names {
+        put_service(&hub, svc(ns, "cart", "10.96.0.1"));
+        put_slice(&hub, slice(ns, "cart", "cart-a", &ips));
+    }
+    hub.publish_now();
+    // One build at a time.
+    let permits = hub.builds();
+    let _taken = permits.acquire().await.unwrap();
+    let mut round = 0;
+    let publications = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            round += 1;
+            put_service(&hub, svc("other", &format!("s{}", round % 5), "10.96.1.1"));
+            let hub = hub.clone();
+            let publish = tokio::task::spawn_blocking(move || hub.publish_now());
+            publish.await.unwrap();
+        }
+    };
+    // Each namespace asks without end: one that has its view does not leave its place to the others.
+    let served = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let pulls = futures::future::join_all(names.iter().map(|ns| {
+        let (hub, served) = (&hub, &served);
+        async move {
+            while served.borrow().len() < NAMESPACES {
+                let cutoff = Duration::from_millis(150);
+                if pull(hub, ns, &None, cutoff).await.is_some() {
+                    served.borrow_mut().insert(ns);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }));
+    let all = async {
+        tokio::select! {
+            _ = pulls => {}
+            () = publications => {}
+        }
+    };
+    let done = tokio::time::timeout(Duration::from_secs(60), all).await;
+    let served = served.borrow().len();
+    assert!(done.is_ok(), "{served} served, {} builds", builds(&hub));
+}
