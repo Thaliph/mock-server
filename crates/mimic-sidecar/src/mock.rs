@@ -1301,8 +1301,14 @@ impl Conn {
         let Some((index, mock_set)) = inner.snapshot.current() else {
             return without_a_set(Miss::Authority);
         };
-        let policy = inner.snapshot.mode().matching();
-        match index.lookup(&inner.redactor, &request, policy) {
+        let mode = inner.snapshot.mode();
+        let policy = mode.matching();
+        let match_headers = mode.match_headers();
+        let redactor = mode
+            .lists()
+            .redactor
+            .unwrap_or_else(|| inner.redactor.clone());
+        match index.lookup_with_headers(&redactor, &request, policy, &match_headers) {
             Ok(hit) => {
                 let factor = inner.snapshot.mode().factor();
                 let delay = mock::draw(hit.latency, factor, &mut ThreadRandom);

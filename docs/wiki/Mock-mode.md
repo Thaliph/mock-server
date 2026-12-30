@@ -130,10 +130,12 @@ kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"disc
 
 The sidecar answers from the **egress snapshot** of its own Deployment, and from nothing else:
 
-1. **Match.** The request's authority, method, path and query are compared with the recorded endpoints. Header
-   values are never compared, so credentials and request ids do not turn a match into a miss. The first tier
-   that gives a sample wins: `exact` (same fields and body), `endpoint` (the sample sharing the most fields),
-   `fallback` (the endpoint's most frequent status). The answer carries `x-mimic-match: exact|endpoint|fallback`.
+1. **Match.** The request's authority, method, path and query are compared with the recorded endpoints. By default,
+   header values are not compared, so credentials and request ids do not turn a match into a miss. To match on
+   specific non-secret business headers (such as tenant or API version), list them in `spec.mock.matchHeaders`.
+   The first tier that gives a sample wins: `exact` (same fields and body), `endpoint` (the sample sharing the
+   most fields), `fallback` (the endpoint's most frequent status). The answer carries
+   `x-mimic-match: exact|endpoint|fallback`.
 2. **Answer.** The recorded status and headers, and the recorded body serialised again. Redacted values come back
    as their placeholder (`{"access_token": "mimic-token"}`, `set-cookie: sid=mimic-cookie`); mimic never rebuilds
    a secret and no Secret replaces a placeholder in a mock answer. A request field that holds a placeholder is
@@ -217,6 +219,20 @@ Limits (§11.1):
 - Existing `MimicWorkload`s without `spec.mock.match` become `strict` after upgrade.
 - A running pod keeps its old sidecar (which applies `lenient`) until the pod is recreated.
 - If a sidecar misses a pull, it keeps its last `spec.mock.match` policy until the next pull succeeds.
+
+### Match headers
+
+`spec.mock.matchHeaders` is an opt-in list of non-secret business request header names (at most 16 names, each
+1–64 ASCII letters, digits or `-`). When set, the sidecar compares each allowlisted header as
+`request.header/<lower-name>` in addition to path, query and body fields.
+
+- Secret header names (`authorization`, `cookie`, `x-api-key`, `x-auth-token`, `x-signature`, and any name in
+  `spec.discovery.redact`) are always rejected.
+- Values of allowlisted headers still pass through all value-based redaction rules and URL redaction. A redacted
+  value becomes a placeholder and is ignored during comparison.
+- Changes take effect on the next egress pull (`Mimic-Mock-Match-Headers`), with no pod restart.
+- When several `MimicWorkload`s name one Deployment, mimic uses the sanitized, sorted, deduplicated union
+  (capped at 16 entries).
 
 ### gRPC calls
 

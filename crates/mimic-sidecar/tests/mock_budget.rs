@@ -118,6 +118,7 @@ async fn mck_18_a_body_that_fits_the_budget_is_matched_and_the_budget_is_given_b
             factor: None,
             tcp: None,
             matching: Some(Ok(mimic_core::mock::MatchPolicy::Lenient)),
+            match_headers: None,
             discovery_until: None,
         })
         .await;

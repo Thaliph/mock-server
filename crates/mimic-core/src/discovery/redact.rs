@@ -430,6 +430,8 @@ pub struct Redactor {
     /// The view of an outbound request (spec §6.1): header values outside an allowlist, and
     /// `key` and `sig`, are redacted.
     outbound_request: bool,
+    /// Non-secret business header names opted in via `spec.mock.matchHeaders` (#989).
+    allowed_outbound_headers: Arc<BTreeSet<String>>,
 }
 
 impl Default for Redactor {
@@ -451,6 +453,37 @@ impl Redactor {
             names: Arc::new(names),
             max_len,
             outbound_request: false,
+            allowed_outbound_headers: Arc::new(BTreeSet::new()),
+        }
+    }
+
+    /// Returns a copy that keeps the given non-secret outbound request header names (#989).
+    /// Secret names (built-in, outbound `key`/`sig`, and custom `redact` names) are always
+    /// rejected, and values still pass through all value detectors and URL redaction.
+    pub fn with_allowed_outbound_headers<'a>(
+        &self,
+        headers: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let outbound = self.outbound_request();
+        let mut allowed = BTreeSet::new();
+        for raw in headers {
+            let lower = raw.to_ascii_lowercase();
+            let valid = !lower.is_empty()
+                && lower.len() <= crate::mock::MAX_MATCH_HEADER_BYTES
+                && lower
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if valid && !outbound.name_matches(&lower) {
+                allowed.insert(lower);
+            }
+        }
+        let capped: BTreeSet<String> = allowed
+            .into_iter()
+            .take(crate::mock::MAX_MATCH_HEADERS)
+            .collect();
+        Redactor {
+            allowed_outbound_headers: Arc::new(capped),
+            ..self.clone()
         }
     }
 
@@ -462,10 +495,17 @@ impl Redactor {
         }
     }
 
+    fn outbound_header_kept(&self, name: &str) -> bool {
+        outbound_header_kept(name)
+            || self
+                .allowed_outbound_headers
+                .contains(&name.to_ascii_lowercase())
+    }
+
     /// True when the value of header `name` is redacted whatever it holds: a sensitive name,
     /// or in the outbound request view a name outside the allowlist.
     pub fn header_name_matches(&self, name: &str) -> bool {
-        self.name_matches(name) || (self.outbound_request && !outbound_header_kept(name))
+        self.name_matches(name) || (self.outbound_request && !self.outbound_header_kept(name))
     }
 
     /// True when a header name, query key, form field or JSON key is redacted by name.
@@ -600,7 +640,7 @@ impl Redactor {
                 }
             }
             _ => {
-                if self.outbound_request && !outbound_header_kept(name) {
+                if self.outbound_request && !self.outbound_header_kept(name) {
                     rules.push(Rule::OutboundHeader);
                     Placeholder::Secret.to_string()
                 } else if let Some(placeholder) = self.name_placeholder(name) {

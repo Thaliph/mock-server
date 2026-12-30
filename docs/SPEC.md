@@ -1209,7 +1209,10 @@ logic in `mimic-core` (`discovery` module).
     `accept-language`, `cache-control`, `content-encoding`, `content-language`, `content-type`,
     `expect`, `if-match`, `if-modified-since`, `if-none-match`, `if-range`,
     `if-unmodified-since`, `pragma`, `range`, `user-agent`, `grpc-accept-encoding`,
-    `grpc-encoding` and `grpc-timeout` (still through the value detectors); `authorization`,
+    `grpc-encoding` and `grpc-timeout` (still through the value detectors), plus any non-secret
+    header explicitly listed in `spec.mock.matchHeaders` (#989; secret names and
+    `spec.discovery.redact` names are always rejected, and values still pass through all value
+    detectors and URL redaction); `authorization`,
     `proxy-authorization` and `cookie` keep their §6 rules (scheme, cookie names); every other
     header value becomes `mimic-secret` (rule `outbound_header`, its field marked `redacted`),
     unless a §6 name rule types it (`X-Api-Key` gives `mimic-api-key`), so
@@ -3238,6 +3241,14 @@ held, measured and summarised, never used to answer a request.
     the sidecar holds the policy before a view (§7.9) switches it to mock. The policy is not
     part of the `ETag` nor of the cached projection. No other answer carries the header, except the
     refusals of #900 above.
+  - (#989) every `200`, `304` and authorized `500`, `503` or `507` refusal (#900) also carries
+    `Mimic-Mock-Match-Headers`: a comma-separated, lower-case, sorted, deduplicated list of the
+    allowlisted non-secret business header names for mock matching (at most 16 names, each 1–64
+    ASCII `[a-z0-9-]`), or an empty value when none are configured. When several `MimicWorkload`s
+    name one Deployment, the effective list is the union, sanitized against built-in secret rules
+    and the Deployment's `spec.discovery.redact`, and cut to 16 entries. The header is not part of
+    the `ETag` nor of the cached projection. Refusals `400`, `401`, `403`, `405` and `429` carry no
+    `Mimic-Mock-Match-Headers`.
   - (#985) every `200`, `304` and authorized `500`, `503` or `507` refusal (#900) also carries
     `Mimic-Discovery-Until`: decimal Unix epoch seconds (`u64 > 0`) when the effective `discovery`
     mode is time-bounded, or an empty value when unbounded or not in `discovery`. Refusals `400`,
@@ -8067,7 +8078,11 @@ random numbers it hands to the draw.
 - **Request signature** (pure). Authority: the scope key of §6.1 (target authority, else SNI,
   else destination `ip:port`). Path: the concrete path redacted as samples are (§6 value
   detectors). Query pairs and body: redacted with the outbound request view (§6.1), as the
-  recorder would have redacted them. Header values are never compared.
+  recorder would have redacted them. By default, header values are never compared. When
+  `spec.mock.matchHeaders` (#989) lists non-secret business headers (delivered in
+  `Mimic-Mock-Match-Headers`, §7.7), only those headers are included after rejecting any built-in
+  secret name or `spec.discovery.redact` name and applying the outbound redactor (value detectors
+  and URL redaction).
 - **Endpoint lookup.** Among the endpoints of the request's authority (none: miss
   `authority`) with the request's method (exact, `HEAD` is not `GET`): a gRPC request
   (`content-type: application/grpc*` on HTTP/2) takes the `grpc` endpoint whose template equals
@@ -8076,7 +8091,9 @@ random numbers it hands to the draw.
   specific first (at the first position where two templates differ, a literal beats a
   parameter). None: miss `endpoint`.
 - **Fields** of a request or of a sample's request: `path/<n>` (the segment at each parameter
-  position of the template), `query/<key>` (its values in order), and the leaves of a parsed
+  position of the template), `query/<key>` (its values in order), `request.header/<lower-name>`
+  for each allowlisted header in `spec.mock.matchHeaders` (#989; values in order, omitted when
+  empty or redacted), and the leaves of a parsed
   body `request.body/<media><pointer>` (JSON pointer, form field `/<key>`). (From #463) for a
   gRPC call the body is its first request message, read and redacted as the recorder reads it
   (§6.4, no field names, no per-field rule): its leaves are named by the canonical JSON of §6.2,
@@ -11459,6 +11476,7 @@ Controller integration tests run against a real Valkey and the fake API server a
 | MCK-22 | **U** (controller, the watch of the `MimicWorkload`s). The watch can list all the objects again, for example after a restart of the API server. While 200 new lists of the same objects replace the cache, a reader always gets the mode `mock`, the TCP policy `refuse` and the service account of the VM of a deployment. After a list without one of the objects, its deployment is in no `MimicWorkload`. |
 | MCK-23 | **U, I** (#984). Pure OTLP collector passthrough preflight (`mimic_core::mock::otlp::check_otlp_passthrough`, no I/O) matches the sidecar's `MIMIC_MOCK_PASSTHROUGH` rules (`Exclusions::matches`). For `http` (default `:4318`), it accepts a matching collector IP, hostname, or wildcard entry. For `https` and `grpc-tls`, it matches hostname or wildcard when `host` (SNI) is set, or IP only when `host` is absent, and adds a hint when only IP is listed while SNI is present. For `grpc` (cleartext `h2c`, default `:4317`), it requires `ip` (otherwise `invalid_target`) and matches by IP only, returning `intercepted` with an actionable hint when only a hostname entry is listed. Malformed `spec.mock.passthrough` entries (such as `host:port` or URLs) appear in `invalid_passthrough_entries`. Outside `mock` mode (`none` or `discovery`), it returns `not_applicable` while still reporting invalid entries. When strict load isolation (`allowedPassthrough`) is evaluated and the matched entry is absent (trimmed, case-insensitive), it returns `blocked_by_strict_isolation`. The read-only loopback endpoint `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` validates bounded query parameters (`protocol`, `host`, `ip`, `strict`, `allowed`), enforces `MIMIC_UI_AUTHZ_POLICY` namespace authorization (`403` on unauthorized namespace), returns `400` on invalid input, and returns `200` JSON with no outbound network calls. |
 | MCK-24 | **I** (controller, Valkey). Limit of the notes of the pulls (§7.7), with `MIMIC_STORE_MAX_DEPLOYMENTS` at 2. <ul><li>One pod pulls for 5 deployment names that TLS-06 accepts for it. Each answer is `200`. Only 2 names have a key `:pulls`, `:relayed` or `:sets`, `mimic_store_writes_total{result="refused"}` is 3, and the log has one WARN.</li><li>A name that has a place keeps it: its next pull is noted.</li><li>In the same full namespace, the pull of a deployment that a `MimicWorkload` names is noted, and it takes no place.</li><li>Another namespace has its own places.</li><li>A place is free again when its last pull is older than min(24 h, `MIMIC_STORE_TTL`), also while another deployment pulls. A deployment that pulls again keeps its place.</li></ul> |
+| MCK-25 | **U/I** (#989). Opt-in allowlisted business header matching without secrets (§6.1, §7.7, §8). <ul><li>**U (`mimic-core`)**: allowlisted non-secret headers (`x-tenant`, `x-api-version`) distinguish samples in `Index::lookup_with_headers` (`exact` vs `no_match` in `strict`, `endpoint`/`fallback` in `lenient`), non-allowlisted headers do not affect matching, secret header names (`authorization`, `cookie`, `x-api-key`, `x-auth-token`, `x-signature`, custom `spec.discovery.redact` name) are always rejected by `sanitize_match_headers` and `Redactor::with_allowed_outbound_headers`, secret values (JWT or token prefix) inside an allowlisted header are redacted by `value_hit` and dropped from comparison, and `parse_match_headers_header` accepts empty and valid sorted/lower-case lists while rejecting invalid or over-cap values.</li><li>**I (controller, Valkey)**: `Mimic-Mock-Match-Headers` is emitted on `200`, `304` and authorized `503` (absent on `400`, `401`, `403`, `405` and `429`), lower-cased, sorted and deduplicated across multiple `MimicWorkload`s, strips built-in and `spec.discovery.redact` secrets, clears via an empty header when removed, and push re-redaction preserves allowlisted non-secret outbound headers while still redacting secret headers and secret values.</li><li>**U (sidecar `mode.rs`)**: `Announced::from_headers` and `ModeState::observe` apply `Mimic-Mock-Match-Headers` on both in-cluster and external sidecars (including `304` pulls where mode, factor, TCP policy and match policy did not change), keep the previous list on absent or invalid headers, clear on an empty header, update `lists.redactor` for in-cluster sidecars, and keep external sidecar `gate_recording()` closed until `Mimic-Discovery-Redact` arrives.</li></ul> |
 | MCK-26 | **U** (#988, #1047). Pure `mimic-core::mock::breakdown` aggregates mock match tier counts (`exact`, `endpoint`, `fallback`, `miss`) with saturating arithmetic, computes integer floor permille shares (`0..=1000`) in `u128` using the combined floor `((endpoint + fallback) * 1000) / total` for `approximate` (for example `4, 1, 1, 0` gives `endpoint=166`, `fallback=166`, `approximate=333`), validates optional `MatchThresholds` (`None` or `Some(0..=1000)`) in field order returning `MatchThresholdError::OutOfRange { field, value }` whose `Display` names both `field` and `value`, evaluates thresholds overall then per ascending `BTreeMap` endpoint key (skipping zero-total endpoints) in fixed order `approximate`, `fallback`, `miss` (`observed <= limit` passes), sets `passed = violations.is_empty()`, and serialises deterministic camelCase JSON with `byEndpoint` as an object `{ "<key>": { "total", "counts", "sharesPermille" } }`. |
 | MCK-27 | **U/I** (#988). <ul><li>Pure `PodMatchBreakdown` (`MAX_BREAKDOWN_BYTES = 32 KiB`, `MAX_BREAKDOWN_ENDPOINTS = 256`, `MAX_BREAKDOWN_KEY_BYTES = 256`), `MatchBreakdownTable` (epoch-scoped bounded table with `"other"` overflow and redacted endpoint key `"{method} {authority}{template}"`), and `merge_pod_breakdowns` enforce bounded deterministic storage and saturating merges.</li><li>The sidecar records `exact`, `endpoint`, `fallback`, and `miss` per redacted endpoint key in mock mode and pushes snapshots idempotently to `POST /v1/workloads/{deployment}/match-breakdown`.</li><li>The controller stores per-pod `:match_breakdown` in Valkey and exposes read-only `GET /v1/workloads/{namespace}/{deployment}/match-breakdown` (protected by `authz_gate`) supporting optional query parameters `maxApproximatePermille`, `maxFallbackPermille`, and `maxMissPermille` (`0..=1000`, `400` on invalid or out of range).</li><li>`MimicLoadTest` accepts optional immutable `spec.thresholds.maxApproximatePercent` and `spec.thresholds.maxFallbackPercent` (`0..=100`). When a run ends `Completed`, exceeding either threshold against merged `:match_breakdown` finishes the run `Failed` with reason `ThresholdExceeded`.</li></ul> |
 
