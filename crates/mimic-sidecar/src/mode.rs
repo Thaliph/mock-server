@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mimic_core::Mode;
+use mimic_core::discovery::paths::Paths;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::mock::{
     DEFAULT_FACTOR, MatchPolicy, TcpPolicy, factor_number, parse_factor, parse_factor_header,
@@ -56,6 +57,8 @@ pub struct ModeConfig {
     /// added. `main` sets them from the configuration of their own modules.
     pub exclusions: Exclusions,
     pub redact_names: Vec<String>,
+    /// `MIMIC_DISCOVERY_PATHS`, to which the workload list is added (spec §7.11, #986).
+    pub paths: Vec<String>,
     /// The role `external`, set by `main`: before its lists, the sidecar records nothing and
     /// decrypts nothing (spec §7.11, #887).
     pub external: bool,
@@ -114,6 +117,7 @@ impl ModeConfig {
             passthrough,
             exclusions: Exclusions::default(),
             redact_names: Vec::new(),
+            paths: Vec::new(),
             external: false,
             max_pending,
             tcp,
@@ -131,6 +135,7 @@ impl Default for ModeConfig {
             passthrough: Exclusions::default(),
             exclusions: Exclusions::default(),
             redact_names: Vec::new(),
+            paths: Vec::new(),
             external: false,
             max_pending: DEFAULT_MAX_PENDING,
             tcp: TcpPolicy::Relay,
@@ -225,10 +230,11 @@ struct ModeLabel {
 }
 
 /// The headers of the workload lists (spec §7.7, #887).
-const LIST_HEADERS: [&str; 3] = [
+const LIST_HEADERS: [&str; 4] = [
     "mimic-mock-passthrough",
     "mimic-tls-exclude",
     "mimic-discovery-redact",
+    "mimic-discovery-paths",
 ];
 
 /// The workload lists of an external sidecar, each added to the entries of its variable (spec
@@ -238,6 +244,7 @@ pub struct Lists {
     pub passthrough: Option<Arc<Exclusions>>,
     pub exclusions: Option<Arc<Exclusions>>,
     pub redactor: Option<Redactor>,
+    pub paths: Option<Arc<Paths>>,
 }
 
 /// The value held of a list header, and whether the warning of an invalid one is written.
@@ -267,7 +274,7 @@ struct Current {
     unsaved: bool,
     lists: Lists,
     /// By [`LIST_HEADERS`].
-    held: [Held; 3],
+    held: [Held; 4],
 }
 
 struct Inner {
@@ -589,6 +596,12 @@ impl ModeState {
                     let all = config.redact_names.iter().chain(&names);
                     lists.redactor = Some(Redactor::new(all.map(String::as_str)));
                     names.len()
+                })
+            } else if at == 3 {
+                Paths::parse(value).map(|list| {
+                    let all = config.paths.iter().chain(list.entries());
+                    lists.paths = Some(Arc::new(Paths::new(all.map(String::as_str))));
+                    list.entries().len()
                 })
             } else {
                 Exclusions::parse(value).map(|list| {

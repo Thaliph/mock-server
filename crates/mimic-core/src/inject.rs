@@ -301,6 +301,8 @@ pub struct TlsWiring {
     pub exclude: Vec<String>,
     /// `spec.discovery.redact` of the deployment, sorted and deduplicated (spec §6, §7).
     pub redact: Vec<String>,
+    /// `spec.discovery.paths` of the deployment, sorted and deduplicated (spec §6, #986).
+    pub paths: Vec<String>,
     /// The webhook CA, PEM, which the sidecar verifies the sidecar API against.
     pub controller_ca: String,
     /// The deployment's effective mode, `discovery` or `mock` (spec §7, F10).
@@ -391,6 +393,10 @@ pub fn patch(
     sidecar_env.push(json!({"name": "MALLOC_MMAP_THRESHOLD_", "value": "131072"}));
     if !tls.redact.is_empty() {
         sidecar_env.push(json!({"name": "MIMIC_DISCOVERY_REDACT_NAMES", "value": literal(&tls.redact.join(","))}));
+    }
+    if !tls.paths.is_empty() {
+        sidecar_env
+            .push(json!({"name": "MIMIC_DISCOVERY_PATHS", "value": literal(&tls.paths.join(","))}));
     }
     let mut sidecar = json!({
         "name": SIDECAR_NAME,
@@ -1194,6 +1200,7 @@ mod tests {
             root_pem: "-----BEGIN CERTIFICATE-----\nROOT $x\n-----END CERTIFICATE-----\n".into(),
             exclude: Vec::new(),
             redact: Vec::new(),
+            paths: Vec::new(),
             controller_ca: "-----BEGIN CERTIFICATE-----\nWEBHOOK\n-----END CERTIFICATE-----\n"
                 .into(),
             mode: "discovery".into(),
@@ -2024,6 +2031,21 @@ mod tests {
         let doc = apply(&pod());
         let env = env_of(&doc["spec"]["initContainers"][1]);
         assert!(!env.contains_key("MIMIC_DISCOVERY_REDACT_NAMES"));
+    }
+
+    #[test]
+    fn pth_06_paths_variable_is_the_joined_paths_and_absent_without_any() {
+        let mut tls = wiring();
+        tls.paths = vec!["/products/{sku}".into(), "/search".into()];
+        let doc = apply_with(&pod(), &tls);
+        let env = env_of(&doc["spec"]["initContainers"][1]);
+        assert_eq!(
+            env["MIMIC_DISCOVERY_PATHS"]["value"],
+            "/products/{sku},/search"
+        );
+        let doc = apply(&pod());
+        let env = env_of(&doc["spec"]["initContainers"][1]);
+        assert!(!env.contains_key("MIMIC_DISCOVERY_PATHS"));
     }
 
     #[test]

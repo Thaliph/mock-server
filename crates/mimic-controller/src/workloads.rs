@@ -7,6 +7,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind};
 use kube::runtime::watcher::{Config, Event};
+use mimic_core::discovery::paths::{MAX_PATHS, Paths};
 use mimic_core::discovery::redact::MAX_EXTRA_NAMES;
 use mimic_core::mock;
 pub use mimic_core::mock::{Effective, MockSettings, TcpPolicy};
@@ -65,6 +66,8 @@ struct State {
     mocks: BTreeMap<(String, String), MockSettings>,
     /// `(namespace, MimicWorkload name)` to `spec.vm.serviceAccountName` (#586).
     vm_sa: BTreeMap<(String, String), String>,
+    /// `(namespace, MimicWorkload name)` to `spec.discovery.paths` (absent: none).
+    paths: BTreeMap<(String, String), Vec<String>>,
     synced: bool,
 }
 
@@ -81,6 +84,19 @@ impl Default for WorkloadCache {
             changes: tokio::sync::watch::channel(0).0,
         }
     }
+}
+
+/// The valid declared paths of a deployment, sorted and deduplicated.
+fn paths_in<'a>(state: &'a State, namespace: &str, deployment: &str) -> BTreeSet<&'a String> {
+    let names = |key: &(String, String)| {
+        let item = state.items.get(key);
+        key.0 == namespace && item.is_some_and(|(d, _, _)| d == deployment)
+    };
+    let lists = state.paths.iter().filter(|(key, _)| names(key));
+    lists
+        .flat_map(|(_, paths)| paths)
+        .filter(|path| Paths::valid(path))
+        .collect()
 }
 
 impl WorkloadCache {
@@ -128,6 +144,7 @@ impl WorkloadCache {
         state.held.remove(&key);
         state.mocks.remove(&key);
         state.vm_sa.remove(&key);
+        state.paths.remove(&key);
         drop(state);
         if existed {
             self.changed();
@@ -159,6 +176,7 @@ impl WorkloadCache {
         state.held.clear();
         state.mocks.clear();
         state.vm_sa.clear();
+        state.paths.clear();
         state.synced = true;
         drop(state);
         self.changed();
@@ -205,6 +223,47 @@ impl WorkloadCache {
         if changed {
             self.changed();
         }
+    }
+
+    /// Records `spec.discovery.paths` of a `MimicWorkload` (#986). A change is logged when an entry
+    /// is not valid, or when the deployment has more entries than apply.
+    pub fn set_paths(&self, namespace: &str, name: &str, paths: Vec<String>) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        let Some((deployment, _, _)) = state.items.get(&key) else {
+            return;
+        };
+        let deployment = deployment.clone();
+        let refused = paths.iter().filter(|path| !Paths::valid(path)).count();
+        let before = state.paths.get(&key).map(Vec::as_slice).unwrap_or_default();
+        if before == paths {
+            return;
+        }
+        state.paths.insert(key, paths);
+        let entries = paths_in(&state, namespace, &deployment).len();
+        drop(state);
+        if refused > 0 {
+            tracing::warn!(namespace, name, refused, "discovery path refused");
+        }
+        if entries > MAX_PATHS {
+            tracing::warn!(
+                namespace,
+                deployment,
+                entries,
+                kept = MAX_PATHS,
+                "discovery paths truncated"
+            );
+        }
+    }
+
+    /// `spec.discovery.paths` of every `MimicWorkload` of `namespace` naming `deployment`: the
+    /// sorted, deduplicated union of the valid entries, cut to the first [`MAX_PATHS`]. The
+    /// webhook, the egress pull and the store use this same list, so that a sidecar and the store
+    /// put a path at one place.
+    pub fn paths(&self, namespace: &str, deployment: &str) -> Vec<String> {
+        let state = self.read();
+        let union = paths_in(&state, namespace, deployment);
+        union.into_iter().take(MAX_PATHS).cloned().collect()
     }
 
     /// The `spec.deployment` of each `MimicWorkload` of the namespace.
@@ -394,8 +453,9 @@ impl WorkloadCache {
     }
 
     /// The lists that only the webhook gives to a pod, for an external sidecar (spec §7.7, #887):
-    /// `spec.mock.passthrough`, `spec.tls.exclude` and `spec.discovery.redact`, none of them cut.
-    pub fn lists(&self, namespace: &str, deployment: &str) -> [Vec<String>; 3] {
+    /// `spec.mock.passthrough`, `spec.tls.exclude` and `spec.discovery.redact`, none of them cut,
+    /// then [`WorkloadCache::paths`].
+    pub fn lists(&self, namespace: &str, deployment: &str) -> [Vec<String>; 4] {
         let state = self.read();
         let passthrough: BTreeSet<&String> = state
             .items
@@ -410,6 +470,7 @@ impl WorkloadCache {
             passthrough,
             self.union(namespace, deployment, |(_, exclude, _)| exclude),
             self.redact(namespace, deployment),
+            self.paths(namespace, deployment),
         ]
     }
 
@@ -627,6 +688,21 @@ pub fn apply(cache: &WorkloadCache, object: &DynamicObject, vm: Option<String>) 
     cache.set_held(&ns, &name, generation, observed, conditions);
     cache.set_mock(&ns, &name, mock_of(object));
     cache.set_vm(&ns, &name, vm);
+    cache.set_paths(&ns, &name, strings_of(object, "discovery", "paths"));
+}
+
+/// The strings of the list `spec.<section>.<field>`.
+fn strings_of(object: &DynamicObject, section: &str, field: &str) -> Vec<String> {
+    object
+        .data
+        .get("spec")
+        .and_then(|spec| spec.get(section))
+        .and_then(|section| section.get(field))
+        .and_then(|list| list.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_string))
+        .collect()
 }
 
 /// `spec.vm.serviceAccountName` of a `MimicWorkload`, validated as a DNS-1123 subdomain.
@@ -657,21 +733,12 @@ pub fn valid_subdomain(s: &str) -> bool {
 pub fn entry(object: &DynamicObject) -> Option<Entry> {
     let spec = object.data.get("spec")?;
     let deployment = spec.get("deployment")?.as_str()?;
-    let strings = |section: &str, field: &str| -> Vec<String> {
-        spec.get(section)
-            .and_then(|section| section.get(field))
-            .and_then(|list| list.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry.as_str().map(str::to_string))
-            .collect()
-    };
     Some((
         object.metadata.namespace.clone()?,
         object.metadata.name.clone()?,
         deployment.to_string(),
-        strings("tls", "exclude"),
-        strings("discovery", "redact"),
+        strings_of(object, "tls", "exclude"),
+        strings_of(object, "discovery", "redact"),
     ))
 }
 
@@ -784,6 +851,37 @@ mod tests {
         let names = (0..1025).map(|i| format!("n{i:04}")).collect();
         cache.apply("shop", "w1", "api", vec![], names);
         assert_eq!(cache.redact("shop", "api").len(), 1025);
+    }
+
+    #[test]
+    fn pth_06_paths_are_the_sorted_union_of_the_valid_entries() {
+        let cache = WorkloadCache::new();
+        let object = |name: &str, deployment: &str, paths: serde_json::Value| {
+            serde_json::from_value::<DynamicObject>(serde_json::json!({
+                "apiVersion": "mimic.platform.io/v1alpha1",
+                "kind": "MimicWorkload",
+                "metadata": {"name": name, "namespace": "shop"},
+                "spec": {"deployment": deployment, "discovery": {"paths": paths}},
+            }))
+            .unwrap()
+        };
+        let set = |name, deployment, paths| apply(&cache, &object(name, deployment, paths), None);
+        set("w1", "api", serde_json::json!(["/search", "/p/{sku}"]));
+        set(
+            "w2",
+            "api",
+            serde_json::json!(["/a", "/search", "no path", 7]),
+        );
+        set("w3", "other", serde_json::json!(["/not-mine"]));
+        assert_eq!(cache.paths("shop", "api"), ["/a", "/p/{sku}", "/search"]);
+        assert!(cache.paths("elsewhere", "api").is_empty());
+        let many: Vec<String> = (0..64).map(|i| format!("/m{i:02}")).collect();
+        set("w1", "api", serde_json::json!(many));
+        let paths = cache.paths("shop", "api");
+        assert_eq!((paths.len(), paths[0].as_str()), (MAX_PATHS, "/a"));
+        remove(&cache, &object("w1", "api", serde_json::json!([])));
+        set("w2", "api", serde_json::json!([]));
+        assert!(cache.paths("shop", "api").is_empty());
     }
 
     #[test]

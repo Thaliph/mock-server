@@ -132,8 +132,8 @@ pub fn index(report: &Report) -> Value {
     json!({ "documents": documents.into_values().collect::<Vec<_>>() })
 }
 
-/// `{"endpoints": [...]}` in the order of the report's endpoints.
-pub fn endpoint_list(report: &Report) -> Value {
+/// `{"endpoints": [...], "merges": [...]}`, both in the order of the report's endpoints.
+pub fn endpoint_list(report: &Report, max_literals: usize) -> Value {
     let all = inbound(report).into_iter().chain(outbound(report));
     let endpoints: Vec<Value> = all
         .map(|e| {
@@ -160,10 +160,37 @@ pub fn endpoint_list(report: &Report) -> Value {
             if let Some(day) = e.stats.last_seen() {
                 row["last_seen"] = date(day).into();
             }
+            let causes = report.causes(&e);
+            if !causes.is_empty() {
+                let causes = causes.into_iter().map(|cause| cause.as_str());
+                row["parameters"] = causes.collect::<Vec<_>>().into();
+            }
             row
         })
         .collect();
-    json!({ "endpoints": endpoints })
+    json!({ "endpoints": endpoints, "merges": merges(report, max_literals) })
+}
+
+/// `[{"direction", "port" | "authority", "template", "literals", "limit", "merged"}]`: the places
+/// whose literals became one parameter, or are near `max_literals` (spec §7.5, #986).
+fn merges(report: &Report, max_literals: usize) -> Value {
+    let folds = report.folds(max_literals).into_iter();
+    folds
+        .map(|fold| {
+            let mut row = json!({
+                "direction": fold.direction,
+                "template": fold.template,
+                "literals": fold.literals,
+                "limit": max_literals,
+                "merged": fold.merged,
+            });
+            match fold.key {
+                ScopeKey::Port(port) => row["port"] = (*port).into(),
+                ScopeKey::Authority(authority) => row["authority"] = authority.as_str().into(),
+            }
+            row
+        })
+        .collect()
 }
 
 /// The document `id`, or `None` when the report holds no such scope.

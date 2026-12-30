@@ -59,7 +59,7 @@ from port 8443. A `FailedCreate` event that names `inject.mimic.platform.io` sho
 [Emergency: stop injection](Operations#emergency-stop-injection).
 
 **A `MimicWorkload` or label change had no effect.** It applies to pods created afterwards:
-`kubectl rollout restart`. This includes `spec.tls.exclude` and `spec.discovery.redact`.
+`kubectl rollout restart`. This includes `spec.tls.exclude`, `spec.discovery.redact` and `spec.discovery.paths`.
 
 **App containers do not start, the pod stays in init.** The sidecar is ready only once its listeners
 are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` (ERROR
@@ -541,7 +541,8 @@ it. Reset that deployment's keys ([Operations](Operations#valkey)).
 
 **Too many or too few endpoints.** More than 32 literals at one path position are absorbed into a
 parameter (INFO `template absorbed`); ids are only recognised when id-like (digits, UUID, ULID, hex
-8+, long mixed). See [Discovery and redaction](Discovery-and-redaction#path-templating).
+8+, long mixed). Declare the paths that you know, and see why a segment is a parameter:
+[Paths that you declare](Discovery-and-redaction#paths-that-you-declare).
 
 **`kubectl get mimicworkload` shows empty columns.** The status refreshes every 30 s; a deployment
 without data has zero counts and no last push. WARN `status not updated` means Valkey is unavailable.

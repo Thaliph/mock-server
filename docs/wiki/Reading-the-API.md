@@ -36,7 +36,7 @@ deleted: data leaves by expiry ([Operations](Operations#retention)).
 | `GET /v1/workloads` | Summary of every deployment with data, sorted by namespace then deployment. |
 | `GET /v1/workloads/<ns>/<dep>` | The same summary plus `pods`. |
 | `GET /v1/workloads/<ns>/<dep>/report` | The stored merged report. |
-| `GET /v1/workloads/<ns>/<dep>/endpoints` | Every endpoint: direction, port, method, template, exchanges, statuses, latency quantiles, hosts, last seen and the `document` that holds it. |
+| `GET /v1/workloads/<ns>/<dep>/endpoints` | Every endpoint: direction, port, method, template, exchanges, statuses, latency quantiles, hosts, last seen, the `document` that holds it, and why each segment is a parameter (`parameters`). `merges` lists the places where many paths became one, or soon will. |
 | `GET /v1/workloads/<ns>/<dep>/missing` | The calls that got `599` in `mock` because the recording does not have them, the latest first. See [Find the calls to record](Mock-mode#find-the-calls-to-record). |
 | `GET /v1/workloads/<ns>/<dep>/loadtests` | The stored [load test](Load-test) runs of the deployment, newest first: `uid`, `run`, `name`, `phase`, `reason`, `start`, `end` and `total`. |
 | `GET /v1/workloads/<ns>/<dep>/loadtests/<uid>` | One run, with its `summary`: the totals and one row per endpoint (`400` for a uid that is not a UUID, `404` for an unknown one). |

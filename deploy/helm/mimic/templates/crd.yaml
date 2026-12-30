@@ -330,6 +330,19 @@ spec:
                         minLength: 1
                         maxLength: 64
                         pattern: '^[A-Za-z0-9_-]+$'
+                    paths:
+                      description: >-
+                        Paths that you know, for example from the OpenAPI document of the application: they come before the
+                        automatic templates (spec §6 "Declared paths"). `/products/{sku}` makes one endpoint of all the
+                        values, and `/products/product-search-1` stays an endpoint. With `<host>:<port>` before the path,
+                        the entry is for the outbound calls to this destination.
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                        minLength: 2
+                        maxLength: 256
+                        pattern: '^([a-z0-9._-]+:[0-9]+|\[[0-9a-f:.]+\]:[0-9]+)?(/([A-Za-z0-9._~+:=-]+|\{[A-Za-z0-9_-]+\}))+/?$'
                 vm:
                   description: External workload on virtual machines (spec §7.11, #586).
                   type: object

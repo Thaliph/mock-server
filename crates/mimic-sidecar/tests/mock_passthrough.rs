@@ -479,6 +479,7 @@ const OK: Dest = Dest::Hold {
 const PASSTHROUGH: &str = "mimic-mock-passthrough";
 const EXCLUDE: &str = "mimic-tls-exclude";
 const REDACT: &str = "mimic-discovery-redact";
+const PATHS: &str = "mimic-discovery-paths";
 
 /// Pulls from a fake sidecar API that answers with `mode`, and with no list yet.
 async fn pulling(rig: &Rig, dir: &tempfile::TempDir, mode: &'static str) -> EgressApi {
@@ -672,7 +673,7 @@ async fn vm_21_an_external_sidecar_records_and_decrypts_nothing_before_its_lists
     let dir = tempfile::tempdir().unwrap();
     // The mode comes without the lists.
     let api = pulling(&rig, &dir, "discovery").await;
-    assert_eq!(logged(&rig, "workload list missing").len(), 3);
+    assert_eq!(logged(&rig, "workload list missing").len(), 4);
     let no_ca = || rig.counter("mimic_tls_connections_total{interception=\"no_ca\"}");
     let mut first = TcpStream::connect(rig.addr).await.unwrap();
     first.write_all(&hello("users.test")).await.unwrap();
@@ -690,11 +691,11 @@ async fn vm_21_an_external_sidecar_records_and_decrypts_nothing_before_its_lists
     // The destination speaks no TLS: the sidecar tried the handshake of an interception.
     let _ = tokio::time::timeout(TIMEOUT, other.read(&mut [0; 64])).await;
     assert_eq!(no_ca(), 1);
-    assert_eq!(logged(&rig, "workload list missing").len(), 3);
+    assert_eq!(logged(&rig, "workload list missing").len(), 4);
 }
 
 #[tokio::test]
-async fn vm_21_three_lists_of_the_maximum_size_arrive_complete() {
+async fn vm_21_the_lists_of_the_maximum_size_arrive_complete() {
     let options = Options {
         external: true,
         dest: OK,
@@ -707,20 +708,72 @@ async fn vm_21_three_lists_of_the_maximum_size_arrive_complete() {
     let names: Vec<_> = (0..64)
         .map(|i| format!("{i:02}{}", "n".repeat(62)))
         .collect();
+    let paths: Vec<_> = (0..64)
+        .map(|i| format!("/{i:02}{}", "p".repeat(253)))
+        .collect();
     let lists = vec![
         (PASSTHROUGH, hosts.join(",")),
         (EXCLUDE, hosts.join(",")),
         (REDACT, names.join(",")),
+        (PATHS, paths.join(",")),
     ];
     // The bound of spec §7.7.
-    assert_eq!(lists.iter().map(|(_, v)| v.len()).sum::<usize>(), 134_205);
+    assert_eq!(lists.iter().map(|(_, v)| v.len()).sum::<usize>(), 150_652);
     api.answer_with(lists).await;
     assert_eq!(status(&rig, &longest(255), "/none").await, "200");
     let entries: Vec<_> = logged(&rig, "workload list changed")
         .iter()
         .map(|l| l["entries"].as_u64().unwrap())
         .collect();
-    assert_eq!(entries, [256, 256, 64]);
+    assert_eq!(entries, [256, 256, 64, 64]);
+}
+
+#[tokio::test]
+async fn pth_06_an_external_sidecar_follows_the_paths_of_the_pull() {
+    let discovery = discovery();
+    let options = Options {
+        external: true,
+        mode: Some(mimic_core::Mode::Discovery),
+        dest: OK,
+        discovery: Some(discovery.tap()),
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    discovery.follow(rig.mode.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let api = pulling(&rig, &dir, "discovery").await;
+    let templates = || -> Vec<String> {
+        let report = discovery.report();
+        let endpoints = report.endpoints().into_iter();
+        endpoints.map(|e| e.template).collect()
+    };
+    api.answer_with(vec![(EXCLUDE, "".into()), (REDACT, "".into())])
+        .await;
+    status(&rig, "users.test", "/items/ab").await;
+    eventually("recorded as a literal", || templates() == ["/items/ab"]).await;
+
+    let scopes = outbound_scopes(&discovery);
+    let authority = scopes.as_object().unwrap().keys().next().unwrap().clone();
+    api.answer_with(vec![(PATHS, format!("{authority}/items/{{sku}}"))])
+        .await;
+    status(&rig, "users.test", "/items/cd").await;
+    // The new path takes the literal that was there too.
+    eventually("one endpoint", || templates() == ["/items/{items_id}"]).await;
+
+    // A list that is not valid changes nothing.
+    api.answer_with(vec![(PATHS, "items".into())]).await;
+    assert_eq!(logged(&rig, "workload list invalid").len(), 1);
+    status(&rig, "users.test", "/items/ef").await;
+    let total = || -> u64 {
+        let report = discovery.report();
+        report
+            .endpoints()
+            .iter()
+            .map(|e| e.stats.statuses.values().sum::<u64>())
+            .sum()
+    };
+    eventually("three calls", || total() == 3).await;
+    assert_eq!(templates(), ["/items/{items_id}"]);
 }
 
 #[tokio::test]
@@ -737,6 +790,7 @@ async fn vm_21_in_cluster_sidecar_ignores_workload_list_headers() {
         (PASSTHROUGH, "users.test".into()),
         (EXCLUDE, "users.test".into()),
         (REDACT, "badge".into()),
+        (PATHS, "/badge".into()),
     ])
     .await;
     assert_eq!(status(&rig, "users.test", "/none").await, "599");
@@ -748,6 +802,7 @@ async fn vm_21_in_cluster_sidecar_ignores_workload_list_headers() {
     );
     assert!(lists.exclusions.is_none(), "in-cluster exclusions ignored");
     assert!(lists.redactor.is_none(), "in-cluster redactor ignored");
+    assert!(lists.paths.is_none(), "in-cluster paths ignored");
     assert!(logged(&rig, "workload list changed").is_empty());
 }
 

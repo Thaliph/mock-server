@@ -358,6 +358,8 @@ fn dsc_19_invalid_discovery_values_exit_2_before_listening() {
         ("MIMIC_DISCOVERY_REDACT_NAMES", "ok,Bad Name".into()),
         ("MIMIC_DISCOVERY_REDACT_NAMES", "ok,,again".into()),
         ("MIMIC_DISCOVERY_REDACT_NAMES", long_name),
+        ("MIMIC_DISCOVERY_PATHS", "/ok,products".into()),
+        ("MIMIC_DISCOVERY_PATHS", ["/p"; 65].join(",")),
     ];
     for (var, value) in &cases {
         let (status, stdout, stderr) = run(BIN, &[], &[(var, value.as_str())]);
@@ -381,6 +383,7 @@ fn dsc_19_valid_discovery_values_are_accepted() {
             ("MIMIC_DISCOVERY_CAPTURE_BUDGET", "1024Mi"),
             ("MIMIC_DISCOVERY_QUEUE", "65536"),
             ("MIMIC_DISCOVERY_REDACT_NAMES", "x-tenant-key,pin"),
+            ("MIMIC_DISCOVERY_PATHS", "/p/{id},users.shop.svc:80/u/{id}"),
         ],
     );
     let addr = sidecar.admin_addr();

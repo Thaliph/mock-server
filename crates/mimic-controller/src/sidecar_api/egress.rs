@@ -18,6 +18,7 @@ use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use mimic_core::discovery::egress::{EgressSet, composite_hex, etag, matches_etag, normalize_etag};
+use mimic_core::discovery::paths::MAX_PATHS;
 use mimic_core::mock::{Relayed, missing_asset_etag};
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{Semaphore, watch};
@@ -530,10 +531,11 @@ const MOCK_MATCH: HeaderName = HeaderName::from_static("mimic-mock-match");
 const RELAYED: HeaderName = HeaderName::from_static("mimic-relayed");
 /// The workload lists of an external sidecar and the most entries of each (spec §7.7, #887), in the
 /// order of [`crate::workloads::WorkloadCache::lists`].
-const LISTS: [(&str, usize); 3] = [
+const LISTS: [(&str, usize); 4] = [
     ("mimic-mock-passthrough", 256),
     ("mimic-tls-exclude", 256),
     ("mimic-discovery-redact", 64),
+    ("mimic-discovery-paths", MAX_PATHS),
 ];
 
 /// Adds the deployment's effective mode and match policy (spec §7.7, #607): outside the `ETag`

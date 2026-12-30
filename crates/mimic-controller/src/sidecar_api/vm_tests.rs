@@ -333,13 +333,19 @@ pub(super) fn set_lists(workloads: &WorkloadCache, ns: &str, name: &str, deploym
         ..Default::default()
     };
     workloads.set_mock(ns, name, mock);
+    workloads.set_paths(
+        ns,
+        name,
+        list(&["/search", "/products/{sku}", "not a path"]),
+    );
 }
 
 /// Each header of an external pull that carries such a key, and its value for `set_lists`.
-pub(super) const LISTS: [(&str, &str); 3] = [
+pub(super) const LISTS: [(&str, &str); 4] = [
     ("mimic-mock-passthrough", "auth.test,db.test"),
     ("mimic-tls-exclude", "*.pinned.test,10.0.0.9"),
     ("mimic-discovery-redact", "x-badge"),
+    ("mimic-discovery-paths", "/products/{sku},/search"),
 ];
 
 pub(super) fn push_body() -> Vec<u8> {

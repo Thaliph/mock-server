@@ -293,6 +293,7 @@ The sidecar gets these keys of the `MimicWorkload` from the controller, and appl
 | `spec.mock.passthrough` | `MIMIC_MOCK_PASSTHROUGH` |
 | `spec.tls.exclude` | `MIMIC_TLS_EXCLUDE` |
 | `spec.discovery.redact` | `MIMIC_DISCOVERY_REDACT_NAMES` |
+| `spec.discovery.paths` | `MIMIC_DISCOVERY_PATHS` |
 
 - An entry of the key **or** of the variable applies. To remove an entry of a variable, change the file and restart
   the sidecar.
@@ -303,7 +304,7 @@ The sidecar gets these keys of the `MimicWorkload` from the controller, and appl
 - If all `MimicWorkload`s of the workload together have more than 256 entries (64 names for `spec.discovery.redact`), the
   controller refuses the list. It logs WARN `workload list refused`, and the sidecar keeps the list that it has. After a
   restart it has none, and logs WARN `workload list missing`: it decrypts no TLS, or records nothing, until the list is
-  correct.
+  correct. `spec.discovery.paths` is different: only the first 64 entries apply (WARN `discovery paths truncated`).
 
 ### Outages, restarts and changes
 

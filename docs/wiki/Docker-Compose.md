@@ -430,6 +430,7 @@ output of `kubectl get mimicworkloads -o json` is a valid file, if no item has `
 | `tls.exclude` | Names that mimic does not decrypt: see [TLS interception](TLS-interception). |
 | `mock.assetImport` | `true`: you can import a recording for this service. |
 | `discovery.redact` | More names of fields to hide: see [Discovery and redaction](Discovery-and-redaction). |
+| `discovery.paths` | Paths that you know, such as `/products/{sku}`: see [Paths that you declare](Discovery-and-redaction#paths-that-you-declare). |
 
 The controller reads the file again each 2 seconds. If the file has an error, the controller keeps the last correct one
 and writes `workloads file refused` with the place of the error. At start, an error stops the controller. To see its
@@ -473,7 +474,7 @@ The sidecar does not save this list. After a restart, until it reaches the contr
 nothing, and mocks or closes the calls to these destinations like the other calls. If a destination must stay real also when the controller is down, set
 `MIMIC_MOCK_PASSTHROUGH: events,172.30.0.10` in `environment` of `<svc>-mimic`, then do `docker compose up -d --wait`. The
 entries of the variable and of the file add up. The same is true for `tls.exclude` and `MIMIC_TLS_EXCLUDE`, and for
-`discovery.redact` and `MIMIC_DISCOVERY_REDACT_NAMES`.
+`discovery.redact` and `MIMIC_DISCOVERY_REDACT_NAMES`, and for `discovery.paths` and `MIMIC_DISCOVERY_PATHS`.
 
 ## Logs, metrics and APIs for a program
 

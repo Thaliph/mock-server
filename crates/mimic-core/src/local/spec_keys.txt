@@ -1,5 +1,6 @@
 spec.deployment
 spec.discovery
+spec.discovery.paths
 spec.discovery.redact
 spec.mock
 spec.mock.asset

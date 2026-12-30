@@ -27,6 +27,7 @@ apply to pods **created afterwards**: run `kubectl rollout restart` after a chan
 | `spec.vm.serviceAccountName` | string | none | DNS-1123 subdomain, max 253 | The ServiceAccount of the workload on [virtual machines](VM). |
 | `spec.tls.exclude` | list of string | empty | max 256 entries, each max 253 chars | Names never TLS-intercepted: exact host, `*.example.com` (below, not itself) or IP literal. See [TLS interception](TLS-interception). A union above 256 entries is cut to the first 256 in sorted order (WARN `tls exclude truncated`). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
 | `spec.discovery.redact` | list of string | empty | max 64 entries, each 1-64 chars of `A-Za-z0-9_-` | Extra names redacted by name, lower-cased by the webhook. See [Discovery and redaction](Discovery-and-redaction). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
+| `spec.discovery.paths` | list of string | empty | max 64 entries, each max 256 bytes: `/products/{sku}` or `<host>:<port>/users/{id}` | Paths that you know. They come before the automatic templates. See [Paths that you declare](Discovery-and-redaction#paths-that-you-declare). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
 
 Status (written by the controller only, through the status subresource):
 
@@ -267,6 +268,7 @@ Set by the webhook; the defaults are what it sets unless noted.
 | `MIMIC_MOCK_PASSTHROUGH` | empty | Destinations a mocked pod still reaches for real, the `spec.tls.exclude` grammar. Set by the webhook from `spec.mock.passthrough`. In the role `external`, the entries of the `MimicWorkload` add to it. |
 | `MIMIC_MOCK_MAX_PENDING` | `1024` | Mocked requests pending at once; more get `599` (`overload`). 1-65536. Sized with the 128 Mi sidecar limit. |
 | `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Set by the webhook from `spec.discovery.redact` of all the `MimicWorkload`s of the deployment. At most 1024 names. In the role `external`, the entries of the `MimicWorkload` add to it. |
+| `MIMIC_DISCOVERY_PATHS` | empty | Set by the webhook from `spec.discovery.paths` of all the `MimicWorkload`s of the deployment. At most 64 paths. In the role `external`, the entries of the `MimicWorkload` add to it. |
 
 ### Gateway role
 
