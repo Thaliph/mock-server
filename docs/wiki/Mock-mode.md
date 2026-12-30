@@ -224,8 +224,11 @@ Limits (§11.1):
 - When several `MimicWorkload`s name one Deployment, mimic uses the sanitized, sorted, deduplicated union
   (capped at 16 entries).
 - Set the list **before** you record. A sample recorded before has a placeholder instead of the header value, so it
-  matches every value. It answers only when no sample has the value of the request. After a change of the list,
-  record again in `discovery`.
+  matches every value. After a change of the list, record **all** the calls again in `discovery`. For a call that you did
+  not record again, an old sample can still answer with the data of another tenant.
+- With `match: strict`, a call without the header, or with a value that has no sample, is a miss. An endpoint keeps at
+  most 20 samples: with more values than that, some are misses. Do not list a header that changes in each call, such as
+  a request id.
 
 ### gRPC calls
 

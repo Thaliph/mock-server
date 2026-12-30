@@ -146,7 +146,7 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
-- **`spec.mock.matchHeaders` compares the header in each case (#1068).** A header with many values, such as a tenant,
+- **`spec.mock.matchHeaders` also compares a header with many values (#1068).** A header with many values, such as a tenant,
   was not compared after three calls. A sample recorded before the header was in the list could answer in place of the
   sample with the right value.
 - **Gateway.** The memory of a gateway pod stays in its documented limit when many HTTP/2 clients send large request

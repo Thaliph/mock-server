@@ -260,8 +260,21 @@ fn mck_25_outbound_redactor_preserves_allowlisted_non_secret_headers_only() {
 
 /// Records one exchange of `x-tenant: <tenant>` for each `(redactor, tenant, body)`.
 fn record_each(entries: &[(&Redactor, &str, &str)]) -> EgressSet {
+    let headers: Vec<[(&str, &str); 1]> = entries.iter().map(|e| [("x-tenant", e.1)]).collect();
+    let entries: Vec<RedactedSpec<'_>> = entries
+        .iter()
+        .zip(&headers)
+        .map(|((redactor, _, body), headers)| (*redactor, &headers[..], *body))
+        .collect();
+    record_with_headers(&entries)
+}
+
+type RedactedSpec<'a> = (&'a Redactor, &'a [(&'a str, &'a str)], &'a str);
+
+/// Records one exchange with these headers for each `(redactor, headers, body)`.
+fn record_with_headers(entries: &[RedactedSpec<'_>]) -> EgressSet {
     let mut report = Report::new(None);
-    for (redactor, tenant, body) in entries {
+    for (redactor, req_headers, body) in entries {
         report.record_at(
             ScopeKey::Authority(AUTH.into()),
             &PLAIN,
@@ -279,7 +292,7 @@ fn record_each(entries: &[(&Redactor, &str, &str)]) -> EgressSet {
                 grpc_schema: None,
                 observation: Observation {
                     query: "",
-                    req_headers: &[("x-tenant", tenant)],
+                    req_headers,
                     req_body: None,
                     resp_headers: &[("content-type", "application/json")],
                     resp_body: Some(body.as_bytes()),
@@ -370,4 +383,50 @@ fn mck_31_a_listed_header_that_looks_volatile_is_still_compared() {
         Miss::NoMatch,
         "a tenant that was not recorded has no exact sample"
     );
+}
+
+#[test]
+fn mck_30_of_two_partial_samples_the_one_with_more_compared_fields_wins_and_a_tie_goes_to_the_first()
+ {
+    let list = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+    let none = Redactor::default();
+    let tenant = none.with_allowed_outbound_headers(["x-tenant"]);
+    let both = none.with_allowed_outbound_headers(["x-region", "x-tenant"]);
+    let allow = list(&["x-region", "x-tenant"]);
+    // The JWT is a placeholder on each side: no sample can have all the fields of the request.
+    let sent = [("x-region", CANARY_JWT), ("x-tenant", "beta")];
+    for old in 0..32 {
+        let old_body = format!(r#"{{"old":{old}}}"#);
+        let set = record_with_headers(&[
+            (&none, &sent, &old_body),
+            (&tenant, &sent, r#"{"tenant":"beta"}"#),
+        ]);
+        let index = Index::build(set);
+        let hit = index
+            .lookup_with_headers(&both, &make_request(&sent), MatchPolicy::Strict, &allow)
+            .expect("an exact sample");
+        assert_eq!(hit.tier, Tier::Exact);
+        assert!(
+            &*hit.answer.body == br#"{"tenant":"beta"}"#,
+            "old answer {old}: the sample that compares the tenant must answer"
+        );
+
+        // Two samples that compare no header: the first one answers.
+        let set = record_with_headers(&[
+            (&none, &sent, &old_body),
+            (&none, &sent, r#"{"tenant":"beta"}"#),
+        ]);
+        let first = serde_json::to_string(&set).expect("an egress set");
+        let old_is_first =
+            first.find(&format!(r#""old":{old}"#)) < first.find(r#""tenant":"beta""#);
+        let index = Index::build(set);
+        let hit = index
+            .lookup_with_headers(&both, &make_request(&sent), MatchPolicy::Strict, &allow)
+            .expect("an exact sample");
+        assert_eq!(
+            &*hit.answer.body == old_body.as_bytes(),
+            old_is_first,
+            "old answer {old}: a tie must go to the first sample"
+        );
+    }
 }
