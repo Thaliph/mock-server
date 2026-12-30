@@ -8214,7 +8214,7 @@ random numbers it hands to the draw.
   The policy does not change the misses `authority`, `endpoint`, `connect`, `upgrade` and
   `overload`. The pure lookup of `mimic-core` takes the policy as an input. An `exact` sample
   can differ from the request in the fields that the tiers do not compare: volatile and
-  redacted fields, placeholders and header values (§11.1).
+  redacted fields, placeholders, and the headers that are not in `spec.mock.matchHeaders` (§11.1).
 - **Answer.** The sample's status and response headers in their order, without
   `content-length`, `content-encoding`, `transfer-encoding`, `connection`, `keep-alive`,
   `te`, `trailer`, `upgrade` and `proxy-connection`, plus `content-length` of the body sent and
@@ -9944,7 +9944,7 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `no_match`. To keep the old answers, set `spec.mock.match: lenient`. The maintainer chose
   this default on #607.
 - (#607) **`strict` compares only the fields of §8.** The tiers do not compare volatile fields,
-  redacted fields, placeholders and header values. Thus an `exact` sample can hold the values
+  redacted fields, placeholders, and the headers that are not in `spec.mock.matchHeaders`. Thus an `exact` sample can hold the values
   of another recorded request in these fields.
 - (#607) **The match policy can lag a change.** A sidecar applies the policy of its last pull
   answer. A change reaches a pod within one pull interval while the controller answers. A view
