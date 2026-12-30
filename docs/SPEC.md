@@ -8338,6 +8338,7 @@ random numbers it hands to the draw.
   | Metric | Type | Labels |
   |---|---|---|
   | `mimic_http_requests_total` | counter | `direction`, `protocol` (`http1`, `h2`), `authority`, `status_class` (`1xx`…`5xx`, `none` when no response) |
+  | `mimic_inbound_delivered_total` | counter (#977, sidecar), "Inbound HTTP requests written to the connection of the app"; what counts for each protocol is in "Attempt, delivery and status" below. The four series exist from the start | `protocol` (`http1`, `h2`), `mesh_tls` (`true`: the caller used the mutual TLS of the mesh, `false`) |
   | `mimic_http_request_duration_seconds` | histogram, time to the response head; buckets 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 | `direction`, `authority`, `status_class` |
   | `mimic_proxy_connections_total` | counter | `direction`, `protocol` (`http1`, `h2`, `tls`, `tcp`), `authority` (SNI for TLS when present, else the original destination `ip:port`) |
   | `mimic_proxy_bytes_total` | counter | `direction`, `protocol`, `flow` (`to_upstream`, `to_client`) |
@@ -8404,6 +8405,30 @@ random numbers it hands to the draw.
   | `mimic_admission_queue_depth` | gauge (M5, #454, sidecar), "Requests waiting in the admission queue"; only while a contract is in force | — |
   | `mimic_admission_limit` | gauge (M5, #454, sidecar), "Admission contract in force, by kind": its `concurrency` and `rps`; only while a contract is in force | `kind` (`concurrency`, `rps`) |
   | `mimic_admission_utilization` | gauge (M5, #454, sidecar), "Share of the admission contract used, smoothed over 15 s, refused demand included": §4.1 "Signals"; not capped at 1; only while a contract is in force | — |
+
+  **Attempt, delivery and status** (#977). Three counters say three different things. No one of them
+  is a replacement for another one.
+  - **Attempt**: `mimic_mesh_attempts_total`, on the sidecar of the caller. It counts each try,
+    also a try whose connection failed. It is not a proof that the other app received a request.
+  - **Delivery**: `mimic_inbound_delivered_total`, on the sidecar of the called pod. For HTTP/1 it
+    counts a request when the last byte of its head was written to the connection of the app. For
+    HTTP/2 it counts a request when the sidecar gives it to the open connection of the app. When
+    the app limits its streams, a request can wait in that connection, and it counts already. If
+    the connection ends before the request leaves, the app did not get it. It counts before the
+    answer, so a request without an answer counts. A write is not a proof that the app processed
+    the request. These requests do not count:
+    - the connection to the app failed;
+    - the admission or the load marker refused the request;
+    - the sidecar does not read the bytes as HTTP: `tcp` and `tls` connections, the bytes after an
+      upgrade, and an unframed HTTP/1 request (§4.1 "Unframed HTTP/1") with all that follows it on
+      its connection.
+  - **Status**: `mimic_mesh_requests_total`, on the sidecar of the caller, once for each request
+    after all its tries. `mimic_http_requests_total{direction="inbound"}` is the status that the
+    sidecar of the called pod saw.
+
+  The delivery has no label for the caller, the route or the path, because these have no small
+  bound or are values of a request. Requests from outside the mesh are also deliveries. A probe that
+  the webhook rewrites (§4) is not a delivery, because it does not come to the inbound listener.
 
   **`x-mimic-error` reasons** of the answers the sidecars generate (§4.1, §7.9). From #454 this
   table is the only list of them: `mimic-core` `mesh::reason::Reason` enumerates exactly its
@@ -8911,6 +8936,7 @@ discovery pushes.
 | Mesh | Fallback events per second (HTTP + L4) | ops | `sum by (backend) (rate(mimic_mesh_fallbacks_total{S}[$__rate_interval]))` |
 | Mesh | Out-of-scope connections | ops | `sum by (pod) (rate(mimic_mesh_unscoped_connections_total{S}[$__rate_interval]))` |
 | Mesh | Attempts by backend and result | ops | `sum by (backend, result) (rate(mimic_mesh_attempts_total{S}[$__rate_interval]))` |
+| Mesh | Requests delivered to the app | reqps | `sum by (protocol, mesh_tls) (rate(mimic_inbound_delivered_total{S}[$__rate_interval]))` |
 | Mock & discovery | Mock decisions | reqps | `sum by (result) (rate(mimic_mock_requests_total{S}[$__rate_interval]))` |
 | Mock & discovery | Discovery exchanges | ops | `sum by (direction, result) (rate(mimic_discovery_exchanges_total{S}[$__rate_interval]))` |
 | Mock & discovery | Report pushes to controller | ops | `sum by (result) (rate(mimic_discovery_pushes_total{S}[$__rate_interval]))` |
@@ -9980,7 +10006,9 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#380) **Generator series end with the Job.** A finished load test's last values are kept only
   if a scrape happened before its pod ended. The final results are in the `MimicLoadTest` status (§7.8) and, from #991,
   in the "Final …" panels, which the controller feeds for 10 minutes after the end. A run is not there when its
-  `MimicLoadTest` is deleted before the next scrape of the controller.
+  `MimicLoadTest` is deleted before the next scrape of the controller. An account that can write the `status` of
+  a `MimicLoadTest` can put 64 runs that end now in the series, so the runs of the others are not in the panels for
+  about 10 minutes. Give `mimicloadtests/status` to the controller only.
 - (#380) **No resource limits as series.** The memory panels show `process_resident_memory_bytes`
   without the pod's limit, which is a Kubernetes object (kube-state-metrics, outside §9); the panel
   description gives the chart's default limit.
@@ -11228,6 +11256,7 @@ in-process with an injected original destination, as the F1 tunnel tests do.
 | PRX-32 | **I.** `TCP_NODELAY`: after one exchange through the proxy, both sockets of the connection (the accepted client socket and the connection to the destination) have `TCP_NODELAY` set, inbound and outbound, and so have the connections accepted by the admin listener; HTTP/2 frames (HEADERS, DATA, `WINDOW_UPDATE`) must not wait for a delayed ACK (~40 ms). The same holds for the controller's listeners and its Valkey connections. |
 | PRX-33 | **I.** Observation after the bytes (HTTP/1): with an event sink that blocks on every response until the client has read it, the client receives the response (the bytes are written before the exchange is observed). |
 | PRX-34 | **U** (work of the detection, #788). A `Detector` of `mimic-core` `proxy` detects the first bytes of one connection, read after read. It keeps the point where its last call stopped, and it keeps a final answer. At each read it examines the new bytes and a bounded number of bytes before them. It does not go back to the start of the bytes read. It parses a ClientHello only when the records read so far can hold all of it. The search for the end of the head (`\r\n\r\n`, `head_ended`) starts 3 bytes before the new bytes. The test counts bytes with a test counter, as the first three items say. It does not measure time. <ul><li>The counter counts the bytes that the scan of the method and of the request target examines.</li><li>It also counts the bytes of the TLS record headers and of the handshake header that the `Detector` reads.</li><li>It also counts all the bytes that the `Detector` gives to the ClientHello parser.</li><li>Each of these inputs comes one byte per read until 16 KiB (the detection limit): a request target without a space, a method without a space, and a ClientHello in TLS records of 1 byte each. Over all the reads of `k` bytes in total, the count is at most 8 × `k`. At 16 KiB the answer is `opaque`, `opaque`, and `tls` without SNI.</li><li>The same is true for a request line of almost 16 KiB, for a whole ClientHello in TLS records of 1 byte each and for a whole ClientHello in one record, each with 200 more bytes after it. The answer is `http1`, and `tls` with the SNI, at the last byte of the request line or of the ClientHello. It does not change after that byte.</li><li>For arbitrary bytes, for request lines and for ClientHellos in records of arbitrary sizes (with one byte changed or not), cut into reads of 1 to 8 bytes, the answer after each read is the answer of `detect` for the bytes read so far (property test). For a TLS record it is also the answer of the ClientHello parser (`tls::parse_client_hello`) for these bytes. The same is true, in reads of 1 and of 3 bytes, when each byte of a request line, of the HTTP/2 preface and of a ClientHello in records of 1, 2, 3 … bytes is changed in turn to a few values.</li><li>A head that ends with `\r\n\r\n` is cut at each offset and then comes in reads of 1, 2 or 3 bytes. `head_ended`, kept over the reads, becomes true first at the read that holds the last byte. A head that ends with `\n\n` does not make it true.</li><li>The verdicts do not change: the tests of PRX-01 and TLS-01 and the sidecar tests pass.</li><li>(Fuzz.) The fuzz target `detect_diff` runs in the HTTP/1 fuzz job (60 s on a pull request, 10 min each week). It feeds one `Detector` the input in reads of 1 to 8 bytes (1 to 61 bytes once more than 2 KiB are read). The input gives the sizes. A read that would go past `DETECT_LIMIT` is cut so that it ends at `DETECT_LIMIT`, as the sidecar reads. Then the target feeds up to 64 more bytes, and the answer must stay the same. After each read, for the bytes read, up to `DETECT_LIMIT` bytes: the answer is the answer of `detect`; for a TLS record it is also the answer of `tls::parse_client_hello`; a final answer does not change. The target compares with `detect` and the ClientHello parser when 1024 bytes or fewer are read and at the first final answer, so that an input of 16 KiB in reads of 1 byte runs in a short time. At the first final answer, when more than 1024 bytes are read, the one-shot answer (the ClientHello parse for a TLS record) over the bytes of the read before must be `NeedMore`. A `Detector` that answers one read late fails this check. A difference, a panic, or an input that runs longer than the time limit of 10 s for one input (`-timeout=10` in `ci.yml`) fails the job, as for PRX-28.</li><li>(Review.) The sidecar detects the first bytes of a connection with one `Detector` for each connection: in `first_bytes`, `decrypted_first_bytes`, the first read in `mock`, `mesh_first` and the inbound refusal answer (§4.1 "Refused app connections"). The inbound refusal answer and the passthrough choice of `mock` (§8, `hold_head` included) find the end of the head with `head_ended`.</li></ul> |
+| PRX-35 | **I** (delivery, §9 "Attempt, delivery and status", #977). `mimic_inbound_delivered_total` has its four series at 0 from the start. <ul><li>On one HTTP/1 connection, three requests in one write and one request in two writes count 4. After the first of the two writes the count is 3. Three `h2c` requests count 3.</li><li>A request that the app never answers counts 1, and `mimic_http_requests_total` has no series for it yet.</li><li>When the app refuses the connection, HTTP/1 and `h2c` requests count 0, with the mesh (answer `503`) and without it (no answer).</li><li>Under the contract 1/1000, a request that is refused `overloaded` and one that is refused `queue-timeout` count 0, on HTTP/1 and on `h2c`. The request that holds the slot counts 1.</li><li>A request that the load marker refuses counts 0, on HTTP/1 and on `h2c`.</li><li>Outbound requests count 0.</li><li>An HTTP/1 request and an `h2c` request on the mutual TLS of the mesh count with `mesh_tls="true"`. A cleartext request on the same listener counts with `mesh_tls="false"`.</li><li>A caller's sidecar sends 40 requests to a Service of three pods: one refuses connections, one has a sidecar whose app refuses connections, one is good. `mimic_mesh_attempts_total{result="connect_failed"}` is at least 1, `mimic_mesh_requests_total` is 40, the delivery of the second pod is 0, and the delivery of the good pod is the number of `200` answers and the number of requests that its app read.</li></ul> |
 
 ### 12.4 F3 — TLS interception
 
