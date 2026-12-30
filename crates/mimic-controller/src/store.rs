@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Limits, Report};
 use mimic_core::discovery::status::Meta as StatusMeta;
-use mimic_core::discovery::store::{Kind, Refusal, drop_expired, merge_bounded_json};
+use mimic_core::discovery::store::{Kind, Refusal, SampleResult, drop_expired, merge_bounded_json};
 use mimic_core::mock::{MissingCalls, valid_asset_digest};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -710,6 +710,7 @@ pub struct StoreMetrics {
     sessions: Family<Labels, Counter>,
     refused: Family<Labels, Counter>,
     evicted: Family<Labels, Counter>,
+    samples: Family<Labels, Counter>,
     expired: Family<Labels, Counter>,
 }
 
@@ -734,6 +735,7 @@ impl StoreMetrics {
             sessions: Family::default(),
             refused: Family::default(),
             evicted: Family::default(),
+            samples: Family::default(),
             expired: Family::default(),
         };
         registry.register(
@@ -768,6 +770,11 @@ impl StoreMetrics {
             "store_evicted",
             "Stored endpoints and samples displaced by the bounded merge",
             metrics.evicted.clone(),
+        );
+        registry.register(
+            "store_samples",
+            "Discovery samples processed by the bounded merge, by direction and result",
+            metrics.samples.clone(),
         );
         registry.register(
             "store_expired",
@@ -2711,6 +2718,7 @@ impl Store {
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut refused: BTreeMap<Refusal, u64> = BTreeMap::new();
         let mut evicted: BTreeMap<Kind, u64> = BTreeMap::new();
+        let mut samples: BTreeMap<(Direction, SampleResult), u64> = BTreeMap::new();
         for pending in batch.iter() {
             let push = &pending.push;
             let field = push.seq.as_ref().map(|s| s.field(&push.pod));
@@ -2734,6 +2742,10 @@ impl Store {
                     }
                     for (kind, n) in merged.evicted {
                         *evicted.entry(kind).or_default() += n;
+                    }
+                    for (key, n) in merged.samples {
+                        let entry = samples.entry(key).or_default();
+                        *entry = entry.saturating_add(n);
                     }
                     Outcome::Applied
                 }
@@ -3013,6 +3025,15 @@ impl Store {
             self.metrics
                 .expired
                 .get_or_create(&label("kind", kind.as_str()))
+                .inc_by(*n);
+        }
+        for ((direction, result), n) in &samples {
+            self.metrics
+                .samples
+                .get_or_create(&vec![
+                    ("direction".to_string(), direction.as_str().to_string()),
+                    ("result".to_string(), result.as_str().to_string()),
+                ])
                 .inc_by(*n);
         }
         Ok(Attempt::Done(outcomes))

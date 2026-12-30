@@ -77,6 +77,15 @@ limit make counters and samples partial (counted in `mimic_discovery_*` metrics,
 endpoints with the most traffic and refuses new samples unless their endpoint has none of that status
 class.
 
+To check completeness before you promote mock assets, compare sample counts at each stage:
+
+- **Sidecar (`mimic_discovery_samples_total{direction,result}`):** `kept`, `replaced`, `rejected`,
+  `budget`, and `stripped` (samples removed when a `413` resend sends counters and schemas only).
+- **Controller store (`mimic_store_samples_total{direction,result}`):** `observed`, `retained`,
+  `dropped_budget`, `dropped_endpoint_limit`, `dropped_authority_limit`, and `evicted` (already-stored
+  samples displaced to make room). For each direction, `observed == retained + dropped_budget +
+  dropped_endpoint_limit + dropped_authority_limit`.
+
 ## Redaction
 
 Applied in the sidecar before anything is stored, logged or sent, and **again** in the controller
