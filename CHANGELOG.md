@@ -50,8 +50,8 @@ All notable changes to mimic are documented in this file. The format follows
 - **Receiver of the mesh (step 7).** The inbound side of the sidecar now recognises mesh TLS 1.3 connections with ALPN
   `mimic-mesh/1`, checks the caller certificate and negotiated ALPN, logs `mesh_tls: true` and `peer` on access lines,
   treats a missing `close_notify` as a reset, and serves `503` `connect-failed` inside the encrypted stream when the
-  app refuses the connection. **The traffic between pods stays plain:** no pod carries the receiver mark yet, and callers
-  do not open mesh connections yet.
+  app refuses the connection. A new pod gets the label `mimic.platform.io/mesh-tls` if its sidecar can do this. **The traffic
+  between pods stays plain:** callers do not open mesh connections yet.
 - **Gateway.** An `HTTPRoute` rule can have the filter `RequestRedirect`, for example to send HTTP to HTTPS. The gateway
   answers the client itself. The sidecars still refuse a route with this filter.
 - **Gateway (#816).** The `HTTPS` listeners serve HTTP/2, so browsers and gRPC clients can use them. A backend that knows
@@ -110,23 +110,7 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
-- **Receiver of the mesh.** With the mesh on, an inbound connection whose client is silent, or only reads a server-first app,
-  again has the behaviour of a connection without the mesh:
-  - a reset of one side is a reset for the other side, and no longer a normal end;
-  - the two sockets have the TCP keepalive from the start;
-  - the application gets the bytes of a client that writes and does not read;
-  - each connection writes its access line, with the bytes of the banner;
-  - the first bytes of an application that look like HTTP/2 SETTINGS wait for 30 s at most;
-  - a client of a stopped application is closed at once when the mesh does not answer for it.
-- **Readiness of the mesh.** `/readyz/mesh` answers `200` when a view of the controller says that the mode is `off`. Before, a
-  sidecar that started in another mode waited for a certificate.
 - **Views of the mesh.** The build of large views no longer holds up the other requests of the controller.
-- **Views of the mesh with an older controller.** When a sidecar goes back to views of format 1, it keeps what it knows of each
-  pod, and its saved view stays readable at the next start. A view that does not fit gives one WARN `mesh view truncated`.
-- **Marks of the pods.** A pod gets the label `mimic.platform.io/mesh-tls` only if its sidecar can read encrypted connections. The
-  policy `<release>-mesh-marks` has the same rule. **Upgrade:** nothing to do.
-- **Mode of the mesh.** A new sidecar starts with the mode of the controller. Today this is always `off`.
-- **Log of the mesh.** The line `mesh handshake failed` has the address of the peer.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`
   and `invalid`, as in the sidecars. **Check your alerts** if they use the old values.
