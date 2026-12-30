@@ -8,6 +8,7 @@ spec.mock.asset
 spec.mock.assetImport
 spec.mock.latencyFactor
 spec.mock.match
+spec.mock.matchHeaders
 spec.mock.passthrough
 spec.mock.tcp
 spec.mode

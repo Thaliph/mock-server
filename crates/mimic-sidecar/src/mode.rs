@@ -15,7 +15,8 @@ use mimic_core::discovery::policy::{parse_discovery_until_epoch, parse_discovery
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::mock::{
     DEFAULT_FACTOR, MatchPolicy, TcpPolicy, factor_number, parse_factor, parse_factor_header,
-    parse_match_header, parse_mode_header, parse_tcp_header,
+    parse_match_header, parse_match_headers_header, parse_mode_header, parse_tcp_header,
+    sanitize_match_headers,
 };
 use mimic_core::proxy::tls::Exclusions;
 use mimic_runtime::config::{ConfigError, Env};
@@ -166,14 +167,16 @@ pub struct Announced {
     pub tcp: Option<Result<TcpPolicy, String>>,
     /// `Mimic-Mock-Match` (#607): `None` when absent, `Err` with the value (cut) when invalid.
     pub matching: Option<Result<MatchPolicy, String>>,
+    /// `Mimic-Mock-Match-Headers` (#989): `None` when absent, `Err` with the value (cut) when invalid.
+    pub match_headers: Option<Result<Vec<String>, String>>,
     /// `Mimic-Discovery-Until` (#985): `None` when absent, `Some(Ok(Some(ts)))` when bounded,
     /// `Some(Ok(None))` when empty (unbounded or not discovery), `Some(Err(raw))` when invalid.
     pub discovery_until: Option<Result<Option<u64>, String>>,
 }
 
 impl Announced {
-    /// Reads `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp`, `Mimic-Mock-Match`, and
-    /// `Mimic-Discovery-Until` of an answer.
+    /// Reads `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp`, `Mimic-Mock-Match`,
+    /// `Mimic-Mock-Match-Headers`, and `Mimic-Discovery-Until` of an answer.
     pub fn from_headers(headers: &reqwest::header::HeaderMap) -> Announced {
         let values = |name: &str| -> Vec<&str> {
             headers
@@ -186,6 +189,7 @@ impl Announced {
         let mode = parse_mode_header(&modes).ok_or_else(|| cut(&modes.join(",")));
         let tcp = values("mimic-mock-tcp");
         let matching = values("mimic-mock-match");
+        let match_headers = values("mimic-mock-match-headers");
         let until = values("mimic-discovery-until");
         Announced {
             mode,
@@ -194,6 +198,10 @@ impl Announced {
                 .then(|| parse_tcp_header(&tcp).ok_or_else(|| cut(&tcp.join(",")))),
             matching: (!matching.is_empty())
                 .then(|| parse_match_header(&matching).ok_or_else(|| cut(&matching.join(",")))),
+            match_headers: (!match_headers.is_empty()).then(|| {
+                parse_match_headers_header(&match_headers)
+                    .ok_or_else(|| cut(&match_headers.join(",")))
+            }),
             discovery_until: (!until.is_empty())
                 .then(|| parse_discovery_until_header(&until).ok_or_else(|| cut(&until.join(",")))),
         }
@@ -294,6 +302,12 @@ struct Current {
     tcp_unknown: bool,
     /// Answers with an invalid `Mimic-Mock-Match` are under way: their warning is written.
     match_unknown: bool,
+    /// Opt-in allowlisted business headers for mock matching (#989).
+    match_headers: Vec<String>,
+    /// Answers with an invalid `Mimic-Mock-Match-Headers` are under way: their warning is written.
+    match_headers_unknown: bool,
+    /// Redact names pulled via `Mimic-Discovery-Redact` on an external sidecar (#887, #989).
+    pulled_redact_names: Option<Vec<String>>,
     /// Answers with an invalid `Mimic-Discovery-Until` are under way: their warning is written.
     until_unknown: bool,
     /// The last write of the state file failed: its warning is written.
@@ -301,6 +315,37 @@ struct Current {
     lists: Lists,
     /// By [`LIST_HEADERS`].
     held: [Held; 3],
+}
+
+fn base_redactor(config: &ModeConfig, pulled: Option<&[String]>) -> Redactor {
+    match pulled {
+        Some(names) => Redactor::new(config.redact_names.iter().chain(names).map(String::as_str)),
+        None => Redactor::new(config.redact_names.iter().map(String::as_str)),
+    }
+}
+
+/// Rebuilds `current.lists.redactor` and re-sanitizes `current.match_headers`.
+/// On an external sidecar, never sets `lists.redactor` before `pulled_redact_names` is known,
+/// preserving `gate_recording()` (spec §7.11, #887).
+fn rebuild_redactor(config: &ModeConfig, current: &mut Current) {
+    if config.external {
+        let Some(pulled) = current.pulled_redact_names.as_deref() else {
+            return;
+        };
+        let base = base_redactor(config, Some(pulled));
+        current.match_headers =
+            sanitize_match_headers(current.match_headers.iter().map(String::as_str), &base);
+        current.lists.redactor = Some(
+            base.with_allowed_outbound_headers(current.match_headers.iter().map(String::as_str)),
+        );
+    } else {
+        let base = base_redactor(config, None);
+        current.match_headers =
+            sanitize_match_headers(current.match_headers.iter().map(String::as_str), &base);
+        current.lists.redactor = Some(
+            base.with_allowed_outbound_headers(current.match_headers.iter().map(String::as_str)),
+        );
+    }
 }
 
 struct Inner {
@@ -371,6 +416,9 @@ impl ModeState {
                 unknown: false,
                 tcp_unknown: false,
                 match_unknown: false,
+                match_headers: Vec::new(),
+                match_headers_unknown: false,
+                pulled_redact_names: None,
                 until_unknown: false,
                 unsaved: false,
                 lists: Lists::default(),
@@ -665,6 +713,11 @@ impl ModeState {
         self.current().matching
     }
 
+    /// The allowlisted non-secret business headers held for mock matching (#989).
+    pub fn match_headers(&self) -> Vec<String> {
+        self.current().match_headers.clone()
+    }
+
     /// The UTC discovery deadline (Unix epoch seconds), if discovery is time-bounded (#985).
     pub fn discovery_until(&self) -> Option<u64> {
         let current = self.current();
@@ -737,32 +790,30 @@ impl ModeState {
             // An invalid entry, so that a value that is not text is refused below.
             let value = value.to_str().unwrap_or("\u{fffd}");
             let mut current = self.current();
-            let Current { lists, held, .. } = &mut *current;
-            let held = &mut held[at];
-            if held.value.as_deref() == Some(value) {
-                held.invalid = false;
+            let entries = if current.held[at].value.as_deref() == Some(value) {
+                current.held[at].invalid = false;
                 continue;
-            }
-            let entries = if at == 2 {
+            } else if at == 2 {
                 redact_names(value).map(|names| {
-                    let all = config.redact_names.iter().chain(&names);
-                    lists.redactor = Some(Redactor::new(all.map(String::as_str)));
-                    names.len()
+                    let count = names.len();
+                    current.pulled_redact_names = Some(names);
+                    rebuild_redactor(config, &mut current);
+                    count
                 })
             } else {
                 Exclusions::parse(value).map(|list| {
                     let entries = list.len();
                     if at == 0 {
-                        lists.passthrough = Some(Arc::new(config.passthrough.and(list)));
+                        current.lists.passthrough = Some(Arc::new(config.passthrough.and(list)));
                     } else {
-                        lists.exclusions = Some(Arc::new(config.exclusions.and(list)));
+                        current.lists.exclusions = Some(Arc::new(config.exclusions.and(list)));
                     }
                     entries
                 })
             };
-            let first = !std::mem::replace(&mut held.invalid, entries.is_err());
+            let first = !std::mem::replace(&mut current.held[at].invalid, entries.is_err());
             if entries.is_ok() {
-                held.value = Some(value.to_string());
+                current.held[at].value = Some(value.to_string());
             }
             drop(current);
             match entries {
@@ -779,6 +830,36 @@ impl ModeState {
     /// The latency factor in hundredths.
     pub fn factor(&self) -> u32 {
         self.get().1
+    }
+
+    /// Applies `Mimic-Mock-Match-Headers` from an answer (#989). Absent or invalid values keep
+    /// the current list (one warning per streak); an empty value clears it.
+    fn observe_match_headers(&self, header: Option<Result<Vec<String>, String>>) {
+        let config = &self.0.config;
+        match header {
+            Some(Ok(raw)) => {
+                let mut current = self.current();
+                current.match_headers_unknown = false;
+                let base = base_redactor(config, current.pulled_redact_names.as_deref());
+                let sanitized = sanitize_match_headers(raw.iter().map(String::as_str), &base);
+                if sanitized != current.match_headers {
+                    current.match_headers = sanitized.clone();
+                    rebuild_redactor(config, &mut current);
+                    drop(current);
+                    tracing::info!(target: "mock", headers = ?sanitized, "mock match headers changed");
+                }
+            }
+            Some(Err(value)) => {
+                let mut current = self.current();
+                if !std::mem::replace(&mut current.match_headers_unknown, true) {
+                    drop(current);
+                    tracing::warn!(target: "mock", value, "mock match headers unknown");
+                }
+            }
+            None => {
+                self.current().match_headers_unknown = false;
+            }
+        }
     }
 
     /// Applies the mode of an answer. An answer without a valid `Mimic-Mode` keeps
@@ -798,6 +879,7 @@ impl ModeState {
                 return;
             }
         };
+        self.observe_match_headers(announced.match_headers);
         let (previous, previous_factor, previous_tcp, previous_matching, previous_until) = {
             let mut current = self.current();
             current.unknown = false;
@@ -1047,7 +1129,110 @@ fn write_state(
 
 #[cfg(test)]
 mod tests {
+    use reqwest::header::{HeaderMap, HeaderValue};
+
     use super::*;
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[tokio::test]
+    async fn mck_25_sidecar_mode_applies_match_headers_and_preserves_external_recording_gate() {
+        // In-cluster sidecar applies Mimic-Mock-Match-Headers even when mode/factor/tcp/match do not change.
+        let in_cluster = ModeState::new(&ModeConfig {
+            mode: Mode::Discovery,
+            redact_names: vec!["x-custom-secret".to_string()],
+            external: false,
+            ..ModeConfig::default()
+        });
+        let h1 = headers_with(&[
+            ("mimic-mode", "discovery"),
+            (
+                "mimic-mock-match-headers",
+                "x-api-version,x-tenant,x-custom-secret",
+            ),
+        ]);
+        in_cluster.observe(Announced::from_headers(&h1)).await;
+        assert_eq!(
+            in_cluster.match_headers(),
+            vec!["x-api-version", "x-tenant"]
+        );
+        let redactor = in_cluster
+            .lists()
+            .redactor
+            .expect("in-cluster redactor updated")
+            .outbound_request();
+        assert!(!redactor.header_name_matches("x-tenant"));
+        assert!(redactor.header_name_matches("x-custom-secret"));
+
+        // Invalid header keeps previous list; absent header keeps previous list; empty clears it.
+        let bad = headers_with(&[
+            ("mimic-mode", "discovery"),
+            ("mimic-mock-match-headers", "INVALID"),
+        ]);
+        in_cluster.observe(Announced::from_headers(&bad)).await;
+        assert_eq!(
+            in_cluster.match_headers(),
+            vec!["x-api-version", "x-tenant"]
+        );
+        let absent = headers_with(&[("mimic-mode", "discovery")]);
+        in_cluster.observe(Announced::from_headers(&absent)).await;
+        assert_eq!(
+            in_cluster.match_headers(),
+            vec!["x-api-version", "x-tenant"]
+        );
+        let empty = headers_with(&[
+            ("mimic-mode", "discovery"),
+            ("mimic-mock-match-headers", ""),
+        ]);
+        in_cluster.observe(Announced::from_headers(&empty)).await;
+        assert!(in_cluster.match_headers().is_empty());
+
+        // External sidecar keeps recording gated until Mimic-Discovery-Redact arrives.
+        let external = ModeState::new(&ModeConfig {
+            mode: Mode::Discovery,
+            external: true,
+            ..ModeConfig::default()
+        });
+        assert!(!external.recording().load(Ordering::Acquire));
+        let mh = headers_with(&[
+            ("mimic-mode", "discovery"),
+            ("mimic-mock-match-headers", "x-tenant,x-dyn-secret"),
+        ]);
+        external.observe(Announced::from_headers(&mh)).await;
+        assert!(
+            external.lists().redactor.is_none(),
+            "external redactor must remain None until Mimic-Discovery-Redact arrives"
+        );
+        assert!(
+            !external.recording().load(Ordering::Acquire),
+            "external recording gate must stay closed until redact list arrives"
+        );
+
+        let lists = headers_with(&[
+            ("mimic-mock-passthrough", ""),
+            ("mimic-tls-exclude", ""),
+            ("mimic-discovery-redact", "x-dyn-secret"),
+        ]);
+        external.observe_lists(&lists);
+        assert!(external.recording().load(Ordering::Acquire));
+        assert_eq!(external.match_headers(), vec!["x-tenant"]);
+        let ext_redactor = external
+            .lists()
+            .redactor
+            .expect("external redactor built")
+            .outbound_request();
+        assert!(!ext_redactor.header_name_matches("x-tenant"));
+        assert!(ext_redactor.header_name_matches("x-dyn-secret"));
+    }
 
     #[tokio::test]
     async fn dsc_26_sidecar_auto_expires_discovery_without_controller_and_persists_deadline() {
@@ -1072,6 +1257,7 @@ mod tests {
                 factor: None,
                 tcp: None,
                 matching: None,
+                match_headers: None,
                 discovery_until: Some(Ok(Some(deadline))),
             })
             .await;

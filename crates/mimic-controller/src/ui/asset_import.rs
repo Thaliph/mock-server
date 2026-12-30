@@ -189,7 +189,7 @@ enum Unfit {
 fn check(
     bytes: &[u8],
     digest: &str,
-    redact: &[String],
+    redactor: &Redactor,
     cap: usize,
     max_egress: usize,
 ) -> Result<AssetFile, Unfit> {
@@ -204,8 +204,7 @@ fn check(
     if file.asset != digest {
         return Err(refused(StatusCode::UNPROCESSABLE_ENTITY, "digest"));
     }
-    let redactor = Redactor::new(redact.iter().map(String::as_str));
-    if let Some(change) = file.set.redaction_change(&redactor) {
+    if let Some(change) = file.set.redaction_change(redactor) {
         return Err(Unfit::Redaction(change.class()));
     }
     if file.bytes.len() > max_egress {
@@ -295,7 +294,7 @@ pub(super) async fn import_asset(
     let Ok(render) = ui.renders.clone().acquire_owned().await else {
         return failed(&namespace, &deployment, &digest);
     };
-    let redact = ui.store.rules(&namespace, &deployment).1;
+    let redactor = ui.store.redactor_rules(&namespace, &deployment).1;
     let (max_egress, expected) = (ui.max_egress, digest.clone());
     let hook = ui.hook.clone();
     let checked = tokio::task::spawn_blocking(move || {
@@ -303,7 +302,7 @@ pub(super) async fn import_asset(
         if let Some(hook) = hook {
             hook();
         }
-        check(&bytes, &expected, &redact, cap, max_egress)
+        check(&bytes, &expected, &redactor, cap, max_egress)
     })
     .await;
     let file = match checked {
