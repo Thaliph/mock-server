@@ -94,6 +94,7 @@ fn run_info(ns: &str, uid: &str) -> RunInfo {
         timeout_ms: 10_000,
         start_timeout_ms: 300_000,
         pod_concurrency: 128,
+        max_consecutive_refusals: None,
         stop: false,
     }
 }
@@ -951,4 +952,17 @@ async fn ldt_08_a_post_may_carry_the_indexed_job_hostname_of_the_token_pod() {
             .status,
         200
     );
+}
+
+#[tokio::test]
+async fn ldt_24_plan_forwards_max_consecutive_refusals_when_set() {
+    let s = setup(10_000).await;
+    s.admit(PLAN).await;
+    let mut info = run_info(&s.ns, &s.uid);
+    info.rate = None;
+    info.max_consecutive_refusals = Some(5);
+    s.runs.apply(info);
+    let body = get(&s, "plan", &s.load_token(0)).await.json();
+    assert_eq!(body["params"]["rate"], Value::Null);
+    assert_eq!(body["params"]["maxConsecutiveRefusals"], 5);
 }

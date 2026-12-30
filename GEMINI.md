@@ -8,6 +8,9 @@ This repository is collaboratively developed by **Google Antigravity** (using Ge
 
 For Claude Code's reciprocal configuration (`.claude/` agents, hooks, settings, and Claude model tiers), see [`CLAUDE.md`](CLAUDE.md).
 
+Only tasks explicitly enrolled in the IMP-016 pilot use [`.agents/workflow.md`](.agents/workflow.md#applicability-and-pilot-enrollment)
+and its role skills until IMP-016 is `adopted`. Other tasks keep the existing procedure; loading this file does not enroll a task.
+
 ## Antigravity Configuration
 
 - **Custom sub-agents**: `.agents/agents/` (`architect`, `spec-writer`, `rust-dev`, `ops`, `code-critic`, `reviewer`, `ci-triage`, `security-auditor`, `repo-explorer`, `retrospective`, `agent-maintainer`). Each defines an explicit `model` tier (`pro` or `flash` — never `inherit`) and `commandExecutionPolicy: sandbox`.

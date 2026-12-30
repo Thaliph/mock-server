@@ -48,6 +48,8 @@ pub struct RunInfo {
     pub start_timeout_ms: u64,
     /// `MIMIC_LOAD_POD_CONCURRENCY` when the Job was built.
     pub pod_concurrency: u64,
+    /// `spec.maxConsecutiveRefusals` (LDT-24).
+    pub max_consecutive_refusals: Option<u64>,
     /// `spec.stop`.
     pub stop: bool,
 }
@@ -226,6 +228,8 @@ struct Params {
     ramp_up_ms: u64,
     timeout_ms: u64,
     start_timeout_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_consecutive_refusals: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -387,6 +391,7 @@ impl SidecarApi {
                         ramp_up_ms: run.ramp_up_ms,
                         timeout_ms: run.timeout_ms,
                         start_timeout_ms: run.start_timeout_ms,
+                        max_consecutive_refusals: run.max_consecutive_refusals,
                     },
                 };
                 let bytes = serde_json::to_vec(&answer)

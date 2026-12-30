@@ -48,6 +48,8 @@ pub struct PodParams {
     pub ramp_up_ms: u64,
     pub timeout_ms: u64,
     pub start_timeout_ms: u64,
+    #[serde(default)]
+    pub max_consecutive_refusals: Option<u64>,
 }
 
 #[derive(Deserialize)]

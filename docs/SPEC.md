@@ -2937,10 +2937,22 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     a read of a deployment that fails for any reason other than Valkey being unavailable leaves it
     a node with no edge and is logged at WARN with the deployment name only.
   - *Output.* `GET /v1/map` → `{"nodes": [{"id", "kind", "namespace", "name", "label", "layer",
-    "x", "y", "href"}], "edges": [{"from", "to", "exchanges", "errors", "error_permille",
-    "declared", "href"}], "dropped": {"nodes", "edges"}, "width", "height"}`, sorted by id
-    (edges by `from`, `to`), `application/json`; `?format=svg` → the SVG, `image/svg+xml`; any
-    other query is `400`; `503` while Valkey is unavailable. `href` of a deployment node is
+    "x", "y", "href", "report_status"}], "edges": [{"from", "to", "exchanges", "errors",
+    "error_permille", "declared", "resolution", "authorities", "origin_dsts", "href"}],
+    "dropped": {"nodes", "edges"}, "unreadable", "truncated", "window", "data_source",
+    "namespace", "freshness": {"generated_at", "latest_push_at", "age_seconds", "mesh_synced"},
+    "width", "height"}`, sorted by id (edges by `from`, `to`), `application/json`; `?format=svg` →
+    the SVG, `image/svg+xml`. Optional query parameters (#973):
+    - `namespace=<ns>`: a valid DNS-1123 name; keeps only deployment and Service nodes in `<ns>`,
+      edges from `<ns>` to `<ns>` or `ext:`, and external nodes referenced by those edges, then
+      recomputes the layout. When UI authorization is enabled, an unauthorized `<ns>` returns `403`.
+    - `window=cumulative|5m|15m|1h|24h`: defaults to `cumulative` (`data_source`:
+      `valkey_reports`, reading stored `:outbound` reports). A windowed value selects
+      `data_source`: `valkey_windowed_buckets`, summing bounded 1-minute outbound call buckets
+      stored per deployment in Valkey (`:map_buckets`, 25-hour field TTL, at most 256 authorities
+      and 64 KiB per minute bucket).
+    Any unknown key, empty value, duplicate key, invalid `namespace`, invalid `window`, or `format`
+    other than `svg` returns `400`; `503` while Valkey is unavailable. `href` of a deployment node is
     `/ui/workloads/<ns>/<dep>` (the deployment page of the Workloads tab) and of an edge
     `/ui/endpoints?deployment=<ns>%2F<dep>` of its caller (the Endpoints tab); the other nodes
     have none. Every label is XML-escaped (`&`, `<`, `>`, `"`, `'`, and the characters XML 1.0
@@ -6085,7 +6097,7 @@ services of the developer.
   - `mimic-ui`, not internal. Only `mimic-controller` joins it. It carries the published port of
     the UI.
   - For each intercepted service `<svc>`, the network `<svc>-mimic`, with `internal: true`. Only
-    the holder of `<svc>` and `mimic-controller` join it. An internal network has no gateway, so
+    the holder of `<svc>` and `mimic-controller` join it, and `mimic-prometheus` with the optional monitoring. An internal network has no gateway, so
     it never gives the default route of the holder.
 - For each intercepted service `<svc>`, the override file adds two services:
   1. `<svc>-mimic-pod`, the holder. It takes the `ports` and the networks of `<svc>`. On each of
@@ -6115,7 +6127,7 @@ services of the developer.
   `<svc>` must still resolve the name before the sidecar can answer. To stop the real services, the
   developer gives their names an address in `extra_hosts` of the holder. The example has the file
   `compose.offline.yaml` with an address of RFC 5737. In `mock`, the sidecar never connects to it.
-- mimic adds no image other than `mimic`, `mimic-init` and `mimic-valkey`. The override file names
+- The override file adds no image other than `mimic`, `mimic-init` and `mimic-valkey`. It names
   the first two as `${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:<version>}` and
   `${MIMIC_INIT_IMAGE:-ghcr.io/thaliph/mimic-init:<version>}`. `<version>` is the version of the
   workspace. The digest of a release does not exist before the release, so the developer sets
@@ -6405,6 +6417,38 @@ mounts on one of them gets its owner and mode. In a pod, the volumes of §7.1 hi
 | `/mimic` | `1337:65532` | `0755` |
 | `/var/lib/mimic/state` | `65532:65532` | `0700` |
 | `/var/lib/mimic/shared` | `65532:65532` | `0750` |
+
+**Monitoring** (#1026). The file `compose.mimic-monitoring.yaml` is optional. The developer adds it after the
+override file. It adds Prometheus and Grafana to the project, and changes no other service.
+
+- The images are those of `monitoring.prometheus.image` and `monitoring.grafana.image` of the chart
+  (§10.7), by tag and digest.
+- `mimic-prometheus` reads the port 15100 of each holder and the port 8081 of `mimic-controller`, each
+  5 s. The jobs are `mimic-sidecar` and `mimic-controller`. The labels `namespace` (`local`), `deployment`
+  and `pod` have the meaning of §10.7, so the dashboards of §9.1 work with no change.
+- `mimic-prometheus` joins `mimic-monitoring` and each network `<svc>-mimic`. It publishes no port. It has
+  the query limits of §10.7, and no admin, lifecycle or write endpoint. It keeps 7 days and at most 800 MB
+  in the volume `mimic-prometheus`. The network `mimic-monitoring` is not internal, because it carries the
+  published port of Grafana. Thus `mimic-prometheus`, as `mimic-controller`, has a network of each
+  intercepted service and a route to the internet. It forwards no packet between them.
+- `mimic-grafana` joins `mimic-monitoring` only. Its only published port is `127.0.0.1:3000`. A person with no
+  account has the role `Viewer`, and no account exists. For another host name than `localhost` in `Host`, Grafana
+  sends a redirect to `http://localhost:3000/`. Thus a web site cannot read it through the browser of the
+  developer.
+- The home page of Grafana is the dashboard `mimic-compose`, for all the intercepted services. It is a file
+  of the example, not a dashboard of §9.1. Grafana also has the dashboards `mimic-sidecar`,
+  `mimic-discovery`, `mimic-mock-load` and `mimic-controller` of the chart. The names of
+  the Compose file and of the directory hold `mimic`, so that a copy does not change a file of the project.
+- **The home page shows the first failure.** The sidecar creates a counter at its first count, with the value
+  1, so `increase()` gives 0 for it. The panels of failures also count a series that did not exist at the
+  start of the range. If Prometheus starts after the sidecar, or the laptop sleeps for longer than the range,
+  Prometheus has no sample of that time. Then "Not recorded" and "Failed calls" also hold the earlier calls
+  of this sidecar, until the range ends.
+- The two containers have a read-only root filesystem, no capability, `no-new-privileges` and a user that
+  is not root.
+- **The port 15100 of a holder is not redirected.** The override file sets
+  `MIMIC_EXCLUDE_INBOUND_PORTS=15100`, also with no monitoring. Without it, mimic records each read of the
+  metrics as a call to an API of `<svc>`.
 
 **Out of scope.** These items are v2 or later:
 
@@ -10647,6 +10691,11 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   intercepted service reach it through `<svc>-mimic`. Such a container can read the redacted
   data and pin a mock asset. If import is on, it can import a mock asset for an item with
   `spec.mock.assetImport: true`. The laptop publishes the UI on `127.0.0.1` only.
+- (#1026) **In local mode, the metrics have no password.** Each container on a network of `<svc>` can read the
+  port 15100 of its holder. With `compose.mimic-monitoring.yaml`, the containers in the namespace of an intercepted
+  service can also send queries to Prometheus, and read the metrics of the other intercepted services. Each
+  local user of the laptop can read Grafana. The metrics hold host names and counts, and no path, header or
+  body.
 - (#585) **In local mode, Valkey has no password.** The controller is the only container that shares
   the internal network `mimic-store` with it. A container that a developer adds to that network can
   read and change each key. (#897) With Docker Engine, the machine has an address on each network,
@@ -11314,6 +11363,7 @@ Controller integration tests run against a real Valkey and the fake API server a
 | MCK-20 | **C.** A fuzz target feeds arbitrary request parts (method, authority, path, query, headers, body bytes) and egress sets accepted by `EgressSet::from_json` to the signature, lookup, tiers and answer: no panic, and every answer is a miss or satisfies the MCK-04 property. Same CI schedule as DSC-23. |
 | MCK-21 | **I** (controller, then sidecar; #900). Mode on a refusal (§7.7). <ul><li>Controller: with a `MimicWorkload` in `mock` (factor 0.5) and Valkey down, the pull answers `503` with `Mimic-Mode: mock`, `Mimic-Latency-Factor: 0.5`, `Mimic-Mock-Tcp`, `Mimic-Mock-Match` and `Retry-After: 1`, and with no `ETag`. A `507` and a `500` carry the mode headers too. When the mode changes from `discovery` to `mock` while Valkey holds the pull, the `503` carries `mock`. With a cache that is not synced, the `503` carries no mode header.</li><li>Sidecar: with no saved state and no `MIMIC_MODE`, and a controller that answers only `503` with `Mimic-Mode: mock`, the mode becomes `mock` and the state file holds it. The pull still counts as failed. A later `503` without the header, and a `403` with `Mimic-Mode: discovery`, keep `mock` and write no `mode unknown`. A `500` and a `507` with `Mimic-Mode: mock` also change the mode.</li></ul> |
 | MCK-22 | **U** (controller, the watch of the `MimicWorkload`s). The watch can list all the objects again, for example after a restart of the API server. While 200 new lists of the same objects replace the cache, a reader always gets the mode `mock`, the TCP policy `refuse` and the service account of the VM of a deployment. After a list without one of the objects, its deployment is in no `MimicWorkload`. |
+| MCK-23 | **U, I** (#984). Pure OTLP collector passthrough preflight (`mimic_core::mock::otlp::check_otlp_passthrough`, no I/O) matches the sidecar's `MIMIC_MOCK_PASSTHROUGH` rules (`Exclusions::matches`). For `http` (default `:4318`), it accepts a matching collector IP, hostname, or wildcard entry. For `https` and `grpc-tls`, it matches hostname or wildcard when `host` (SNI) is set, or IP only when `host` is absent, and adds a hint when only IP is listed while SNI is present. For `grpc` (cleartext `h2c`, default `:4317`), it requires `ip` (otherwise `invalid_target`) and matches by IP only, returning `intercepted` with an actionable hint when only a hostname entry is listed. Malformed `spec.mock.passthrough` entries (such as `host:port` or URLs) appear in `invalid_passthrough_entries`. Outside `mock` mode (`none` or `discovery`), it returns `not_applicable` while still reporting invalid entries. When strict load isolation (`allowedPassthrough`) is evaluated and the matched entry is absent (trimmed, case-insensitive), it returns `blocked_by_strict_isolation`. The read-only loopback endpoint `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` validates bounded query parameters (`protocol`, `host`, `ip`, `strict`, `allowed`), enforces `MIMIC_UI_AUTHZ_POLICY` namespace authorization (`403` on unauthorized namespace), returns `400` on invalid input, and returns `200` JSON with no outbound network calls. |
 
 ### 12.12 F11 — Load test of a mocked deployment
 
@@ -11353,6 +11403,7 @@ with no `mimic-load-run` header unchanged).
 | LDT-21 | **U, I, E** (#970). Each `status.results` row reports `offered` (`requests + missed`), `useful2xx` (`statuses["2xx"]`), `usefulRps` (`useful2xx × 1000 / elapsed ms`, rounded), `refusals` (sum of `mimicErrors` and `errors.refused`), `errorCount` (sum of non-refused `errors` and `statuses["5xx"]`), and `timedResponses` (sum of `statuses`). F11 summaries without those fields still read and re-serialise byte-identically. Optional immutable `spec.thresholds.maxRefusalPercent` and `spec.thresholds.maxErrorPercent` (integers `0` to `100`, values above `100` fail `Invalid`) fail a completed run with `Failed`/`ThresholdExceeded` when `count × 100 > requests × limit` (exact integer arithmetic; 80 % refusals fails a 1 % limit, 1/100 passes 1 %, 1/1000 fails 0 %, 0 sent requests never breaches; absent thresholds preserve `Succeeded`/`Completed`). |
 | LDT-22 | **U, I** (#967). Optional immutable `spec.isolation` (`mode`: `default` \| `strict`, `allowedPassthrough`: at most 32 exact entries, `allowMirrors`: default `false`) guards isolated load runs. In `default` mode, existing behaviour does not change. In `strict` mode, preflight fails `Failed`/`IsolationViolation` with no Job or NetworkPolicy created when `spec.mock.tcp` is `relay`, any `spec.mock.passthrough` entry is not in `allowedPassthrough` (trimmed, case-insensitive), or any active mesh `HTTPRoute` mirror exists in the namespace while `allowMirrors` is `false`. An unknown `isolation.mode` or invalid `allowedPassthrough` list fails `Invalid`. While `Running`, the controller re-checks on each tick and aborts `Aborted`/`IsolationViolation` (deleting Job and NetworkPolicy) if an egress violation appears. A sidecar canary database (raw TCP) and canary mirror endpoint receive zero connections and zero requests during an isolated mock run, including across a mode switch from `mock` to `discovery`. |
 | LDT-23 | **U, I** (#990). `plan::plan` computes weighted traffic `coverage` (`total_exchanges`, `covered_exchanges`, `skipped_exchanges`, `coverage_permille`, `coverage_percent`, and `skipped_by_reason`) across all inbound endpoints of the stored report, using exact observed exchange counts before and after skips (`grpc`, `upgrade`, `excluded`, `no_sample`, `credentials`, `opaque_body`, `limit`, `plan_size`). One frequent unreplayable gRPC endpoint (900 calls) alongside 10 rare HTTP endpoints (10 calls each) yields `total_exchanges: 1000`, `covered_exchanges: 100`, `skipped_exchanges: 900`, `skipped_by_reason: {"grpc": 900}`, and `coverage_permille: 100` (`10.0%`). Truncation by `max_endpoints` (`limit`) and sample shrinking (`plan_size`) credit `skipped_by_reason` so `covered_exchanges + skipped_exchanges == total_exchanges`. An empty report yields `total_exchanges: 0` and `coverage_permille: 0`. The controller writes `status.coverage` (`totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, `skippedByReason`) alongside `status.skipped` before the Job runs (`Running` and `Failed`/`NoEndpoints`) and preserves it on terminal status and recovery. |
+| LDT-24 | **U, I** (#992). Optional immutable `spec.model` (`open` \| `closed`, default `open`) and optional immutable `spec.maxConsecutiveRefusals` (integer ≥ 1) guard against closed-loop refusal storms. When `spec.model` is `open` and `spec.rate` is absent, the controller derives a capped open-model rate `min(max_rate, max(pods, concurrency × 10))` with explicit `missed` tracking. Setting `spec.rate` with `spec.model: closed`, an unknown `spec.model`, or `spec.maxConsecutiveRefusals: 0` fails `Failed`/`Invalid`. In `closed` mode, `mimic-load` applies exponential backoff (`10 ms`, `20 ms`, ..., capped at `1000 ms`, reset on any non-refused answer) after each sidecar refusal (`Answer::Inbound` or `ErrorKind::Refused`), and stops the worker when consecutive refusals reach `maxConsecutiveRefusals`. |
 
 ### 12.13 Monitoring (#378 to #385)
 
@@ -11603,6 +11654,7 @@ The Map tab of §7.5 (*Map tab*); design `docs/design/mimic-mesh.md` §4.4, §17
 | EXP-24 | **I.** `mimic.js` (read as text, UI-09 rules): the Map tab no longer shows the placeholder text; it reads `/v1/map?format=svg`, parses with `DOMParser`, copies allowlisted elements and attributes, accepts an `href` only under `/ui/` and rejects `..`, `.` (also percent-encoded), empty segments and backslashes, checks that the parsed root is an `svg` of the SVG namespace, has the text `No calls recorded`, and contains no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write` or `eval`, and no `http://` or `https://` (the SVG namespace is written in two parts; the namespace of the copied elements is the one of the parsed document). The rules are read as text: the page needs a DOM, and the repository has no browser-less DOM; EXP-25 runs them in Chromium. |
 | EXP-25 | **E.** Browser (the Chromium of UI-12), after EGR-19 on the cluster of `scripts/e2e.sh`: `/ui/map` shows a node `front` of `egr-19` and a node `users` of `disc-22`, the edge between them with its exchange count, a link on `front` to its deployment page and a link on the edge to `/ui/endpoints?deployment=egr-19%2Ffront&authority=<encoded>` (#974); no CSP violation, no request outside the port-forward. |
 | EXP-26 | **D** (review). `docs/wiki/Reading-the-API.md` describes the Map tab, its edges (totals, 5xx share), the resolution rules, the "not declared" flag and the bounds; `CHANGELOG.md` `[Unreleased]` names the tab; the security review of #468 finds every label escaped and bounded, the SVG rebuilt from an allowlist in the browser, the graph bounded, and no new permission or Kubernetes call. |
+| EXP-27 | **U/I** (#973). `GET /v1/map` accepts optional `namespace=<ns>` (DNS-1123 name) and `window=cumulative\|5m\|15m\|1h\|24h`, rejecting unknown keys, empty values, duplicates, invalid `namespace`, invalid `window`, or `format` other than `svg` with `400`. Filtering by `namespace` returns only deployment and Service nodes in `<ns>`, edges from `<ns>` to `<ns>` or `ext:`, and external nodes referenced by those edges, with recomputed layout; under UI authorization, requesting an unauthorized namespace returns `403`. Ten calls recorded 20 minutes ago do not appear in `?window=5m` (which reads `:map_buckets` and sets `data_source` to `"valkey_windowed_buckets"`), while they appear in cumulative mode (`data_source` `"valkey_reports"`). JSON includes `window`, `data_source`, `namespace`, and `freshness` (`generated_at`, `latest_push_at`, `age_seconds`, `mesh_synced`). `mimic.js` exposes namespace and window controls and a freshness/source line while keeping all `EXP-24` invariants. |
 
 ### 12.18 Production values (#438)
 
@@ -13265,6 +13317,8 @@ recommended option, by the delegation of the maintainer. The maintainer can chan
 | DCP-22 | **E** (#896, first start in `mock`). The volumes are empty, the workloads file has `front` in `mock`, and Valkey answers only 20 s after its start. `docker compose up -d` exits 0. From its first call, `front` gets `599` with `x-mimic-miss`. `users` and `provider` get no request. (#900) Then the volumes are empty again, and no item of the workloads file has the name of `front`. `docker compose up -d --wait` fails, `front` does not run, and `users` and `provider` get no request. With the correct name, `docker compose down` and then `docker compose up -d --wait` start the project. |
 | DCP-23 | **I** (#887; the local listener with real Valkey). <ul><li>For an item without the three keys, a pull carries the three headers of §7.7, each with an empty value. After the item gets the keys, the next pull carries them.</li><li>A sidecar without the names pushes a report whose request header `x-badge` holds a value, and the item has `spec.discovery.redact: [X-Badge]`. The stored report holds the exchange and does not hold the value.</li></ul> **E** (after the part `refuse` of DCP-21, with no variable on the sidecar). The IP address of PostgreSQL and the host of the WebSocket are in `spec.mock.passthrough` of the workloads file. Within 30 s and with no restart, both work. Without the key, PostgreSQL does not answer again. |
 | DCP-24 | **I** (#891; the local listener with real Valkey). The workload of a request is valid, and no item of the workloads file has it as `spec.deployment`. <ul><li>The controller writes one WARN `sidecar workload is in no item of the workloads file` with `workload`, `items` (the first 10 `spec.deployment` of the file, in name order) and `total` (their number). The answer stays `403`.</li><li>A second request with the same name writes no WARN. After a request with this name is accepted, the next refusal writes one WARN again.</li><li>The controller holds at most 64 such names. A name over this limit writes no WARN.</li></ul> |
+| DCP-25 | **E** (#1026, monitoring). The suite adds `compose.mimic-monitoring.yaml` to the example with the command of the wiki page. <ul><li>In Prometheus, `up` is `1` for the sidecar of `front` and for the controller, and there is no other target. The series of the sidecar has `deployment="front"` and `namespace="local"`.</li><li>The home page of Grafana is the dashboard "Mimic / Docker Compose". Grafana has the dashboard `mimic-compose` and the four dashboards of §7.12 "Monitoring", and no other.</li><li>After one call in `mock` that is not in the recording, the panels "Not recorded", "Failed calls", "Errors of each dependency" and "Answers of the mock" show it. When its counter is older than the range, "Not recorded" and "Failed calls" show a second call. The command of the wiki page gives its path. After calls in the two modes, each query of `mimic-compose` has a result.</li><li>The endpoints of `front` have no port `15100` and no template `/metrics`. The access log of the sidecar has no read of `/metrics`.</li><li>The published ports are `8000`, `8080` and `3000`, on `127.0.0.1`. The namespace of `front` reaches Prometheus and does not reach Grafana.</li><li>A person with no account cannot write a dashboard. `admin` with the password `admin` is refused. A request with `Host: evil.example` gets `301`.</li><li>The two containers have the limits of §7.12 "Monitoring".</li><li>After a stop of the sidecar, `up` of `front` is `0`.</li></ul> **C** (`scripts/check-pins.sh`). The two images are those of the chart. **C** (`scripts/check-dashboards.py`). Each metric and label of `mimic-compose` is in §9. |
+| DCP-26 | **E** (#1026, monitoring of an existing project). In the project of DCP-21, the suite runs the commands of the wiki page that add the monitoring to the service `api`. Prometheus reads the sidecar of `api`, and Grafana has the five dashboards. After the commands that remove the monitoring, `api` answers. No container, volume or file of the monitoring is left. |
 
 ### 12.53 MTL — Mesh identity, certificates and authority
 
@@ -13455,6 +13509,7 @@ Out of scope:
 | GW-148 | **E** (`scripts/e2e-gateway.sh`). A route on the `HTTP` listener with `scheme: https` and `statusCode: 301` gets `Accepted: True`. `curl` gets `301` and the `Location` `https://<host><path>`. |
 | GW-149 | **D** (security review by `security-auditor`, before the merge). A request cannot choose another host than its own in `Location`, cannot put a line break or a second field in the answer, and cannot make the gateway read a body as a request (GW-141, GW-145, GW-146). |
 | GW-156 | **I** (gateway, count of the refusals). 20 requests that no route matches, one request with two `Host` fields (refused by the head reader) and one with a `..` segment (refused by the edge check) count in `mimic_mesh_requests_total` with the Gateway as `service`, `route="none"`, `backend="none"`, `status_class="4xx"` and their `reason`. A `414` of a redirect counts with its route, `backend="redirect"` and `reason="invalid-request"`. A `no-backend` answer has `backend="none"`, and an `invalid-backend` answer has `backend="invalid"`. |
+| GW-157 | **U, I** (#1004). Pure per-parent `HTTPRoute` diagnostic view (`mimic_core::gateway::diagnose::diagnose_routes`, no I/O, deterministic ordering) separates Gateway API parents (`gateway_routes`) from GAMMA mesh `Service` parents (`gamma_mesh_routes`). For each Gateway `parentRef`, it reports `parent_ref`, `gateway_found`, `gateway_accepted`, candidate `listeners` (`name`, `port`, `hostname`, `allowed_routes_namespaces`, `http_route_allowed`, `effective_hostnames`, `attached`, `rejection_reason`), `accepted`, `resolved_refs`, `programmed` (`status` and distinct `reason`), and per-backend `backends` (`namespace`, `name`, `port`, `weight`, `status`: `resolved` \| `ref_not_permitted` \| `backend_not_found` \| `invalid_kind`, and `traffic`). Distinct reasons are reported: an accepted route without a cross-namespace `ReferenceGrant` reports `accepted.status: true`, `resolved_refs.reason: "RefNotPermitted"`, `programmed.reason: "RefNotPermitted"`; a hostname mismatch reports `accepted.reason: "NoMatchingListenerHostname"`, `programmed.reason: "NoMatchingListenerHostname"`; a missing backend or port reports `accepted.status: true`, `resolved_refs.reason: "BackendNotFound"`, `programmed.reason: "BackendNotFound"`; disallowed namespace/kind reports `NotAllowedByListeners`; an unknown Gateway or listener mismatch reports `NoMatchingParent`; a healthy attached route reports `programmed.reason: "Programmed"`. Read-only loopback endpoint `GET /v1/gateway/routes` accepts optional `?namespace=<dns-1123>` (`400` on invalid), enforces `MIMIC_UI_AUTHZ_POLICY` (`403` on unauthorized namespace, filters lists when omitted), and returns `200` JSON with `gateway_enabled`, `synced`, `traffic_available`, `gateway_routes`, and `gamma_mesh_routes`. |
 
 ### 12.59 AZP — Access rules between applications
 

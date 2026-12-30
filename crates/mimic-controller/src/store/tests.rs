@@ -953,6 +953,7 @@ fn shp_02_session_actions_cover_applied_duplicate_and_same_batch_upgrades() {
         push: push_with(pod, session, seq, is_final),
         _hold: Box::new(()),
         reply: tokio::sync::oneshot::channel().0,
+        at_ms: None,
     };
     let batch = vec![
         pending("pod-a", SESSION, 1, false),
