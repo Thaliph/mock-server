@@ -487,3 +487,48 @@ async fn gw_114_controller_objects_status_and_view_for_https() {
         "unexpected secret request: {all_whats:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn gw_11_two_replicas_that_do_not_agree_write_a_status_every_30_seconds_at_most() {
+    let rig = Rig::new(2, &settings(&["shop"]));
+    rig.api.put(
+        "GatewayClass",
+        class_object("mimic", mimic_core::gateway::CONTROLLER_NAME),
+    );
+    rig.api
+        .put("Gateway", gateway_object("shop", "web", "mimic", "HTTP"));
+    // Only the first replica knows the route: the number of attached routes is not the same.
+    sync_mesh(&rig);
+    rig.hubs[0].feed_routes(Event::Apply(key("shop", "r"), route_to_web("shop", "r")));
+    let run = async |seconds: u64| {
+        for _ in 0..seconds * 10 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for i in [0, 1] {
+                rig.round(i).await;
+                rig.hubs[i].publish_now();
+            }
+        }
+    };
+    let writes = || {
+        let calls = rig.api.whats();
+        calls
+            .iter()
+            .filter(|what| *what == "status Gateway shop/web")
+            .count()
+    };
+    run(5).await;
+    rig.api.clear();
+    run(300).await;
+    assert!((10..=22).contains(&writes()), "{} writes", writes());
+    let due = rig.replicas[0].pass(super::fake::NOW).await.unwrap();
+    assert!(due <= tokio::time::Instant::now() + Duration::from_secs(30));
+
+    // The replicas agree again: the last status stays.
+    rig.hubs[0].feed_routes(Event::Delete(key("shop", "r")));
+    run(31).await;
+    let gateway = rig.api.get("Gateway", "shop", "web").unwrap();
+    assert_eq!(gateway["status"]["listeners"][0]["attachedRoutes"], 0);
+    rig.api.clear();
+    run(120).await;
+    assert_eq!(writes(), 0);
+}
