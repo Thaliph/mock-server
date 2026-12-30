@@ -114,6 +114,9 @@ All notable changes to mimic are documented in this file. The format follows
   with many of them does not hold up the views of the others.
 - **Mock.** The sidecar no longer panics at the end of its grace period when a client stopped inside the head of a request,
   after 1 s of silence, with `MIMIC_MOCK_PASSTHROUGH` set. Only this connection was concerned, and it closes as the others do.
+- **Limit of the notes of the pulls.** The controller notes when each pod last pulled its recordings. In a namespace, it now
+  does this for the deployments that a `MimicWorkload` names, and for `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments at
+  most. You can raise this variable. The answers to the pods do not change.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`
   and `invalid`, as in the sidecars. **Check your alerts** if they use the old values.
