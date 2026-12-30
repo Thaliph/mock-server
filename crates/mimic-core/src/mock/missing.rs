@@ -85,7 +85,8 @@ fn template(path: &str, grpc: bool) -> String {
             }
         })
         .collect();
-    cut(render(&segs))
+    // As the controller does it: the name of a parameter can look like a secret.
+    redact_template(&render(&segs))
 }
 
 /// True for a segment that a value detector catches, or that can be an e-mail address, also in

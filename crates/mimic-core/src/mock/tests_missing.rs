@@ -162,7 +162,15 @@ fn call_of(method: &str, template: &str) -> Missing {
 #[test]
 fn mis_02_a_list_of_a_sidecar_passes_the_check_unchanged() {
     let mut table = MissingTable::default();
-    for path in ["", "/", "*", "/v1/orders/42/items/", "/pkg.Svc/Call"] {
+    for path in [
+        "",
+        "/",
+        "*",
+        "/v1/orders/42/items/",
+        "/pkg.Svc/Call",
+        "/ghp/1",
+        "/{ghp_x}",
+    ] {
         record(&mut table, path, 5);
     }
     let (_, held) = table.snapshot();
