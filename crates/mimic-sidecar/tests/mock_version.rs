@@ -343,6 +343,7 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
         tcp: Some(Ok(mimic_core::mock::TcpPolicy::Relay)),
         matching: None,
         match_headers: None,
+        discovery_until: None,
     })
     .await;
     let rep = send_http1(

@@ -1767,6 +1767,7 @@ async fn rte_87_mode_mock_mirrors_nothing() {
             tcp: None,
             matching: None,
             match_headers: None,
+            discovery_until: None,
         })
         .await;
     client.send(request).await;

@@ -403,6 +403,7 @@ async fn cbr_26_a_request_the_mock_answers_takes_no_slot_and_is_never_breaker_op
             tcp: None,
             matching: None,
             match_headers: None,
+            discovery_until: None,
         })
         .await;
     for n in 0..5 {

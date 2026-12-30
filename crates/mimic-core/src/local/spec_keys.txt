@@ -1,6 +1,8 @@
 spec.deployment
 spec.discovery
+spec.discovery.excludeDeployments
 spec.discovery.redact
+spec.discovery.until
 spec.mock
 spec.mock.asset
 spec.mock.assetImport

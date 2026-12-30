@@ -386,6 +386,7 @@ impl Rig {
                 tcp: None,
                 matching: None,
                 match_headers: None,
+                discovery_until: None,
             })
             .await;
     }
@@ -1713,6 +1714,7 @@ async fn ldt_22_isolated_mock_run_sends_zero_requests_to_canary_db_and_mirror_in
         tcp: None,
         matching: None,
         match_headers: None,
+        discovery_until: None,
     })
     .await;
     let mut marked = TcpStream::connect(in_addr).await.unwrap();
