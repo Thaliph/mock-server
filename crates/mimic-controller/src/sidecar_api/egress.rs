@@ -527,6 +527,8 @@ const MODE: HeaderName = HeaderName::from_static("mimic-mode");
 const LATENCY_FACTOR: HeaderName = HeaderName::from_static("mimic-latency-factor");
 const MOCK_TCP: HeaderName = HeaderName::from_static("mimic-mock-tcp");
 const MOCK_MATCH: HeaderName = HeaderName::from_static("mimic-mock-match");
+const MOCK_MATCH_HEADERS: HeaderName = HeaderName::from_static("mimic-mock-match-headers");
+const DISCOVERY_UNTIL: HeaderName = HeaderName::from_static("mimic-discovery-until");
 const RELAYED: HeaderName = HeaderName::from_static("mimic-relayed");
 /// The workload lists of an external sidecar and the most entries of each (spec §7.7, #887), in the
 /// order of [`crate::workloads::WorkloadCache::lists`].
@@ -536,17 +538,31 @@ const LISTS: [(&str, usize); 3] = [
     ("mimic-discovery-redact", 64),
 ];
 
-/// Adds the deployment's effective mode and match policy (spec §7.7, #607): outside the `ETag`
-/// and the projection. In mock, also the latency factor and the TCP policy (#608).
-fn with_mode(mut response: Response, mode: &Effective) -> Response {
+/// Adds the deployment's effective mode, match policy (spec §7.7, #607), and discovery deadline
+/// (#985): outside the `ETag` and the projection. In mock, also the latency factor and the TCP
+/// policy (#608).
+fn with_mode(mut response: Response, mode: &Effective, discovery_until: Option<u64>) -> Response {
     let headers = response.headers_mut();
     headers.insert(MODE, HeaderValue::from_static(mode.mode().as_str()));
     headers.insert(MOCK_MATCH, HeaderValue::from_static(mode.matching.as_str()));
+    let until = mimic_core::discovery::policy::format_discovery_until_header(discovery_until);
+    if let Ok(value) = HeaderValue::from_str(&until) {
+        headers.insert(DISCOVERY_UNTIL, value);
+    }
     if mode.mock {
         if let Ok(factor) = HeaderValue::from_str(&mode.factor_text()) {
             headers.insert(LATENCY_FACTOR, factor);
         }
         headers.insert(MOCK_TCP, HeaderValue::from_static(mode.tcp.as_str()));
+    }
+    response
+}
+
+/// Adds `Mimic-Mock-Match-Headers` (spec §7.7, #989): outside the `ETag` and the projection.
+fn with_match_headers(mut response: Response, match_headers: &[String]) -> Response {
+    let encoded = mimic_core::mock::format_match_headers_header(match_headers);
+    if let Ok(value) = HeaderValue::from_str(&encoded) {
+        response.headers_mut().insert(MOCK_MATCH_HEADERS, value);
     }
     response
 }
@@ -882,16 +898,27 @@ impl SidecarApi {
             Err(refusal) => refusal.into_response(),
         };
         match mode {
-            Some(mode) => self.with_lists(with_mode(response, &mode), &caller),
+            Some((mode, discovery_until)) => {
+                let match_headers = self
+                    .workloads
+                    .match_headers(&caller.namespace, &caller.deployment);
+                self.with_lists(
+                    with_match_headers(with_mode(response, &mode, discovery_until), &match_headers),
+                    &caller,
+                )
+            }
             // The mode does not need Valkey: without it, a sidecar that never got a `200` would
             // stay in `discovery` and make real calls (#900). It is read now, not before the
             // store: a pull can wait for Valkey while the user sets `mock`. A cache that is not
             // synced has no workload yet: its `none` would stop the mock of a running sidecar.
             None if authorized && self.workloads.is_synced() => {
-                let mode = self
+                let (mode, discovery_until) = self
                     .workloads
-                    .effective(&caller.namespace, &caller.deployment);
-                with_mode(response, &mode)
+                    .effective_with_deadline(&caller.namespace, &caller.deployment);
+                let match_headers = self
+                    .workloads
+                    .match_headers(&caller.namespace, &caller.deployment);
+                with_match_headers(with_mode(response, &mode, discovery_until), &match_headers)
             }
             None => response,
         }
@@ -929,10 +956,15 @@ impl SidecarApi {
     /// The mode a `200` or `304` carries, read when the answer is written, and noted in
     /// `:pulls`, with the checked `Mimic-Relayed` of the pull in `:relayed` and the normalised
     /// `ETag` in `:sets` (when mode is `discovery` or `mock`; cleared when `none`).
-    fn pulled(&self, caller: &Caller, headers: &HeaderMap, etag: Option<String>) -> Effective {
-        let mode = self
+    fn pulled(
+        &self,
+        caller: &Caller,
+        headers: &HeaderMap,
+        etag: Option<String>,
+    ) -> (Effective, Option<u64>) {
+        let (mode, discovery_until) = self
             .workloads
-            .effective(&caller.namespace, &caller.deployment);
+            .effective_with_deadline(&caller.namespace, &caller.deployment);
         let sets_etag = (mode.mode() != mimic_core::Mode::None)
             .then_some(etag)
             .flatten();
@@ -953,7 +985,7 @@ impl SidecarApi {
             sets_etag,
             pod_uid,
         );
-        mode
+        (mode, discovery_until)
     }
 
     /// The `Mimic-Relayed` of a pull in canonical form, when it is exactly one value that passes
@@ -1238,7 +1270,7 @@ mod tests {
                     accepts_import: false,
                 };
                 for status in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
-                    let response = with_mode(status.into_response(), &effective);
+                    let response = with_mode(status.into_response(), &effective, None);
                     assert_eq!(
                         response
                             .headers()

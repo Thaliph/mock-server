@@ -113,6 +113,9 @@ pub(crate) struct ServiceRetry {
     in_flight: Arc<AtomicUsize>,
     max_requests: AtomicU32,
     max_connections: pool::Limit,
+    max_requests_gauge: Gauge,
+    active_gauge: Gauge,
+    streaming_gauge: Gauge,
     opened: Mutex<Limiter>,
     /// The faults of the Service (spec §7.9 "Fault injection"), made once per view.
     faults: RwLock<Arc<Faults>>,
@@ -120,16 +123,50 @@ pub(crate) struct ServiceRetry {
 
 /// A slot of a Service's breaker, taken by a request and given back when dropped (the count it
 /// was taken on outlives the Service that left the view).
-pub(crate) struct Permit(Arc<AtomicUsize>);
+pub(crate) struct Permit {
+    in_flight: Arc<AtomicUsize>,
+    active_gauge: Gauge,
+    streaming_gauge: Option<Gauge>,
+}
+
+impl Permit {
+    /// Marks this slot as held past the response head while streaming an open response body.
+    pub(crate) fn mark_streaming(&mut self, retry: &ServiceRetry) {
+        if self.streaming_gauge.is_none() {
+            retry.streaming_gauge.inc();
+            self.streaming_gauge = Some(retry.streaming_gauge.clone());
+        }
+    }
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.active_gauge.dec();
+        if let Some(gauge) = self.streaming_gauge.take() {
+            gauge.dec();
+        }
     }
 }
 
 impl ServiceRetry {
+    #[cfg(test)]
     fn new(policy: &Policy) -> ServiceRetry {
+        Self::build(
+            policy,
+            (Gauge::default(), Gauge::default(), Gauge::default()),
+        )
+    }
+
+    fn new_with_metrics(policy: &Policy, service: &str, metrics: &MeshMetrics) -> ServiceRetry {
+        let gauges = metrics.breaker_service_seen(service, policy.circuit_breaker.max_requests);
+        Self::build(policy, gauges)
+    }
+
+    fn build(
+        policy: &Policy,
+        (max_requests_gauge, active_gauge, streaming_gauge): (Gauge, Gauge, Gauge),
+    ) -> ServiceRetry {
         let b = &policy.retry_budget;
         ServiceRetry {
             retries: AtomicU32::new(policy.retries),
@@ -144,6 +181,9 @@ impl ServiceRetry {
             in_flight: Arc::default(),
             max_requests: AtomicU32::new(policy.circuit_breaker.max_requests),
             max_connections: Arc::new(AtomicU32::new(policy.circuit_breaker.max_connections)),
+            max_requests_gauge,
+            active_gauge,
+            streaming_gauge,
             opened: Mutex::new(Limiter::default()),
             faults: RwLock::new(Arc::new(Faults::new(&policy.faults))),
         }
@@ -157,6 +197,8 @@ impl ServiceRetry {
             Arc::new(Faults::new(&policy.faults));
         self.max_requests
             .store(policy.circuit_breaker.max_requests, Ordering::Release);
+        self.max_requests_gauge
+            .set(i64::from(policy.circuit_breaker.max_requests));
         self.max_connections
             .store(policy.circuit_breaker.max_connections, Ordering::Release);
         let b = &policy.retry_budget;
@@ -164,10 +206,14 @@ impl ServiceRetry {
         if held.0 == b.window_seconds {
             held.1.set_rates(b.percent, b.min_per_second);
         } else {
-            *held = ServiceRetry::new(policy)
-                .budget
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner);
+            *held = (
+                b.window_seconds,
+                Budget::new(
+                    b.percent,
+                    b.min_per_second,
+                    Duration::from_secs(u64::from(b.window_seconds)),
+                ),
+            );
         }
     }
 
@@ -206,7 +252,14 @@ impl ServiceRetry {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < max).then_some(n + 1)
             })
-            .map(|_| Permit(self.in_flight.clone()))
+            .map(|_| {
+                self.active_gauge.inc();
+                Permit {
+                    in_flight: self.in_flight.clone(),
+                    active_gauge: self.active_gauge.clone(),
+                    streaming_gauge: None,
+                }
+            })
     }
 
     /// A request: the first try of one, or an L4 connection.
@@ -381,10 +434,11 @@ impl Backend {
         old.into_keys().collect()
     }
 
-    /// The restorations of a view or a sweep: the gauge and one line each.
+    /// The restorations of a view or a sweep: the gauge, counter and one line each.
     fn restored(&self, restored: &[Restoration], ejected: usize, metrics: &MeshMetrics) {
         metrics.ejected_endpoints(&self.label, ejected);
         for r in restored {
+            metrics.restoration(&self.label, r.cause.label());
             tracing::info!(
                 service = &*self.service,
                 backend = &*self.label,
@@ -459,8 +513,10 @@ impl Backend {
         })
     }
 
-    /// A request was answered `breaker-open`: logged at most once per second per Service.
+    /// A request was answered `breaker-open`: counted always, logged at most once per second per
+    /// Service.
     pub(crate) fn opened(&self, router: &Router, cause: &'static str, in_flight: usize) {
+        router.metrics.breaker_refusal(&self.label, cause);
         let now = router.started.elapsed();
         let Some(suppressed) = lock(&self.retry.opened).refused(now) else {
             return;
@@ -893,9 +949,17 @@ impl Router {
         let mut live = HashSet::new();
         let mut held = std::mem::take(&mut *lock(&self.services));
         for (key, service) in services {
-            let retry = held
-                .remove(key)
-                .unwrap_or_else(|| Arc::new(ServiceRetry::new(&service.policy)));
+            let retry = match held.remove(key) {
+                Some(retry) => {
+                    self.metrics.breaker_service_active(key);
+                    retry
+                }
+                None => Arc::new(ServiceRetry::new_with_metrics(
+                    &service.policy,
+                    key,
+                    &self.metrics,
+                )),
+            };
             retry.configure(&service.policy);
             lock(&self.services).insert(key.clone(), retry.clone());
             let window =
@@ -954,6 +1018,8 @@ impl Router {
         drop(backends);
         let names: BTreeSet<&str> = route_names.into_iter().collect();
         self.metrics.routes_in_view(&names, now);
+        let live_services: BTreeSet<&str> = services.keys().map(String::as_str).collect();
+        self.metrics.services_in_view(&live_services, now);
         self.pools.retain(&live);
         self.mirror_pools.retain(&live);
     }

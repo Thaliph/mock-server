@@ -668,6 +668,56 @@ async fn ctl_16_a_413_resends_the_same_sequence_without_samples() {
 }
 
 #[tokio::test]
+async fn dsc_25_413_resend_counts_stripped_samples_per_direction() {
+    let _logs = capture_logs();
+    let rig = Rig::new(
+        vec![Reply::Status(413)],
+        INTERVAL,
+        DiscoveryConfig::default(),
+    )
+    .await;
+    let (_stop, _task) = rig.start();
+    rig.call("users", 1).await;
+    rig.outbound_call(1).await;
+    wait(|| rig.api.count() >= 2).await;
+    let (inbound_samples, outbound_samples) = {
+        let seen = rig.api.seen.lock().unwrap();
+        assert_eq!(seen[1].report().sample_bytes(), 0);
+        assert_eq!(seen[1].status, 200);
+        let first = seen[0].report();
+        let inbound = first
+            .endpoints()
+            .into_iter()
+            .filter(|e| e.direction == mimic_core::discovery::report::Direction::Inbound)
+            .map(|e| e.stats.samples().len() as i64)
+            .sum::<i64>();
+        let outbound = first
+            .endpoints()
+            .into_iter()
+            .filter(|e| e.direction == mimic_core::discovery::report::Direction::Outbound)
+            .map(|e| e.stats.samples().len() as i64)
+            .sum::<i64>();
+        (inbound, outbound)
+    };
+    assert!(inbound_samples > 0);
+    assert!(outbound_samples > 0);
+    assert_eq!(
+        metric(
+            &rig,
+            "mimic_discovery_samples_total{direction=\"inbound\",result=\"stripped\"}"
+        ),
+        inbound_samples
+    );
+    assert_eq!(
+        metric(
+            &rig,
+            "mimic_discovery_samples_total{direction=\"outbound\",result=\"stripped\"}"
+        ),
+        outbound_samples
+    );
+}
+
+#[tokio::test]
 async fn ctl_16_a_400_drops_the_report_and_the_next_sequence_follows() {
     let logs = capture_logs();
     let rig = Rig::new(

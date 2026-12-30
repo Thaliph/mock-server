@@ -581,7 +581,11 @@ impl Shipper {
                 // Not applied: the same sequence again, without the samples.
                 self.parts.metrics.push("too_large");
                 if let Some(pending) = &mut self.pending {
-                    pending.report.drop_samples();
+                    for (direction, count) in pending.report.drop_samples_counted() {
+                        self.parts
+                            .metrics
+                            .samples_by(direction.as_str(), "stripped", count);
+                    }
                     pending.stripped = true;
                 }
                 self.release(false);

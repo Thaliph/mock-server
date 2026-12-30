@@ -1,11 +1,14 @@
 spec.deployment
 spec.discovery
+spec.discovery.excludeDeployments
 spec.discovery.redact
+spec.discovery.until
 spec.mock
 spec.mock.asset
 spec.mock.assetImport
 spec.mock.latencyFactor
 spec.mock.match
+spec.mock.matchHeaders
 spec.mock.passthrough
 spec.mock.tcp
 spec.mode
