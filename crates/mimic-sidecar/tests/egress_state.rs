@@ -127,6 +127,11 @@ async fn fake_api(script: Vec<Reply>, fallback: Reply) -> FakeApi {
                 let service = service_fn(move |req: Request<Incoming>| {
                     let (script, seen, fallback) = (script.clone(), seen.clone(), fallback.clone());
                     async move {
+                        // The list of the missing calls (spec §7.2) is not a pull.
+                        if req.uri().path().ends_with("/missing") {
+                            let none = Full::new(Bytes::new()).map_err(|e| match e {}).boxed();
+                            return Ok(Response::builder().status(404).body(none).unwrap());
+                        }
                         let inm = req
                             .headers()
                             .get(hyper::header::IF_NONE_MATCH)
