@@ -13,6 +13,11 @@ All notable changes to mimic are documented in this file. The format follows
   (up to 16 non-secret ASCII header names, delivered in `Mimic-Mock-Match-Headers` without pod restart). Allowlisted
   headers are kept in outbound request samples and compared as `request.header/<lower-name>` while built-in secret
   names, `spec.discovery.redact` names, value detectors and URL redaction remain enforced.
+- **Per-caller circuit breaker saturation and outlier recovery metrics (#1005).** Sidecars now expose
+  `mimic_mesh_breaker_max_requests{service}`, `mimic_mesh_breaker_active_slots{service}`,
+  `mimic_mesh_breaker_streaming_slots{service}`, `mimic_mesh_breaker_refusals_total{backend,cause}`, and
+  `mimic_mesh_outlier_restorations_total{backend,cause}` so local caller saturation, long-lived streaming slots,
+  `breaker-open` refusal causes, and outlier recoveries remain visible per caller pod with 5-minute view-leave eviction.
 - **Identity of a load test run (#991).** Each run has a run id, the first 12 hex digits of its uid. The generator metrics
   (label `run`), the dashboard, the page and the read API use it, so two runs with one name stay apart. The controller also
   gives the final results of the last runs as metrics, so a run that is shorter than the scrape interval is in the dashboard.
