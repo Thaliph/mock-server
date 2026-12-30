@@ -1548,6 +1548,16 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   the latency factor is the
   `spec.mock.latencyFactor` of the first `mock` one in name order; `spec.mock.passthrough` is
   the sorted, deduplicated union over all of them (cut to its first 256, as `spec.tls.exclude`).
+  (#985) A `MimicWorkload` with `spec.deployment: "*"` defines a time-bounded *namespace discovery
+  policy* for Deployments in the same namespace that have no concrete `MimicWorkload`. `spec.mode:
+  mock` is forbidden on `spec.deployment: "*"` (rejected by the CRD and ignored by the controller
+  and core). `spec.mode: discovery` on `spec.deployment: "*"` requires `spec.discovery.until` (a
+  UTC RFC 3339 timestamp). `spec.discovery.excludeDeployments` (up to 256 DNS-1123 Deployment
+  names) excludes named Deployments from the namespace default, and an exclusion wins across
+  multiple `"*"` policies. Any concrete `MimicWorkload` naming a Deployment overrides the
+  namespace default for that Deployment (whether its mode is `none`, `discovery`, or `mock`). A
+  concrete `MimicWorkload` in `discovery` may also set `spec.discovery.until`. When `now >= until`,
+  the effective mode reverts to `none`.
   (#608) The effective TCP policy is `refuse` when at least one of them has `spec.mock.tcp:
   refuse`, whatever its `spec.mode`. Else it is `relay`. `refuse` wins for the same reason as
   mock.
@@ -3228,6 +3238,13 @@ held, measured and summarised, never used to answer a request.
     the sidecar holds the policy before a view (§7.9) switches it to mock. The policy is not
     part of the `ETag` nor of the cached projection. No other answer carries the header, except the
     refusals of #900 above.
+  - (#985) every `200`, `304` and authorized `500`, `503` or `507` refusal (#900) also carries
+    `Mimic-Discovery-Until`: decimal Unix epoch seconds (`u64 > 0`) when the effective `discovery`
+    mode is time-bounded, or an empty value when unbounded or not in `discovery`. Refusals `400`,
+    `401`, `403`, `405` and `429` carry no `Mimic-Discovery-Until`. When the webhook injects a pod
+    in time-bounded `discovery`, it sets `MIMIC_DISCOVERY_UNTIL` to the same epoch seconds. The
+    sidecar persists the deadline in its state file and switches `discovery` to `none`
+    (`source: expiry`) as soon as `now >= until`, even if the controller is disconnected.
   - (#887) every `200` and `304` of the VM listener (§7.11) and of the local listener (§7.12) also
     carries the *workload lists*. These are the three lists that the webhook gives to a pod in
     variables:
@@ -11226,6 +11243,7 @@ with a fake original destination (as in F2) and read `GET /discovery` from loopb
 | DSC-22 | **E.** On kind, a 2-replica Deployment in an `enabled` namespace behind a Service gets calls to `/users/<id>` (ids, a canary bearer token, JSON bodies); through `kubectl port-forward` each pod's `/discovery` shows `GET /users/{users_id}` with its response schema and samples, and no canary; a `404` storm on random root paths creates no endpoint. (Amended by CTL-20: from F5 a pod's `/discovery` holds only what it has not shipped yet, so the endpoint, schema and sample checks read the merged report; `/discovery` is still checked for canaries.) |
 | DSC-23 | **C.** A `cargo-fuzz` target feeds arbitrary request and response heads and bodies to the recorder (parse, decode-free inference, redaction, merge); CI runs it 60 s on PRs touching `crates/mimic-core/src/discovery/` and 10 min weekly, like PRX-28 (same `ci-ok` path-filter rule). |
 | DSC-24 | **I** (webhook, then sidecar binary; #890). <ul><li>Two `MimicWorkload`s of one deployment have 64 names and one other name. The pod gets the 65 names in `MIMIC_DISCOVERY_REDACT_NAMES`, and the sidecar becomes ready with them.</li><li>A union of 1025 names: the webhook gives the first 1024 in sorted order. `WorkloadCache::redact`, which the controller uses to redact a push again, still gives the 1025 names.</li><li>The sidecar becomes ready with 1024 names of 64 characters.</li></ul> |
+| DSC-26 | **U/I** (#985). <ul><li>`spec.deployment: "*"` defines a time-bounded namespace discovery default policy. `spec.mode: mock` is forbidden on `"*"` (rejected by the CRD and ignored by the controller and core). `spec.mode: discovery` on `"*"` requires `spec.discovery.until` (a UTC RFC 3339 timestamp).</li><li>A concrete `MimicWorkload` (`none`, `discovery`, or `mock`) and `spec.discovery.excludeDeployments` always override the namespace default. Across multiple `"*"` policies, exclusions win, and active discovery uses the earliest non-expired `until` deadline.</li><li>The controller sends `Mimic-Discovery-Until` (decimal Unix epoch seconds or empty) on every `200`, `304`, and authorized `500`/`503`/`507` egress response, and omits it on `400`/`401`/`403`/`405`/`429`. The webhook sets `MIMIC_DISCOVERY_UNTIL` for injected pods in time-bounded discovery.</li><li>The sidecar persists the deadline in its state file and switches `discovery` to `none` (`source: expiry`) when `now >= until`, even if the controller is disconnected.</li></ul> |
 
 ### 12.6 F5 — Controller collects and merges endpoints
 

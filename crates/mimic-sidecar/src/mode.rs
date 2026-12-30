@@ -817,3 +817,59 @@ fn write_state(path: &Path, mode: Mode, factor: u32, tcp: TcpPolicy) -> Result<(
     std::fs::write(&temporary, text).map_err(|e| error("write", e))?;
     std::fs::rename(&temporary, path).map_err(|e| error("rename", e))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dsc_26_sidecar_auto_expires_discovery_without_controller_and_persists_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_file = dir.path().join("state").join("mode");
+        let config = ModeConfig {
+            mode: Mode::Discovery,
+            state_file: state_file.clone(),
+            ..ModeConfig::default()
+        };
+        let mut metrics = Metrics::default();
+        let state = ModeState::start(&config, &mut metrics).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_secs();
+        let deadline = now + 3600;
+
+        state
+            .observe(Announced {
+                mode: Ok(Mode::Discovery),
+                factor: None,
+                tcp: None,
+                matching: None,
+                discovery_until: Some(Ok(Some(deadline))),
+            })
+            .await;
+        assert_eq!(state.mode(), Mode::Discovery);
+        assert_eq!(state.discovery_until(), Some(deadline));
+
+        let saved = std::fs::read_to_string(&state_file).expect("state file saved");
+        assert!(saved.contains(&deadline.to_string()), "state file: {saved}");
+
+        // Restarting from the persisted state file preserves the deadline before expiry.
+        let mut metrics_after = Metrics::default();
+        let restarted = ModeState::start(&config, &mut metrics_after).await;
+        assert_eq!(restarted.mode(), Mode::Discovery);
+        assert_eq!(restarted.discovery_until(), Some(deadline));
+
+        // Without any controller message, reaching the deadline flips discovery -> none.
+        state.expire_if_due(deadline);
+        assert_eq!(state.mode(), Mode::None);
+        assert_eq!(state.discovery_until(), None);
+        assert!(!state.recording().load(Ordering::Acquire));
+
+        restarted.expire_if_due(deadline);
+        assert_eq!(restarted.mode(), Mode::None);
+        assert_eq!(restarted.discovery_until(), None);
+        assert!(!restarted.recording().load(Ordering::Acquire));
+    }
+}
+

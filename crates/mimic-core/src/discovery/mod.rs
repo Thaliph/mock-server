@@ -44,6 +44,8 @@ mod tests_outbound_view;
 #[cfg(test)]
 mod tests_plh;
 #[cfg(test)]
+mod tests_policy;
+#[cfg(test)]
 mod tests_pul;
 #[cfg(test)]
 mod tests_push_v2;
