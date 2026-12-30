@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mimic_core::Mode;
+use mimic_core::discovery::policy::{parse_discovery_until_epoch, parse_discovery_until_header};
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::mock::{
     DEFAULT_FACTOR, MatchPolicy, TcpPolicy, factor_number, parse_factor, parse_factor_header,
@@ -31,6 +32,7 @@ const FACTOR_VAR: &str = "MIMIC_MOCK_LATENCY_FACTOR";
 const PASSTHROUGH_VAR: &str = "MIMIC_MOCK_PASSTHROUGH";
 const MAX_PENDING_VAR: &str = "MIMIC_MOCK_MAX_PENDING";
 const TCP_VAR: &str = "MIMIC_MOCK_TCP";
+const DISCOVERY_UNTIL_VAR: &str = "MIMIC_DISCOVERY_UNTIL";
 const MAX_PENDING_RANGE: std::ops::RangeInclusive<usize> = 1..=65_536;
 /// Mocked requests pending at once unless `MIMIC_MOCK_MAX_PENDING` says otherwise.
 pub const DEFAULT_MAX_PENDING: usize = 1024;
@@ -63,6 +65,8 @@ pub struct ModeConfig {
     pub max_pending: usize,
     /// The TCP policy until a pull says otherwise (spec §8 "Opaque TCP in mock", #608).
     pub tcp: TcpPolicy,
+    /// Optional UTC discovery deadline (Unix epoch seconds) from `MIMIC_DISCOVERY_UNTIL` (#985).
+    pub discovery_until: Option<u64>,
     /// `<MIMIC_TRUST_DIR>/state/mode`.
     pub state_file: PathBuf,
 }
@@ -107,6 +111,16 @@ impl ModeConfig {
                 .parse()
                 .map_err(|reason| ConfigError::invalid(TCP_VAR, value, reason))?,
         };
+        let discovery_until = match env.optional(DISCOVERY_UNTIL_VAR) {
+            None => None,
+            Some(value) => Some(parse_discovery_until_epoch(value).ok_or_else(|| {
+                ConfigError::invalid(
+                    DISCOVERY_UNTIL_VAR,
+                    value,
+                    "expected positive Unix epoch seconds",
+                )
+            })?),
+        };
         Ok(ModeConfig {
             mode,
             mode_unset: given.is_none(),
@@ -117,6 +131,7 @@ impl ModeConfig {
             external: false,
             max_pending,
             tcp,
+            discovery_until,
             state_file: trust_dir.join("state").join("mode"),
         })
     }
@@ -134,6 +149,7 @@ impl Default for ModeConfig {
             external: false,
             max_pending: DEFAULT_MAX_PENDING,
             tcp: TcpPolicy::Relay,
+            discovery_until: None,
             state_file: PathBuf::new(),
         }
     }
@@ -150,11 +166,14 @@ pub struct Announced {
     pub tcp: Option<Result<TcpPolicy, String>>,
     /// `Mimic-Mock-Match` (#607): `None` when absent, `Err` with the value (cut) when invalid.
     pub matching: Option<Result<MatchPolicy, String>>,
+    /// `Mimic-Discovery-Until` (#985): `None` when absent, `Some(Ok(Some(ts)))` when bounded,
+    /// `Some(Ok(None))` when empty (unbounded or not discovery), `Some(Err(raw))` when invalid.
+    pub discovery_until: Option<Result<Option<u64>, String>>,
 }
 
 impl Announced {
-    /// Reads `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp` and `Mimic-Mock-Match` of an
-    /// answer.
+    /// Reads `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp`, `Mimic-Mock-Match`, and
+    /// `Mimic-Discovery-Until` of an answer.
     pub fn from_headers(headers: &reqwest::header::HeaderMap) -> Announced {
         let values = |name: &str| -> Vec<&str> {
             headers
@@ -167,6 +186,7 @@ impl Announced {
         let mode = parse_mode_header(&modes).ok_or_else(|| cut(&modes.join(",")));
         let tcp = values("mimic-mock-tcp");
         let matching = values("mimic-mock-match");
+        let until = values("mimic-discovery-until");
         Announced {
             mode,
             factor: parse_factor_header(&values("mimic-latency-factor")),
@@ -174,6 +194,8 @@ impl Announced {
                 .then(|| parse_tcp_header(&tcp).ok_or_else(|| cut(&tcp.join(",")))),
             matching: (!matching.is_empty())
                 .then(|| parse_match_header(&matching).ok_or_else(|| cut(&matching.join(",")))),
+            discovery_until: (!until.is_empty())
+                .then(|| parse_discovery_until_header(&until).ok_or_else(|| cut(&until.join(",")))),
         }
     }
 }
@@ -193,6 +215,12 @@ fn cut(value: &str) -> String {
     value[..end].to_string()
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Where the current mode comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -201,6 +229,7 @@ enum Source {
     Env,
     State,
     Pull,
+    Expiry,
 }
 
 impl Source {
@@ -210,6 +239,7 @@ impl Source {
             Source::Env => "env",
             Source::State => "state",
             Source::Pull => "pull",
+            Source::Expiry => "expiry",
         }
     }
 }
@@ -257,12 +287,15 @@ struct Current {
     factor: u32,
     tcp: TcpPolicy,
     matching: MatchPolicy,
+    discovery_until: Option<u64>,
     /// Answers without a valid mode are under way: their warning is written.
     unknown: bool,
     /// Answers in mock with an invalid `Mimic-Mock-Tcp` are under way: their warning is written.
     tcp_unknown: bool,
     /// Answers with an invalid `Mimic-Mock-Match` are under way: their warning is written.
     match_unknown: bool,
+    /// Answers with an invalid `Mimic-Discovery-Until` are under way: their warning is written.
+    until_unknown: bool,
     /// The last write of the state file failed: its warning is written.
     unsaved: bool,
     lists: Lists,
@@ -294,8 +327,16 @@ struct Inner {
     known: tokio::sync::watch::Sender<bool>,
     /// Set when a view changed the mode: the pull client pulls at once (spec §7.9, #608).
     pull_now: tokio::sync::Notify,
+    /// Wakes the background discovery-expiry task when `discovery_until` changes or `Inner` drops (#985).
+    expiry_wake: Arc<tokio::sync::Notify>,
     /// What is logged of opaque TCP in mock (#608).
     tcp_log: TcpLog,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.expiry_wake.notify_one();
+    }
 }
 
 /// The mode and latency factor of the sidecar, shared between the pull client and its readers.
@@ -317,15 +358,20 @@ impl ModeState {
         } else {
             (Mode::Mock, TcpPolicy::Refuse)
         };
+        let discovery_until = (mode == Mode::Discovery)
+            .then_some(config.discovery_until)
+            .flatten();
         ModeState(Arc::new(Inner {
             current: Mutex::new(Current {
                 mode,
                 factor: config.factor,
                 tcp,
                 matching: MatchPolicy::Strict,
+                discovery_until,
                 unknown: false,
                 tcp_unknown: false,
                 match_unknown: false,
+                until_unknown: false,
                 unsaved: false,
                 lists: Lists::default(),
                 held: Default::default(),
@@ -341,6 +387,7 @@ impl ModeState {
             watch: tokio::sync::watch::Sender::new((mode, tcp)),
             known: tokio::sync::watch::Sender::new(known),
             pull_now: tokio::sync::Notify::new(),
+            expiry_wake: Arc::new(tokio::sync::Notify::new()),
             tcp_log: TcpLog::default(),
         }))
     }
@@ -389,11 +436,14 @@ impl ModeState {
                 .await
                 .unwrap_or_else(|_| Err("read task failed".to_string()));
             match read {
-                Ok(Some((mode, factor, tcp))) => {
+                Ok(Some((mode, factor, tcp, discovery_until))) => {
                     let mut current = state.current();
                     (current.mode, current.factor) = (mode, factor);
                     // A file written before #608 has no policy: `MIMIC_MOCK_TCP` gives it.
                     current.tcp = tcp.unwrap_or(config.tcp);
+                    current.discovery_until = (mode == Mode::Discovery)
+                        .then_some(discovery_until)
+                        .flatten();
                     state.0.known.send_replace(true);
                     source = Source::State;
                 }
@@ -403,13 +453,74 @@ impl ModeState {
                 }
             }
         }
+        let expired = {
+            let mut current = state.current();
+            if current.mode == Mode::Discovery
+                && current
+                    .discovery_until
+                    .is_some_and(|until| now_secs() >= until)
+            {
+                current.mode = Mode::None;
+                current.discovery_until = None;
+                true
+            } else {
+                false
+            }
+        };
+        if expired {
+            source = Source::Expiry;
+            let (mode, factor) = state.get();
+            state.save(mode, factor, state.tcp(), None).await;
+        }
         let (mode, factor) = state.get();
         let tcp = state.tcp();
         let matching = state.matching();
         state.0.watch.send_replace((mode, tcp));
         state.publish(mode, factor);
         changed(mode, None, factor, tcp, matching, source);
+        state.spawn_expiry_task();
         state
+    }
+
+    fn spawn_expiry_task(&self) {
+        let weak = Arc::downgrade(&self.0);
+        let wake = self.0.expiry_wake.clone();
+        tokio::spawn(async move {
+            loop {
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let until = {
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    let state = ModeState(inner);
+                    let until = state.discovery_until();
+                    if let Some(deadline) = until {
+                        let now = now_secs();
+                        if now >= deadline {
+                            state.expire_if_due(now);
+                            continue;
+                        }
+                    }
+                    until
+                };
+                match until {
+                    Some(deadline) => {
+                        let now = now_secs();
+                        let wait_secs = deadline.saturating_sub(now).min(86_400);
+                        if wait_secs == 0 {
+                            continue;
+                        }
+                        tokio::select! {
+                            () = notified => {}
+                            () = tokio::time::sleep(std::time::Duration::from_secs(wait_secs)) => {}
+                        }
+                    }
+                    None => notified.await,
+                }
+            }
+        });
     }
 
     /// Shows `mode` and `factor` in the gauges and to discovery.
@@ -554,6 +665,54 @@ impl ModeState {
         self.current().matching
     }
 
+    /// The UTC discovery deadline (Unix epoch seconds), if discovery is time-bounded (#985).
+    pub fn discovery_until(&self) -> Option<u64> {
+        let current = self.current();
+        (current.mode == Mode::Discovery)
+            .then_some(current.discovery_until)
+            .flatten()
+    }
+
+    /// Switches `discovery` to `none` (`source: expiry`) when `now >= discovery_until` (#985).
+    /// Returns `true` if a transition happened.
+    pub fn expire_if_due(&self, now: u64) -> bool {
+        let (factor, tcp, matching) = {
+            let mut current = self.current();
+            if current.mode != Mode::Discovery
+                || !current.discovery_until.is_some_and(|until| now >= until)
+            {
+                return false;
+            }
+            current.mode = Mode::None;
+            current.discovery_until = None;
+            (current.factor, current.tcp, current.matching)
+        };
+        self.0.epoch.fetch_add(1, Ordering::AcqRel);
+        self.0.watch.send_replace((Mode::None, tcp));
+        self.publish(Mode::None, factor);
+        self.0
+            .switches
+            .get_or_create(&ToLabel {
+                to: Mode::None.as_str(),
+            })
+            .inc();
+        changed(
+            Mode::None,
+            Some(Mode::Discovery),
+            factor,
+            tcp,
+            matching,
+            Source::Expiry,
+        );
+        if !self.0.state_file.as_os_str().is_empty() {
+            let state = self.clone();
+            tokio::spawn(async move {
+                state.save(Mode::None, factor, tcp, None).await;
+            });
+        }
+        true
+    }
+
     /// The workload lists held (spec §7.11, #887).
     pub fn lists(&self) -> Lists {
         self.current().lists.clone()
@@ -639,10 +798,16 @@ impl ModeState {
                 return;
             }
         };
-        let (previous, previous_factor, previous_tcp, previous_matching) = {
+        let (previous, previous_factor, previous_tcp, previous_matching, previous_until) = {
             let mut current = self.current();
             current.unknown = false;
-            (current.mode, current.factor, current.tcp, current.matching)
+            (
+                current.mode,
+                current.factor,
+                current.tcp,
+                current.matching,
+                current.discovery_until,
+            )
         };
         let known = self.known();
         // The policy of a sidecar that did not know its mode is not one to keep.
@@ -689,26 +854,65 @@ impl ModeState {
                 previous_matching
             }
         };
+        let discovery_until = match announced.discovery_until {
+            Some(Ok(until)) => {
+                self.current().until_unknown = false;
+                (mode == Mode::Discovery).then_some(until).flatten()
+            }
+            Some(Err(value)) => {
+                let mut current = self.current();
+                if !std::mem::replace(&mut current.until_unknown, true) {
+                    drop(current);
+                    tracing::warn!(target: "mock", value, "discovery until unknown");
+                }
+                (mode == Mode::Discovery)
+                    .then_some(previous_until)
+                    .flatten()
+            }
+            None => {
+                self.current().until_unknown = false;
+                (mode == Mode::Discovery)
+                    .then_some(previous_until)
+                    .flatten()
+            }
+        };
         // The first answer is saved also when it changes no value: the next start then knows the mode.
         if known
-            && (mode, factor, tcp, matching)
-                == (previous, previous_factor, previous_tcp, previous_matching)
+            && (mode, factor, tcp, matching, discovery_until)
+                == (
+                    previous,
+                    previous_factor,
+                    previous_tcp,
+                    previous_matching,
+                    previous_until,
+                )
         {
             return;
         }
         // Saved before it is applied, so that a restart never resumes an older mode. The state
         // file does not hold the match policy (#607).
-        if !known || (mode, factor, tcp) != (previous, previous_factor, previous_tcp) {
-            self.save(mode, factor, tcp).await;
+        if !known
+            || (mode, factor, tcp, discovery_until)
+                != (previous, previous_factor, previous_tcp, previous_until)
+        {
+            self.save(mode, factor, tcp, discovery_until).await;
         }
         {
             let mut current = self.current();
-            (current.mode, current.factor, current.tcp, current.matching) =
-                (mode, factor, tcp, matching);
+            (
+                current.mode,
+                current.factor,
+                current.tcp,
+                current.matching,
+                current.discovery_until,
+            ) = (mode, factor, tcp, matching, discovery_until);
             // The first known mode also starts a period: the misses before it do not use its log limit.
             if !known || mode != previous {
                 self.0.epoch.fetch_add(1, Ordering::AcqRel);
             }
+        }
+        if discovery_until != previous_until {
+            self.0.expiry_wake.notify_one();
         }
         if (mode, tcp) != (previous, previous_tcp) {
             self.0.watch.send_replace((mode, tcp));
@@ -731,12 +935,14 @@ impl ModeState {
 
     /// Writes the state file through a temporary file and a rename. A failure is one warning
     /// per streak and changes nothing else.
-    async fn save(&self, mode: Mode, factor: u32, tcp: TcpPolicy) {
+    async fn save(&self, mode: Mode, factor: u32, tcp: TcpPolicy, discovery_until: Option<u64>) {
         let path = self.0.state_file.clone();
-        let failure = tokio::task::spawn_blocking(move || write_state(&path, mode, factor, tcp))
-            .await
-            .unwrap_or_else(|_| Err("write task failed".to_string()))
-            .err();
+        let failure = tokio::task::spawn_blocking(move || {
+            write_state(&path, mode, factor, tcp, discovery_until)
+        })
+        .await
+        .unwrap_or_else(|_| Err("write task failed".to_string()))
+        .err();
         let mut current = self.current();
         match failure {
             None => current.unsaved = false,
@@ -770,9 +976,11 @@ fn changed(
     );
 }
 
-/// The saved mode, factor and policy (absent from a file written before #608), `None` without
-/// a file.
-fn read_state(path: &Path) -> Result<Option<(Mode, u32, Option<TcpPolicy>)>, String> {
+type SavedState = (Mode, u32, Option<TcpPolicy>, Option<u64>);
+
+/// The saved mode, factor, policy (absent from a file written before #608), and optional discovery
+/// deadline (#985); `None` without a file.
+fn read_state(path: &Path) -> Result<Option<SavedState>, String> {
     let Some(text) = crate::files::read_regular(path, MAX_STATE_BYTES)? else {
         return Ok(None);
     };
@@ -796,10 +1004,24 @@ fn read_state(path: &Path) -> Result<Option<(Mode, u32, Option<TcpPolicy>)>, Str
                 .ok_or("invalid tcp")?,
         ),
     };
-    Ok(Some((mode, factor, tcp)))
+    let discovery_until = match value.get("discovery_until") {
+        None => None,
+        Some(raw) => Some(
+            raw.as_u64()
+                .filter(|&ts| ts > 0)
+                .ok_or("invalid discovery_until")?,
+        ),
+    };
+    Ok(Some((mode, factor, tcp, discovery_until)))
 }
 
-fn write_state(path: &Path, mode: Mode, factor: u32, tcp: TcpPolicy) -> Result<(), String> {
+fn write_state(
+    path: &Path,
+    mode: Mode,
+    factor: u32,
+    tcp: TcpPolicy,
+    discovery_until: Option<u64>,
+) -> Result<(), String> {
     let error = |what: &str, e: std::io::Error| format!("{what}: {}", e.kind());
     let dir = path.parent().ok_or("no directory")?;
     std::fs::create_dir_all(dir).map_err(|e| error("create directory", e))?;
@@ -811,6 +1033,11 @@ fn write_state(path: &Path, mode: Mode, factor: u32, tcp: TcpPolicy) -> Result<(
     // takes `MIMIC_MOCK_TCP`, which can only make a restart refuse, never relay (#608).
     if tcp == TcpPolicy::Refuse {
         state["tcp"] = serde_json::Value::from(tcp.as_str());
+    }
+    if mode == Mode::Discovery
+        && let Some(until) = discovery_until
+    {
+        state["discovery_until"] = serde_json::Value::from(until);
     }
     let text = state.to_string();
     let temporary = dir.join("mode.tmp");
@@ -831,7 +1058,7 @@ mod tests {
             state_file: state_file.clone(),
             ..ModeConfig::default()
         };
-        let mut metrics = Metrics::default();
+        let mut metrics = Metrics::new("sidecar", "0");
         let state = ModeState::start(&config, &mut metrics).await;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -855,7 +1082,7 @@ mod tests {
         assert!(saved.contains(&deadline.to_string()), "state file: {saved}");
 
         // Restarting from the persisted state file preserves the deadline before expiry.
-        let mut metrics_after = Metrics::default();
+        let mut metrics_after = Metrics::new("sidecar", "0");
         let restarted = ModeState::start(&config, &mut metrics_after).await;
         assert_eq!(restarted.mode(), Mode::Discovery);
         assert_eq!(restarted.discovery_until(), Some(deadline));
@@ -872,4 +1099,3 @@ mod tests {
         assert!(!restarted.recording().load(Ordering::Acquire));
     }
 }
-

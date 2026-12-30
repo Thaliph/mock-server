@@ -9,6 +9,7 @@ pub mod openapi;
 mod openapi_parts;
 pub mod overlay;
 pub mod placeholder;
+pub mod policy;
 pub mod redact;
 pub mod report;
 pub mod sample;

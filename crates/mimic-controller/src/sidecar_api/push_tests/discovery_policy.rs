@@ -91,7 +91,7 @@ async fn dsc_26_namespace_discovery_policy_egress_headers_overrides_exclusions_a
     s.api.workloads.remove(&s.ns, "api-mock");
 
     // 4. Unauthorized refusal (401) carries no `Mimic-Discovery-Until`.
-    let unauth = request(&s, "api", Some("bad-token"), None, None).await;
+    let unauth = request(&s.router, Method::GET, Some("bad-token"), "api", "", None).await;
     assert_eq!(unauth.status, 401);
     assert_eq!(unauth.header("mimic-discovery-until"), None);
 

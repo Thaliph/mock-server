@@ -118,6 +118,26 @@ must be restarted once so the webhook injects the sidecar:
 kubectl -n demo rollout restart deploy/users deploy/front
 ```
 
+To turn on discovery for a whole namespace without creating one `MimicWorkload` per Deployment, create
+one resource with `spec.deployment: "*"` and a UTC RFC 3339 deadline in `spec.discovery.until`:
+
+```yaml
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: namespace-discovery, namespace: demo}
+spec:
+  deployment: "*"
+  mode: discovery
+  discovery:
+    until: "2027-01-01T00:00:00Z"
+    excludeDeployments: [billing]
+```
+
+When `now >= until`, each sidecar switches back to `none` even if the controller is disconnected. A
+concrete `MimicWorkload` (with mode `none`, `discovery`, or `mock`) always overrides the namespace
+policy for that Deployment. `spec.mode: mock` is forbidden on `spec.deployment: "*"`.
+
+
 ## 4. Send traffic
 
 40 `GET`s, then 5 `PUT`s with a body that contains a password and a bearer token:

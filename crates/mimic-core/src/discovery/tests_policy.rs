@@ -107,7 +107,10 @@ fn dsc_26_explicit_workload_override_and_exclusions_always_win_and_mock_forbidde
 
 #[test]
 fn dsc_26_discovery_until_header_round_trips_and_rejects_invalid() {
-    assert_eq!(format_discovery_until_header(Some(1_798_617_600)), "1798617600");
+    assert_eq!(
+        format_discovery_until_header(Some(1_798_617_600)),
+        "1798617600"
+    );
     assert_eq!(format_discovery_until_header(None), "");
     assert_eq!(
         parse_discovery_until_header(&["1798617600"]),
