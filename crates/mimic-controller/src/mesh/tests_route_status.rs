@@ -469,7 +469,11 @@ impl Pod {
     }
 
     async fn pass(&mut self) {
-        route_pass(&self.hub, &mut self.state, &self.sink, NOW).await;
+        self.pass_at(NOW).await;
+    }
+
+    async fn pass_at(&mut self, now: &str) {
+        route_pass(&self.hub, &mut self.state, &self.sink, now).await;
     }
 }
 
@@ -604,19 +608,7 @@ async fn rte_16_two_replicas_converge_on_the_entries_with_at_most_one_success_ea
     );
 
     // A grant fed later: ResolvedRefs turns True, with one more patch per replica at most.
-    let grant = ReferenceGrant {
-        namespace: "other".into(),
-        from: vec![GrantFrom {
-            group: GATEWAY_GROUP.into(),
-            kind: "HTTPRoute".into(),
-            namespace: "shop".into(),
-        }],
-        to: vec![GrantTo {
-            group: String::new(),
-            kind: "Service".into(),
-            name: None,
-        }],
-    };
+    let grant = grant_of_other();
     for pod in &pods {
         put_grant(&pod.hub, "g", grant.clone());
     }
@@ -644,6 +636,130 @@ async fn rte_16_two_replicas_converge_on_the_entries_with_at_most_one_success_ea
         sent.iter().filter(|s| !s.ok).all(|s| s.replica == 1),
         "only the replica that read second conflicts"
     );
+}
+
+/// `other` lets the routes of `shop` use its Services.
+fn grant_of_other() -> ReferenceGrant {
+    ReferenceGrant {
+        namespace: "other".into(),
+        from: vec![GrantFrom {
+            group: GATEWAY_GROUP.into(),
+            kind: "HTTPRoute".into(),
+            namespace: "shop".into(),
+        }],
+        to: vec![GrantTo {
+            group: String::new(),
+            kind: "Service".into(),
+            name: None,
+        }],
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rte_16_two_replicas_that_do_not_agree_patch_every_30_seconds_at_most() {
+    let api = Arc::new(Api::default());
+    cross_route(&api);
+    let pods = [Pod::new(0, &api), Pod::new(1, &api)];
+    // Only the first replica reads the grant.
+    put_grant(&pods[0].hub, "g", grant_of_other());
+    for pod in &pods {
+        pod.read();
+        let sink = Replica {
+            id: pod.sink.id,
+            api: api.clone(),
+        };
+        tokio::spawn(run_routes(pod.hub.clone(), Arc::new(sink)));
+    }
+    let ok = |replica| ok_of(&api, "shop/cross", replica);
+    // The watch of each replica delivers the route every 20 ms.
+    let run = async |seconds: u64| {
+        for _ in 0..seconds * 50 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            pods.iter().for_each(Pod::read);
+        }
+    };
+    run(29).await;
+    assert_eq!((ok(0), ok(1)), (1, 1));
+    run(271).await;
+    for replica in [0, 1] {
+        assert!((5..=11).contains(&ok(replica)), "{} patches", ok(replica));
+    }
+
+    // A new result does not wait, and then nothing more is sent.
+    put_grant(&pods[1].hub, "g", grant_of_other());
+    run(31).await;
+    assert_eq!(
+        conditions_of(&api, "shop/cross")[1],
+        t("ResolvedRefs", "True", "ResolvedRefs")
+    );
+    let settled = api.sent.lock().unwrap().len();
+    run(120).await;
+    assert_eq!(api.sent.lock().unwrap().len(), settled);
+}
+
+/// A route of `shop` to a Service of `other`, whose status holds an entry of another controller.
+fn cross_route(api: &Api) {
+    let stored = Stored {
+        route: route(
+            "cross",
+            vec![parent("cart")],
+            to(vec![backend(Some("other"), "pay")]),
+        ),
+        version: 10,
+        parents: vec![other("cart")],
+    };
+    api.objects
+        .lock()
+        .unwrap()
+        .insert(key("shop", "cross"), stored);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rte_16_the_time_of_a_condition_makes_no_new_result() {
+    let api = Arc::new(Api::default());
+    cross_route(&api);
+    let mut pods = [Pod::new(0, &api), Pod::new(1, &api)];
+    put_grant(&pods[0].hub, "g", grant_of_other());
+    // Each pass has another time, and each patch changes `ResolvedRefs`.
+    for second in 0..59 {
+        for pod in &mut pods {
+            pod.read();
+            pod.pass_at(&format!("2026-12-30T10:00:{second:02}Z")).await;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    for replica in [0, 1] {
+        assert_eq!(ok_of(&api, "shop/cross", replica), 2, "replica {replica}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rte_16_a_result_that_waits_is_sent_without_another_event() {
+    let api = Arc::new(Api::default());
+    cross_route(&api);
+    let pod = Pod::new(0, &api);
+    let sink = Replica {
+        id: 0,
+        api: api.clone(),
+    };
+    tokio::spawn(run_routes(pod.hub.clone(), Arc::new(sink)));
+    pod.read();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(ok_of(&api, "shop/cross", 0), 1);
+    // Another tool removes the entries of mimic, and another controller adds one of its own: the
+    // result of mimic stays the same.
+    {
+        let mut objects = api.objects.lock().unwrap();
+        let stored = objects.get_mut(&key("shop", "cross")).unwrap();
+        stored.version += 1;
+        stored.parents = vec![other("cart"), other("pay")];
+    }
+    pod.read();
+    tokio::time::sleep(Duration::from_secs(28)).await;
+    assert_eq!(ok_of(&api, "shop/cross", 0), 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(ok_of(&api, "shop/cross", 0), 2);
+    assert_eq!(conditions_of(&api, "shop/cross").len(), 2);
 }
 
 // RTE-17: failures.

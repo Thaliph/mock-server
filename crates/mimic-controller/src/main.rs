@@ -22,6 +22,7 @@ mod valkey;
 mod webhook;
 mod webhook_config;
 mod workloads;
+mod written;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
