@@ -275,7 +275,7 @@ fn gw_05_controller_ca_required_and_env_volumes_present() {
 
 #[test]
 fn gw_07_memory_base_is_48_mib() {
-    assert_eq!(super::MEMORY_PER_CONNECTION, 640 * 1024);
+    assert_eq!(super::MEMORY_PER_CONNECTION, 672 * 1024);
     assert_eq!(super::MEMORY_BASE, 48 * 1024 * 1024);
 }
 

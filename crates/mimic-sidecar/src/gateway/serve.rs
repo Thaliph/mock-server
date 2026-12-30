@@ -55,9 +55,9 @@ const H2_HEADER_LIST: u32 = 48 * 1024;
 /// stream holds at most that much unread data (the memory budget, §7.10).
 const H2_WINDOW: u32 = 65_535;
 /// Most memory of the heads in progress on one HTTP/2 connection, as [`head_memory`] estimates it
-/// (`GW-152`). [`MAX_HEAD`] is not enough: short field lines use several times their bytes. A head
-/// that `h2` still reads is not in it: it has no request yet, and the budget keeps room for one.
-const H2_HEADS_MEMORY: usize = 80 * 1024;
+/// (`GW-152`): short field lines use several times their bytes. A head that `h2` still reads is not in
+/// it: it has no request yet, and the budget keeps room for one.
+const H2_HEADS_MEMORY: usize = 96 * 1024;
 const H2_SEND_BUF: usize = 16 * 1024;
 const H2_PENDING_ACCEPT_RESETS: usize = 20;
 const H2_LOCAL_ERROR_RESETS: usize = 1024;
@@ -310,69 +310,54 @@ pub(crate) fn deadline(phase: &Phase, header: Duration, idle: Duration) -> Optio
     }
 }
 
-/// What the HTTP/2 request heads in progress on one connection use.
-#[derive(Default)]
-struct HeadShare {
-    bytes: AtomicUsize,
-    memory: AtomicUsize,
-}
-
-/// Reserves an HTTP/2 request head against the caps of its connection: `MAX_HEAD` bytes (`GW-58`)
-/// and `H2_HEADS_MEMORY` (`GW-152`).
+/// Reserves the memory of an HTTP/2 request head in the `H2_HEADS_MEMORY` of its connection
+/// (`GW-58`, `GW-152`).
 pub(crate) struct HeadGuard {
-    share: Arc<HeadShare>,
-    bytes: usize,
+    /// What the heads in progress on the connection use.
+    share: Arc<AtomicUsize>,
     memory: usize,
 }
 
 impl HeadGuard {
-    fn try_acquire(share: &Arc<HeadShare>, req: &Request<Incoming>) -> Option<HeadGuard> {
-        let bytes = req_head_bytes(req);
-        // The access line keeps a copy of the path. The edge checks refuse a long method.
-        let memory = head_memory(req.headers(), bytes + req.uri().path().len());
-        reserve(&share.bytes, bytes, MAX_HEAD)?;
-        if reserve(&share.memory, memory, H2_HEADS_MEMORY).is_none() {
-            share.bytes.fetch_sub(bytes, Ordering::AcqRel);
-            return None;
-        }
+    fn try_acquire(share: &Arc<AtomicUsize>, req: &Request<Incoming>) -> Option<HeadGuard> {
+        let bytes = req.method().as_str().len() + head_bytes(req.uri(), req.headers());
+        // The connection to an HTTP/1 pod keeps the encoded head, and the access line keeps a copy
+        // of the path. The edge checks refuse a long method.
+        let memory = head_memory(req.headers(), 2 * bytes + req.uri().path().len());
+        share
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(memory)
+                    .filter(|&next| next <= H2_HEADS_MEMORY)
+            })
+            .ok()?;
         Some(HeadGuard {
             share: share.clone(),
-            bytes,
             memory,
         })
     }
 }
 
-/// Adds `n` to `used` if the sum is at most `max`.
-fn reserve(used: &AtomicUsize, n: usize, max: usize) -> Option<()> {
-    used.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        cur.checked_add(n).filter(|&next| next <= max)
-    })
-    .ok()
-    .map(|_| ())
-}
-
 impl Drop for HeadGuard {
     fn drop(&mut self) {
-        self.share.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
-        self.share.memory.fetch_sub(self.memory, Ordering::AcqRel);
+        self.share.fetch_sub(self.memory, Ordering::AcqRel);
     }
 }
 
-fn req_head_bytes(req: &Request<Incoming>) -> usize {
-    let mut sum = req.method().as_str().len()
-        + req.uri().authority().map_or(0, |a| a.as_str().len())
-        + req.uri().path_and_query().map_or(0, |p| p.as_str().len());
-    for (name, val) in req.headers() {
-        sum = sum.saturating_add(name.as_str().len() + val.len());
-    }
-    sum
+/// The bytes of a request target and of its field names and values.
+pub(crate) fn head_bytes(uri: &hyper::Uri, fields: &hyper::HeaderMap) -> usize {
+    let authority = uri.authority().map_or(0, |a| a.as_str().len());
+    let target = uri.path_and_query().map_or(0, |p| p.as_str().len());
+    fields
+        .iter()
+        .fold(authority + target, |sum, (name, value)| {
+            sum + name.as_str().len() + value.len()
+        })
 }
 
 /// About what a head of `bytes` uses on the heap. A `HeaderMap` has 112 bytes for each place, and
 /// doubles its places when it is full. The second and later values of a name are in a vector of
 /// 72 bytes for each, which doubles too. A name and a value have their own allocations.
-fn head_memory(fields: &hyper::HeaderMap, bytes: usize) -> usize {
+pub(crate) fn head_memory(fields: &hyper::HeaderMap, bytes: usize) -> usize {
     const PLACE: usize = 112;
     const REPEATED: usize = 72;
     const LINE: usize = 64;
@@ -548,7 +533,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         decision: None,
     });
     let progress = (!h2).then(|| Arc::new(Progress::default()));
-    let heads = h2.then(|| Arc::new(HeadShare::default()));
+    let heads = h2.then(Arc::<AtomicUsize>::default);
     let resets = h2.then(|| Arc::new(ResetBudget::new(std::time::Instant::now())));
     let conn_idle = ConnIdle::new();
     let service = {

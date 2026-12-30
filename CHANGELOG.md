@@ -114,11 +114,13 @@ All notable changes to mimic are documented in this file. The format follows
   heads or bodies that wait. **New limits for HTTP/2, in the gateway, the sidecars and the controller:** a head or trailers have at most
   128 field lines, and the trailers of a request at most 8 field lines and 1 KiB. A request head over the limit gets
   `431`. For the other cases, the stream is reset, so a response of a pod over the limit is an error. In the gateway, an
-  HTTP/2 request head is at most 48 KiB (it was 64 KiB), and a request with a method of more than 64 bytes gets `400`.
-  - **Upgrade:** the memory rule is now `gateway.maxConnections` × 640 KiB + 48 MiB (it was 384 KiB), and the default
+  HTTP/2 request head is at most 48 KiB (it was 64 KiB), the heads in progress on one connection use at most 96 KiB of
+  memory, a request with a head of more than about 15 KiB is not mirrored, and a request with a method of more than
+  64 bytes gets `400`.
+  - **Upgrade:** the memory rule is now `gateway.maxConnections` × 672 KiB + 48 MiB (it was 384 KiB), and the default
     memory limit of a gateway pod is `384Mi` (it was `256Mi`). The memory request does not change. If you set
     `gateway.resources.limits.memory` yourself, the chart and the controller refuse a limit that is too small: 512
-    connections need `368Mi`.
+    connections need `384Mi`.
 - **Limit of the notes of the pulls.** The controller notes when each pod last pulled its recordings. In a namespace, it now
   does this for the deployments that a `MimicWorkload` names, and for `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments at
   most. You can raise this variable. The answers to the pods do not change.

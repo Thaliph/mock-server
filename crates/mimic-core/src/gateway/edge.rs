@@ -36,9 +36,9 @@ pub const LOAD_RUN_FIELD: &str = "mimic-load-run";
 /// The longest method. The gateway keeps copies of it in its memory budget (§7.10).
 pub const MAX_METHOD: usize = 64;
 
-/// The edge checks of §7.10, in their order: the length of the method, framing, then `Upgrade` and `CONNECT`, then the
-/// authority, then the path. `Ok`: the request host. `Err`: `InvalidRequest` (`400`) or
-/// `Unsupported` (`501`).
+/// The edge checks of §7.10, in their order: the length of the method, framing, then `Upgrade` and
+/// `CONNECT`, then the authority, then the path. `Ok`: the request host. `Err`: `InvalidRequest`
+/// (`400`) or `Unsupported` (`501`).
 pub fn check(req: &EdgeRequest) -> Result<Host, Reason> {
     if req.method.len() > MAX_METHOD {
         return Err(Reason::InvalidRequest);

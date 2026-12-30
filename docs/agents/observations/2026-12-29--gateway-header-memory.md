@@ -17,7 +17,7 @@
      several times more memory. A budget test must include many small fields, repeated names, trailers and a head
      without its end, all at the same time.
    - `[architectural-problem]` The budget test left out the kernel queues and TLS. Each was measured alone, with a small
-     shape. Together they were over the budget of 384 KiB, which is now 640 KiB. Add the parts that a test cannot fill at
+     shape. Together they were over the budget of 384 KiB, which is now 672 KiB. Add the parts that a test cannot fill at
      the same time to the measured value, and measure each shape over TLS too.
    - `[missed-opportunity]` A list of the live allocations by size showed 22 KiB of handshake state and a 32 KiB read
      buffer that each connection kept for nothing. Do this before a limit gets stricter.
@@ -32,6 +32,8 @@
      defect, search the full code for the same pattern before the next review.
    - `[recurring-process-weakness]` Each review found one more shape. Make the load of a budget test a list of values, so
      that the author can combine all the shapes before the first review.
-5. **Reviews**: six reviews found gaps that the tests did not show: trailers, repeated names, the places that a header
-   map reserves, full kernel queues, the shared connection, and unread body frames. The last four built their own
+   - `[tooling-issue]` A replacement of a number in all files also changed a vendored file and values of other tests.
+     Give the list of the files, and read the diff.
+5. **Reviews**: seven reviews found gaps that the tests did not show: trailers, repeated names, the places that a header
+   map reserves, full kernel queues, the shared connection, unread body frames and mirror copies. The last five built their own
    experiments. This was more useful than reading.

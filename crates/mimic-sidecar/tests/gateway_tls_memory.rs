@@ -47,7 +47,7 @@ const LIMIT: u64 = 384 << 20;
 /// What the shapes of this test stay below.
 const TARGET_LIMIT: u64 = 192 << 20;
 /// Per held connection (process + kernel socket buffers) in the shapes of this test. The budget of
-/// §7.10 is 640 KiB, for the heads of GW-152.
+/// §7.10 is 672 KiB, for the heads of GW-152.
 const PER_CONNECTION: u64 = 384 << 10;
 /// Base process RSS budget of §7.10 (48 MiB).
 const BASE: u64 = 48 << 20;

@@ -54,10 +54,10 @@ const CAP: usize = 512;
 const LIMIT: u64 = 384 << 20;
 /// What the shapes of GW-19 and GW-59 stay below.
 const TARGET: u64 = 192 << 20;
-/// Hard ceiling from GW-59 (512 * 640 KiB + 48 MiB).
-const HARD_LIMIT: u64 = 368 << 20;
+/// Hard ceiling from GW-59 (512 * 672 KiB + 48 MiB).
+const HARD_LIMIT: u64 = 384 << 20;
 /// The budget of §7.10: per held connection (process + kernel socket buffers), and base (#457).
-const PER_CONNECTION: u64 = 640 << 10;
+const PER_CONNECTION: u64 = 672 << 10;
 /// The most that the two kernel queues of one connection hold: about 40 KiB to send and 32 KiB
 /// received. GW-59 measures with empty queues, so it adds this (`GW-152`).
 const SOCKETS: u64 = 72 << 10;
@@ -751,7 +751,23 @@ fn h2_post(content_length: Option<&str>) -> Vec<u8> {
     block
 }
 
-/// Literal HPACK header block of ~14.5 KiB (`4 * 14.5 KiB = 58 KiB <= 64 KiB`, `< 16 KiB` HPACK list size).
+/// The head of a request that a pod answers at once. Its mirror copy is near the 32 KiB that the
+/// gateway keeps for each.
+fn mirrored_head() -> Vec<u8> {
+    let mut block = Vec::new();
+    for (name, value) in [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":authority", "app.example"),
+        (":path", "/mirrored"),
+    ] {
+        hpack_line(&mut block, name, value.as_bytes());
+    }
+    block.extend(hpack_lines(8, 1_900));
+    block
+}
+
+/// Literal HPACK header block of ~14.5 KiB (`< 16 KiB` HPACK list size).
 fn h2_head_15k(content_length: Option<&str>) -> Vec<u8> {
     let mut block = h2_post(content_length);
     for i in 0..15 {
@@ -760,11 +776,10 @@ fn h2_head_15k(content_length: Option<&str>) -> Vec<u8> {
     block
 }
 
-/// The heads of GW-59: four of ~14.5 KiB, the first for a body of 64,000 bytes.
+/// The heads of GW-59: three of ~14.5 KiB, the first for a body of 64,000 bytes.
 fn large_heads() -> Vec<Vec<u8>> {
     vec![
         h2_head_15k(Some("64000")),
-        h2_head_15k(None),
         h2_head_15k(None),
         h2_head_15k(None),
     ]
@@ -788,7 +803,7 @@ fn repeated_name_heads() -> Vec<Vec<u8>> {
         .map(|i| {
             let mut block = h2_post((i == 0).then_some("64000"));
             for _ in 0..34 {
-                hpack_line(&mut block, "x", &[b'a'; 76]);
+                hpack_line(&mut block, "x", &[b'a'; 66]);
             }
             block
         })
@@ -796,13 +811,14 @@ fn repeated_name_heads() -> Vec<Vec<u8>> {
 }
 
 /// Eight heads with an almost full map, with a map that is half full, and with a repeated name, then
-/// two with the most field lines.
+/// two and three with the most field lines.
 fn many_fields() -> Vec<Vec<Vec<u8>>> {
     vec![
         many_fields_heads(8, 48, 32),
-        many_fields_heads(8, 25, 124),
+        many_fields_heads(8, 25, 105),
         repeated_name_heads(),
-        many_fields_heads(2, 128, 80),
+        many_fields_heads(2, 128, 70),
+        many_fields_heads(3, 128, 5),
     ]
 }
 
@@ -906,7 +922,16 @@ struct Load<'a> {
     /// In place of the body, one more request, which waits, gets this number of `DATA` frames of this
     /// size, each before a large frame that is ignored (not with `unread`: it would take too long).
     small: Option<(usize, usize)>,
+    /// With `unread`: the pod does not read the body of the request with the answer, and the mirror
+    /// has as many copies as the gateway sends at once. One of the connections sends only the
+    /// requests of these copies.
+    busy: bool,
 }
+
+/// Bytes of the body that a pod does not read, in a `busy` load.
+const UPLOAD: usize = 60_000;
+/// Mirror copies in flight in one gateway.
+const MIRROR_COPIES: usize = 256;
 
 #[test]
 fn gw_59_routing_reserve_stays_within_the_cgroup() {
@@ -963,7 +988,7 @@ fn gw_152_the_routing_reserve_holds_over_tls() {
 /// so each answer waits.
 #[test]
 fn gw_152_unread_answers_stay_in_the_budget() {
-    for heads in [many_fields_heads(7, 48, 32), long_path_heads(8900, true)] {
+    for heads in [many_fields_heads(7, 48, 32), long_path_heads(3_950, true)] {
         routing_reserve(&Load {
             heads: &heads,
             trailers: Some(&hpack_lines(8, 90)),
@@ -976,34 +1001,47 @@ fn gw_152_unread_answers_stay_in_the_budget() {
 }
 
 /// As the run above, but the request with the answer has a head near the limit, the other heads fill
-/// the rest of the 80 KiB, and small body frames wait too.
+/// the rest of the 96 KiB, and small body frames wait too. In the last runs, the pod does not read the
+/// body of that request, and mirror copies wait.
 #[test]
 fn gw_152_unread_answers_to_large_heads_stay_in_the_budget() {
     let small = vec![h2_post(None); 6];
     let path = |n| long_path_heads(n, false).swap_remove(1);
     let lines = |lines, value| many_fields_heads(1, lines, value).swap_remove(0);
-    for (first, heads) in [
-        (path(39_500), small.clone()),
-        (path(20_000), long_path_heads(2_900, false)[1..].to_vec()),
-        (h2_post(None), long_path_heads(5_700, false)[1..].to_vec()),
+    let long = |n, count, value| [path(n), hpack_lines(count, value)].concat();
+    let loads = [
+        (path(31_900), small.clone()),
+        (path(20_000), long_path_heads(1_300, false)[1..].to_vec()),
+        (h2_post(None), long_path_heads(4_700, false)[1..].to_vec()),
         (
-            [h2_post(None), hpack_lines(8, 5_700)].concat(),
+            [h2_post(None), hpack_lines(8, 5_900)].concat(),
             small.clone(),
         ),
         (
             [h2_post(None), hpack_lines(1, 46_000)].concat(),
             small.clone(),
         ),
-        ([h2_post(None), hpack_lines(120, 300)].concat(), small),
-        (h2_post(None), vec![lines(48, 32); 6]),
-    ] {
+        (
+            [h2_post(None), hpack_lines(120, 280)].concat(),
+            small.clone(),
+        ),
+        (h2_post(None), vec![lines(48, 70); 6]),
+    ];
+    let busy = [
+        (path(31_900), small.clone()),
+        (long(20_000, 8, 2_000), small.clone()),
+        ([h2_post(None), hpack_lines(1, 46_000)].concat(), small),
+    ];
+    let loads = loads.into_iter().map(|load| (load, false));
+    for ((first, heads), busy) in loads.chain(busy.map(|load| (load, true))) {
         routing_reserve(&Load {
             heads: &heads,
             trailers: Some(&hpack_lines(8, 90)),
             open: Some(OPEN_HEADS[2]),
             tls: true,
             unread: Some(&first),
-            small: Some((255, 256)),
+            small: Some(if busy { (350, 184) } else { (255, 256) }),
+            busy,
         });
     }
 }
@@ -1071,7 +1109,7 @@ fn in_flight(seen: &AtomicUsize, n: usize) {
             "phase=setup: {} of {n} requests in flight",
             seen.load(Ordering::SeqCst)
         );
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1088,18 +1126,21 @@ fn head_frames(stream: u32, block: &[u8]) -> Vec<u8> {
     frames.flatten().collect()
 }
 
-/// Writes all of `bytes`, and reads what the gateway sends meanwhile.
-fn send(c: &mut TcpStream, bytes: &[u8]) {
+/// Writes all of `bytes`, and gives what the gateway sends meanwhile.
+fn send(c: &mut TcpStream, bytes: &[u8]) -> Vec<u8> {
     c.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut sink = [0u8; 4096];
+    let mut part = [0u8; 4096];
+    let mut read = Vec::new();
     let mut off = 0;
     while off < bytes.len() {
         assert!(
             Instant::now() < deadline,
             "phase=setup: the gateway does not read"
         );
-        let _ = io::Read::read(c, &mut sink);
+        if let Ok(n) = io::Read::read(c, &mut part) {
+            read.extend(&part[..n]);
+        }
         match c.write(&bytes[off..]) {
             Ok(n) => off += n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1108,7 +1149,34 @@ fn send(c: &mut TcpStream, bytes: &[u8]) {
             Err(e) => panic!("phase=setup: write: {:?}", e.kind()),
         }
     }
-    let _ = io::Read::read(c, &mut sink);
+    while let Ok(n @ 1..) = io::Read::read(c, &mut part) {
+        read.extend(&part[..n]);
+    }
+    read
+}
+
+/// Decrypts what a connection received, and adds the updates of its connection window.
+fn window_updates(tls: &mut ClientConnection, mut received: &[u8]) -> usize {
+    let mut plain = Vec::new();
+    while !received.is_empty() {
+        tls.read_tls(&mut received).expect("TLS records");
+        tls.process_new_packets().expect("TLS decrypt");
+        // `WouldBlock` once the plaintext ends.
+        let _ = io::Read::read_to_end(&mut tls.reader(), &mut plain);
+    }
+    let mut frames = &plain[..];
+    let mut sum = 0;
+    while let Some((head, rest)) = frames.split_first_chunk::<9>() {
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let Some((payload, rest)) = rest.split_at_checked(len) else {
+            break;
+        };
+        if head[3] == WINDOW_UPDATE && head[5..] == [0; 4] {
+            sum += u32::from_be_bytes(payload.try_into().unwrap()) as usize;
+        }
+        frames = rest;
+    }
+    sum
 }
 
 /// GW-59 with this load on each connection.
@@ -1132,6 +1200,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         tls,
         unread,
         small,
+        busy,
     } = load;
     const LAST: u8 = END_HEADERS | END_STREAM;
     let tag = "gw_59";
@@ -1148,8 +1217,11 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
 
     let port = free_port();
     let (api_addr, api_ca, _api_tx, pod_ports) = rt.block_on(async {
-        let spawn_non_answering = |counter: Arc<AtomicUsize>, release: Arc<Notify>, answer: Bytes| async move {
+        let spawn_non_answering = |counter: Arc<AtomicUsize>, release: Arc<Notify>, answer: Bytes, mirror: bool| async move {
             let listener = TcpListener::bind(SocketAddr::new(host_ip, 0)).await.unwrap();
+            if busy {
+                SockRef::from(&listener).set_recv_buffer_size(4096).unwrap();
+            }
             let addr = listener.local_addr().unwrap();
             tokio::spawn(async move {
                 while let Ok((tcp, _)) = listener.accept().await {
@@ -1160,8 +1232,22 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
                             let (counter, release) = (counter.clone(), release.clone());
                             let answer = answer.clone();
                             async move {
-                                let _ = req.into_body().collect().await;
+                                if !mirror && req.uri().path() == "/mirrored" {
+                                    return Ok(Response::new(Full::default()));
+                                }
+                                if busy && !mirror {
+                                    // Keeps the body, unread, also after the answer.
+                                    tokio::spawn(async move {
+                                        std::future::pending::<()>().await;
+                                        drop(req);
+                                    });
+                                } else {
+                                    let _ = req.into_body().collect().await;
+                                }
                                 counter.fetch_add(1, Ordering::SeqCst);
+                                if busy && mirror {
+                                    std::future::pending::<()>().await;
+                                }
                                 release.notified().await;
                                 Ok::<_, hyper::Error>(Response::new(Full::new(answer.clone())))
                             }
@@ -1186,8 +1272,8 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
             addr
         };
 
-        let app_addr = spawn_non_answering(backend_seen.clone(), release.clone(), answer.clone()).await;
-        let mir_addr = spawn_non_answering(mirror_seen.clone(), release.clone(), answer).await;
+        let app_addr = spawn_non_answering(backend_seen.clone(), release.clone(), answer.clone(), false).await;
+        let mir_addr = spawn_non_answering(mirror_seen.clone(), release.clone(), answer, true).await;
 
         let mut services: BTreeMap<String, ServiceView> = BTreeMap::new();
         let make_svc = |ep: SocketAddr| -> ServiceView {
@@ -1406,9 +1492,71 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
     let (conn_rss, _) = rss(gateway.pid());
     let conn_cg = scoped.then(|| cgroup_mem(gateway.pid()));
 
+    let mut received = Vec::new();
+    let mut mirrored = busy.then(|| (conns.pop().unwrap(), sessions.pop().unwrap()));
+    if let Some(head) = unread {
+        // The request that gets the answer is alone on its connection until a pod has it.
+        let mut request = head_frames(1, head);
+        if busy {
+            request[4] &= !END_STREAM;
+        }
+        for (i, c) in conns.iter_mut().enumerate() {
+            received.push(match sessions.get_mut(i) {
+                Some(session) => send(c, &encrypt(session, &request)),
+                None => send(c, &request),
+            });
+        }
+        in_flight(&backend_seen, conns.len());
+        if busy {
+            let part = h2_frames::frame(DATA, 0, 1, &[b'u'; UPLOAD / 6]);
+            for _ in 0..6 {
+                for (i, (c, session)) in conns.iter_mut().zip(&mut sessions).enumerate() {
+                    received[i].extend(send(c, &encrypt(session, &part)));
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+    }
+    if let Some((c, session)) = &mut mirrored {
+        // Each copy waits 10 s for its pod.
+        let block = mirrored_head();
+        for i in 0..MIRROR_COPIES {
+            let id = 1 + 2 * u32::try_from(i).unwrap();
+            send(c, &encrypt(session, &head_frames(id, &block)));
+            in_flight(&mirror_seen, i + 1);
+        }
+    }
+    if let Some((count, size)) = small.filter(|_| busy) {
+        // The small frames take what is left of the connection window, which the gateway can open again.
+        let head = h2_frames::frame(HEADERS, END_HEADERS, 3, &h2_post(None));
+        let frame = h2_frames::frame(DATA, 0, 3, &vec![b'd'; size]);
+        let mut opened = vec![65_535 - UPLOAD; conns.len()];
+        let mut sent = 0;
+        for round in 0..4 {
+            let mut window = usize::MAX;
+            for (i, (c, session)) in conns.iter_mut().zip(&mut sessions).enumerate() {
+                let start = if round == 0 { &head[..] } else { &[] };
+                received[i].extend(send(c, &encrypt(session, start)));
+                opened[i] += window_updates(session, &std::mem::take(&mut received[i]));
+                window = window.min(opened[i] - sent * size);
+            }
+            let more = (count - sent).min(window / size);
+            for (i, (c, session)) in conns.iter_mut().zip(&mut sessions).enumerate() {
+                received[i].extend(send(c, &encrypt(session, &frame.repeat(more))));
+            }
+            sent += more;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        println!("gw_152 busy: {sent} of {count} small frames");
+    }
+
     // The body is strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
     let body = vec![b'b'; 16_000];
-    let first_id = if unread.is_some() { 3 } else { 1 };
+    let first_id = match (unread, busy) {
+        (_, true) => 5,
+        (Some(_), _) => 3,
+        _ => 1,
+    };
     let ids = (first_id..).step_by(2);
     let mut bytes = Vec::with_capacity(256 * 1024);
     for (id, head) in ids.clone().zip(heads) {
@@ -1440,7 +1588,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
             }
         }
     }
-    if let Some((count, size)) = small {
+    if let Some((count, size)) = small.filter(|_| !busy) {
         const UNKNOWN: u8 = 0x42;
         bytes.extend(h2_frames::frame(HEADERS, END_HEADERS, 301, &h2_post(None)));
         for _ in 0..count {
@@ -1453,30 +1601,19 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
     if let Some(open) = open {
         bytes.extend(open_head(401, open));
     }
-    if let Some(head) = unread {
-        // The request that gets the answer is alone on its connection until a pod has it.
-        let request = head_frames(1, head);
-        for (i, c) in conns.iter_mut().enumerate() {
-            match sessions.get_mut(i) {
-                Some(session) => send(c, &encrypt(session, &request)),
-                None => send(c, &request),
-            }
-        }
-        in_flight(&backend_seen, CAP);
-    }
     for (i, c) in conns.iter_mut().enumerate() {
         match sessions.get_mut(i) {
             Some(session) => {
                 let mut records = encrypt(session, &bytes);
                 records.extend(encrypt(session, &[0; 16_384]));
                 records.pop();
-                send(c, &records);
+                send(c, &records)
             }
             None => send(c, &bytes),
-        }
+        };
     }
     // The request with the small frames has no end: it can hold a place, but no pod counts it.
-    in_flight(&backend_seen, if small.is_some() { 1 } else { CAP });
+    in_flight(&backend_seen, if small.is_some() { 1 } else { conns.len() });
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         server_connections(port, &peers),
@@ -1494,7 +1631,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let snap = server_stalled(port, &peers, Duration::from_secs(5));
+        let snap = server_stalled(port, &client_ports(&conns), Duration::from_secs(5));
         assert!(snap.is_ok(), "phase=setup: queues not full: {snap:?}");
     }
 
@@ -1542,7 +1679,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         record_rep_log(tag, rep, &line);
         assert!(
             now_c.current < HARD_LIMIT && now_c.peak < HARD_LIMIT,
-            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB peak={} MiB >= 368 MiB",
+            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB peak={} MiB >= 384 MiB",
             now_c.current >> 20,
             now_c.peak >> 20
         );
@@ -1553,7 +1690,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         );
         assert!(
             per_conn_total <= PER_CONNECTION,
-            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 640 KiB",
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 672 KiB",
             per_conn_total >> 10
         );
     } else {
@@ -1579,12 +1716,12 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         record_rep_log(tag, rep, &line);
         assert!(
             peak_rss < HARD_LIMIT,
-            "phase=memory gw_59 rep={rep}: peak_rss={} MiB >= 368 MiB",
+            "phase=memory gw_59 rep={rep}: peak_rss={} MiB >= 384 MiB",
             peak_rss >> 20
         );
         assert!(
             per_conn_total <= PER_CONNECTION,
-            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 640 KiB",
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 672 KiB",
             per_conn_total >> 10
         );
     }
@@ -1592,6 +1729,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
     // Phase 4: close deadline (all held connections drain to 0 within 5 s).
     release.notify_waiters();
     drop(conns);
+    drop(mirrored);
     let close_deadline = Instant::now() + Duration::from_secs(5);
     let mut drained = false;
     while Instant::now() < close_deadline {

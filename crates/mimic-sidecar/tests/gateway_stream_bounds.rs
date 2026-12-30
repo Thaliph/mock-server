@@ -1,4 +1,4 @@
-//! GW-58 (stream idle timeout, in-flight cap, H2 64 KiB heads cap), GW-60 (drain delay) and
+//! GW-58 (stream idle timeout, in-flight cap, H2 heads cap), GW-60 (drain delay) and
 //! GW-76/GW-77 (routing share of a connection, #765): gateway request-level bounds and graceful
 //! drain (spec §7.10).
 
@@ -429,7 +429,7 @@ async fn gw_58_stream_idle_timeout_covers_wait_for_head_slow_post_and_stalled_do
 }
 
 #[tokio::test]
-async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_431() {
+async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_heads_cap_returns_431() {
     let _logs = capture_logs();
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -572,7 +572,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
     }
     drop(clients);
 
-    // Part B: On ONE H2 connection, 3 streams with 20 KiB heads in progress (60 KiB); 4th gets 431!
+    // Part B: On ONE H2 connection, 2 streams with 20 KiB heads in progress; the 3rd gets 431!
     let tcp = TcpStream::connect(rig.addr).await.unwrap();
     let (mut h2_client, conn) = h2::client::handshake(tcp).await.unwrap();
     tokio::spawn(async move {
@@ -580,7 +580,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
     });
     let val_20k = "h".repeat(20 * 1024);
     let mut held = Vec::new();
-    for i in 0..3 {
+    for i in 0..2 {
         let req = Request::builder()
             .method("GET")
             .uri(format!("http://app.example/h/{i}"))
@@ -590,14 +590,33 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
         let (fut, _) = h2_client.send_request(req, true).unwrap();
         held.push(fut);
     }
-    // Wait until the 3 streams are active at backend.
+    // Wait until the 2 streams are active at backend.
     let deadline = Instant::now() + Duration::from_secs(2);
-    while active.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+    while active.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(active.load(Ordering::SeqCst), 3);
+    assert_eq!(active.load(Ordering::SeqCst), 2);
 
-    // 4th stream pushes total heads-in-progress over 64 KiB -> immediate 431!
+    // The 3rd stream passes the memory of the heads in progress -> immediate 431!
+    let req3 = Request::builder()
+        .method("GET")
+        .uri("http://app.example/h/2")
+        .header("x-big", val_20k.as_str())
+        .body(())
+        .unwrap();
+    let (fut3, _) = h2_client.send_request(req3, true).unwrap();
+    let resp3 = tokio::time::timeout(Duration::from_secs(2), fut3)
+        .await
+        .expect("431 timeout")
+        .expect("431 resp");
+    assert_eq!(resp3.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+
+    // Release the 2 held streams; once they complete, drain response bodies so streams finish cleanly,
+    // then send a new 20 KiB stream and release it too!
+    release.add_permits(2);
+    for fut in held {
+        assert_eq!(fut.await.unwrap().status(), 200);
+    }
     let req4 = Request::builder()
         .method("GET")
         .uri("http://app.example/h/3")
@@ -605,27 +624,8 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
         .body(())
         .unwrap();
     let (fut4, _) = h2_client.send_request(req4, true).unwrap();
-    let resp4 = tokio::time::timeout(Duration::from_secs(2), fut4)
-        .await
-        .expect("431 timeout")
-        .expect("431 resp");
-    assert_eq!(resp4.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
-
-    // Release the 3 held streams; once they complete, drain response bodies so streams finish cleanly,
-    // then send a new 20 KiB stream and release it too!
-    release.add_permits(3);
-    for fut in held {
-        assert_eq!(fut.await.unwrap().status(), 200);
-    }
-    let req5 = Request::builder()
-        .method("GET")
-        .uri("http://app.example/h/4")
-        .header("x-big", val_20k.as_str())
-        .body(())
-        .unwrap();
-    let (fut5, _) = h2_client.send_request(req5, true).unwrap();
     release.add_permits(1);
-    assert_eq!(fut5.await.unwrap().status(), 200);
+    assert_eq!(fut4.await.unwrap().status(), 200);
 
     rig.shutdown().await;
 }
@@ -1128,21 +1128,21 @@ async fn gw_152_the_heads_in_progress_of_one_connection_have_a_memory_limit() {
     })
     .await;
     let rig = share_rig(pod_addr, Duration::from_secs(30), 64).await;
-    let with_fields = |n: usize| {
+    let with_fields = |n: usize, value: usize| {
         let mut req = Request::get("http://app.example/hold");
         for i in 0..n {
-            req = req.header(format!("x{i}"), "");
+            req = req.header(format!("x{i}"), "a".repeat(value));
         }
         req.body(()).unwrap()
     };
 
     let mut client = h2_client(rig.addr).await;
     let mut answers = Vec::new();
-    for _ in 0..2 {
-        answers.push(open(&mut client, with_fields(128), true).await.0);
+    for _ in 0..3 {
+        answers.push(open(&mut client, with_fields(128, 0), true).await.0);
     }
-    assert!(reaches(&held, 2, TIMEOUT).await, "2 heads of 128 fields");
-    let (refused, _) = open(&mut client, with_fields(128), true).await;
+    assert!(reaches(&held, 3, TIMEOUT).await, "3 heads of 128 fields");
+    let (refused, _) = open(&mut client, with_fields(128, 0), true).await;
     let refused = tokio::time::timeout(Duration::from_secs(2), refused)
         .await
         .expect("the head over the limit is held")
@@ -1152,7 +1152,7 @@ async fn gw_152_the_heads_in_progress_of_one_connection_have_a_memory_limit() {
         StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
     );
     assert_eq!(refused.headers()["x-mimic-error"], "invalid-request");
-    assert_eq!(held.load(Ordering::SeqCst), 2);
+    assert_eq!(held.load(Ordering::SeqCst), 3);
     // The refusal counts as the other refusals do (GW-156).
     let scrape = rig.metrics.encode();
     let counted: Vec<&str> = scrape
@@ -1164,21 +1164,27 @@ async fn gw_152_the_heads_in_progress_of_one_connection_have_a_memory_limit() {
 
     // Another connection has its own share, and the share comes back with the answers.
     let mut other = h2_client(rig.addr).await;
-    answers.push(open(&mut other, with_fields(128), true).await.0);
-    assert!(reaches(&held, 3, TIMEOUT).await, "another connection");
-    release.add_permits(12);
+    answers.push(open(&mut other, with_fields(128, 0), true).await.0);
+    assert!(reaches(&held, 4, TIMEOUT).await, "another connection");
+    release.add_permits(4);
     for answer in answers {
         let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
         assert_eq!(res.expect("an answer").status(), StatusCode::OK);
     }
-    // Eight heads of 48 short field lines fit together.
-    let mut answers = Vec::new();
-    for _ in 0..8 {
-        answers.push(open(&mut client, with_fields(48), true).await.0);
-    }
-    for answer in answers {
-        let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
-        assert_eq!(res.expect("an answer").status(), StatusCode::OK);
+    // Eight heads of 48 short field lines fit together, and eight of 40 lines and 2 KiB.
+    let mut held_before = 4;
+    for (lines, value) in [(48, 0), (40, 47)] {
+        let mut answers = Vec::new();
+        for _ in 0..8 {
+            answers.push(open(&mut client, with_fields(lines, value), true).await.0);
+        }
+        assert!(reaches(&held, held_before + 8, TIMEOUT).await, "8 heads");
+        held_before += 8;
+        release.add_permits(8);
+        for answer in answers {
+            let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
+            assert_eq!(res.expect("an answer").status(), StatusCode::OK);
+        }
     }
     rig.shutdown().await;
 }
