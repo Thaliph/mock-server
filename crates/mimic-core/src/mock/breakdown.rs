@@ -672,4 +672,117 @@ mod tests {
         c.record_miss();
         assert_eq!(c, max);
     }
+
+    #[test]
+    fn mck_27_pod_match_breakdown_round_trips_and_rejects_oversized_or_invalid() {
+        let mut by_endpoint = BTreeMap::new();
+        by_endpoint.insert("GET users.test:80/users/{users_id}".to_string(), counts(2, 1, 0, 1));
+        let original = PodMatchBreakdown {
+            by_endpoint,
+            truncated: false,
+        };
+        let encoded = original.to_json();
+        assert!(encoded.len() <= MAX_BREAKDOWN_BYTES);
+        assert_eq!(PodMatchBreakdown::parse(&encoded), Some(original));
+
+        // Oversized body rejected.
+        assert_eq!(
+            PodMatchBreakdown::parse(&vec![b' '; MAX_BREAKDOWN_BYTES + 1]),
+            None
+        );
+
+        // Unknown field rejected.
+        assert_eq!(
+            PodMatchBreakdown::parse(br#"{"byEndpoint":{},"truncated":false,"extra":1}"#),
+            None
+        );
+
+        // Invalid keys (empty, control char, query, fragment, oversized) rejected.
+        for bad_key in [
+            "",
+            "GET /a?token=1",
+            "GET /a#frag",
+            "GET /a\nbad",
+        ] {
+            let payload = serde_json::json!({
+                "byEndpoint": {
+                    bad_key: {"exact": 1, "endpoint": 0, "fallback": 0, "miss": 0}
+                },
+                "truncated": false
+            })
+            .to_string();
+            assert_eq!(PodMatchBreakdown::parse(payload.as_bytes()), None, "key {bad_key:?}");
+        }
+        let long_key = "a".repeat(MAX_BREAKDOWN_KEY_BYTES + 1);
+        let long_payload = serde_json::json!({
+            "byEndpoint": {
+                long_key: {"exact": 1, "endpoint": 0, "fallback": 0, "miss": 0}
+            },
+            "truncated": false
+        })
+        .to_string();
+        assert_eq!(PodMatchBreakdown::parse(long_payload.as_bytes()), None);
+
+        // Over endpoint cap rejected.
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_BREAKDOWN_ENDPOINTS {
+            too_many.insert(format!("GET /ep-{i}"), counts(1, 0, 0, 0));
+        }
+        let raw = PodMatchBreakdown {
+            by_endpoint: too_many,
+            truncated: false,
+        }
+        .to_json();
+        assert_eq!(PodMatchBreakdown::parse(&raw), None);
+    }
+
+    #[test]
+    fn mck_27_match_breakdown_table_resets_on_new_epoch_and_caps_endpoints_with_other() {
+        let mut table = MatchBreakdownTable::default();
+        table.enter(1);
+        for i in 0..(MAX_BREAKDOWN_ENDPOINTS + 5) {
+            table.record_tier(&format!("GET api.test:80/r{i}"), Tier::Exact);
+        }
+        let (rev1, snap1) = table.snapshot();
+        assert!(rev1 > 0);
+        assert!(snap1.truncated);
+        assert_eq!(snap1.by_endpoint.len(), MAX_BREAKDOWN_ENDPOINTS);
+        assert!(snap1.by_endpoint.contains_key(OTHER_ENDPOINT));
+        assert_eq!(
+            snap1.by_endpoint.values().map(|c| c.exact).sum::<u64>(),
+            (MAX_BREAKDOWN_ENDPOINTS + 5) as u64
+        );
+
+        // New epoch clears previous period.
+        table.enter(2);
+        table.record_miss("GET api.test:80/new");
+        let (rev2, snap2) = table.snapshot();
+        assert!(rev2 > rev1);
+        assert!(!snap2.truncated);
+        assert_eq!(snap2.by_endpoint.len(), 1);
+        assert_eq!(snap2.by_endpoint["GET api.test:80/new"], counts(0, 0, 0, 1));
+    }
+
+    #[test]
+    fn mck_27_merge_pod_breakdowns_sums_across_pods_saturating() {
+        let mut p1 = BTreeMap::new();
+        p1.insert("GET /a".to_string(), counts(u64::MAX, 1, 0, 0));
+        let mut p2 = BTreeMap::new();
+        p2.insert("GET /a".to_string(), counts(5, 2, 3, 4));
+        p2.insert("GET /b".to_string(), counts(1, 0, 0, 0));
+
+        let (merged, truncated) = merge_pod_breakdowns([
+            PodMatchBreakdown {
+                by_endpoint: p1,
+                truncated: false,
+            },
+            PodMatchBreakdown {
+                by_endpoint: p2,
+                truncated: true,
+            },
+        ]);
+        assert!(truncated);
+        assert_eq!(merged["GET /a"], counts(u64::MAX, 3, 3, 4));
+        assert_eq!(merged["GET /b"], counts(1, 0, 0, 0));
+    }
 }

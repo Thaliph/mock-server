@@ -1034,6 +1034,7 @@ async fn ctl_12_one_line_per_push_and_the_expected_metrics() {
 }
 
 mod assets;
+mod breakdown;
 
 #[tokio::test]
 async fn shp_02_http_push_defaults_missing_final_to_false_and_honors_final_true() {
