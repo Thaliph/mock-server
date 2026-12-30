@@ -118,6 +118,9 @@ All notable changes to mimic are documented in this file. The format follows
   with many of them does not hold up the views of the others.
 - **Mock.** The sidecar no longer panics at the end of its grace period when a client stopped inside the head of a request,
   after 1 s of silence, with `MIMIC_MOCK_PASSTHROUGH` set. Only this connection was concerned, and it closes as the others do.
+- **Status of `HTTPRoute`, `Gateway` and `GatewayClass` (#1038).** When the two replicas of the controller did not have the
+  same view of the cluster for some time, each one replaced the status of the other without end. A replica now writes the
+  same status again after 30 seconds at the earliest. A status that another tool changes comes back in this time too.
 - **Limit of the notes of the pulls.** The controller notes when each pod last pulled its recordings. In a namespace, it now
   does this for the deployments that a `MimicWorkload` names, and for `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments at
   most. You can raise this variable. The answers to the pods do not change.

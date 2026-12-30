@@ -232,7 +232,7 @@ fn parent_ref(p: &ParentRef) -> Value {
 }
 
 /// An entry of one of mimic's two controllers: the mesh (Service parents) or the Gateway.
-fn is_mimic(entry: &Value) -> bool {
+pub fn is_mimic(entry: &Value) -> bool {
     entry["controllerName"] == MESH_CONTROLLER || entry["controllerName"] == CONTROLLER_NAME
 }
 
