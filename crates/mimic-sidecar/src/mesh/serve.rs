@@ -989,13 +989,17 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
                 drop(gate.take());
                 return Ok(answered.map(|body| {
                     let completed = body.is_end_stream();
+                    let mut taken = permit.take();
+                    if !completed && let Some(p) = taken.as_mut() {
+                        p.mark_streaming(&drawn.retry);
+                    }
                     MeshBody {
                         upstream: Some(body),
                         mocked: None,
                         hold: Some(Hold {
                             _in_flight: pick,
                             lease,
-                            _permit: permit.take(),
+                            _permit: taken,
                         }),
                         cutoff: bounds.cutoff(deadline),
                         idle: None,
