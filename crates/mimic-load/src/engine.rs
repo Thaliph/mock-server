@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mimic_core::load::answer::Answer;
 use mimic_core::load::plan::Plan;
 use mimic_core::load::request::{Context, Error as RequestError, request};
-use mimic_core::load::schedule::{Pacer, workers};
+use mimic_core::load::schedule::{ClosedBackoff, Pacer, workers};
 use mimic_core::load::summary::{ErrorKind, PodResults, Stats};
 use mimic_runtime::admin::Shutdown;
 use tokio::sync::watch;
@@ -73,6 +73,8 @@ struct Target {
 /// What a send attempt came to.
 enum Flow {
     Sent,
+    /// Sidecar or target refused the request (triggers closed-loop backoff).
+    Refused,
     /// No usable target: nothing was sent.
     Idle,
 }
@@ -425,7 +427,11 @@ impl Shared {
                 Acquired::Skipped => return Flow::Idle,
                 Acquired::Failed(kind) => {
                     self.record_error(endpoint, kind);
-                    return Flow::Sent;
+                    return if kind == ErrorKind::Refused {
+                        Flow::Refused
+                    } else {
+                        Flow::Sent
+                    };
                 }
             };
             let outcome = tokio::select! {
@@ -437,7 +443,11 @@ impl Shared {
                 Outcome::Error(ErrorKind::Reset) if pooled && !retried => retried = true,
                 Outcome::Error(kind) => {
                     self.record_error(endpoint, kind);
-                    return Flow::Sent;
+                    return if kind == ErrorKind::Refused {
+                        Flow::Refused
+                    } else {
+                        Flow::Sent
+                    };
                 }
                 Outcome::Response {
                     status,
@@ -447,6 +457,7 @@ impl Shared {
                 } => {
                     // A pooled connection got an `ok` answer before. A refusal on a new one
                     // verifies nothing: the connection is dropped, the next request probes.
+                    let is_refusal = matches!(answer, Answer::Inbound(_));
                     let keep = match answer {
                         Answer::App => true,
                         Answer::Inbound(_) => pooled,
@@ -456,7 +467,11 @@ impl Shared {
                     if reusable && keep {
                         self.release(ip, port, conn);
                     }
-                    return Flow::Sent;
+                    return if is_refusal {
+                        Flow::Refused
+                    } else {
+                        Flow::Sent
+                    };
                 }
             }
         }
@@ -464,6 +479,7 @@ impl Shared {
 
     async fn closed_worker(self: Arc<Self>, index: u64, begun: Instant) {
         let p = &self.params;
+        let mut backoff = ClosedBackoff::new(p.max_consecutive_refusals);
         loop {
             if self.reason().is_some() {
                 return;
@@ -479,8 +495,26 @@ impl Shared {
             let slot = Slot::new(&self);
             let flow = self.send_once().await;
             drop(slot);
-            if matches!(flow, Flow::Idle) {
-                sleep(Duration::from_millis(50)).await;
+            match flow {
+                Flow::Sent => backoff.record_ok(),
+                Flow::Refused => {
+                    let delay = backoff.record_refusal();
+                    if backoff.exceeded() {
+                        tracing::warn!(
+                            worker = index,
+                            consecutive = backoff.consecutive(),
+                            "closed worker stopped after consecutive refusals"
+                        );
+                        return;
+                    }
+                    tokio::select! {
+                        () = sleep(Duration::from_millis(delay)) => {}
+                        () = self.stopped() => return,
+                    }
+                }
+                Flow::Idle => {
+                    sleep(Duration::from_millis(50)).await;
+                }
             }
         }
     }
@@ -577,6 +611,9 @@ fn check_params(p: &PodParams) -> Result<(), &'static str> {
     }
     if p.rate == Some(0) {
         return Err("params.rate is 0");
+    }
+    if p.max_consecutive_refusals == Some(0) {
+        return Err("params.maxConsecutiveRefusals is 0");
     }
     if p.duration_ms == 0 || p.timeout_ms == 0 {
         return Err("params.durationMs and params.timeoutMs must be positive");
@@ -894,5 +931,34 @@ async fn report(shared: &Arc<Shared>, api: &Api, control: &Mutex<Instant>) {
             shared.halt(Reason::Stopped);
         }
         Err(error) => tracing::warn!(error = %error, "results not posted"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ldt_24_pod_params_accepts_optional_max_consecutive_refusals() {
+        let legacy: PodParams = serde_json::from_str(
+            r#"{"concurrency":10,"rate":null,"durationMs":60000,"rampUpMs":0,"timeoutMs":5000,"startTimeoutMs":30000}"#,
+        )
+        .expect("legacy PodParams must deserialize");
+        assert_eq!(legacy.max_consecutive_refusals, None);
+        assert_eq!(check_params(&legacy), Ok(()));
+
+        let with_cap: PodParams = serde_json::from_str(
+            r#"{"concurrency":10,"rate":null,"durationMs":60000,"rampUpMs":0,"timeoutMs":5000,"startTimeoutMs":30000,"maxConsecutiveRefusals":3}"#,
+        )
+        .expect("PodParams with maxConsecutiveRefusals must deserialize");
+        assert_eq!(with_cap.max_consecutive_refusals, Some(3));
+        assert_eq!(check_params(&with_cap), Ok(()));
+
+        let mut zero = with_cap;
+        zero.max_consecutive_refusals = Some(0);
+        assert_eq!(
+            check_params(&zero),
+            Err("params.maxConsecutiveRefusals is 0")
+        );
     }
 }

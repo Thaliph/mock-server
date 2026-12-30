@@ -200,6 +200,8 @@ spec:
                     && self.rampUp == oldSelf.rampUp
                     && self.timeout == oldSelf.timeout
                     && (has(self.rate) ? dyn(self.rate) : dyn(null)) == (has(oldSelf.rate) ? dyn(oldSelf.rate) : dyn(null))
+                    && self.model == oldSelf.model
+                    && (has(self.maxConsecutiveRefusals) ? dyn(self.maxConsecutiveRefusals) : dyn(null)) == (has(oldSelf.maxConsecutiveRefusals) ? dyn(oldSelf.maxConsecutiveRefusals) : dyn(null))
                     && (has(self.endpoints) ? dyn(self.endpoints) : dyn(null)) == (has(oldSelf.endpoints) ? dyn(oldSelf.endpoints) : dyn(null))
                     && (has(self.credentials) ? dyn(self.credentials) : dyn(null)) == (has(oldSelf.credentials) ? dyn(oldSelf.credentials) : dyn(null))
                     && (has(self.thresholds) ? dyn(self.thresholds) : dyn(null)) == (has(oldSelf.thresholds) ? dyn(oldSelf.thresholds) : dyn(null))
@@ -227,12 +229,22 @@ spec:
                   default: 10
                   minimum: 1
                   maximum: 4096
+                model:
+                  description: Load generation model (open default with capped rate concurrency * 10 when rate is omitted, or closed).
+                  type: string
+                  enum: [open, closed]
+                  default: open
                 rate:
-                  description: Requests per second, open model (1 to 100000); absent for the closed model.
+                  description: Requests per second for open model (1 to 100000); omitted defaults to min(MIMIC_LOAD_MAX_RATE, max(pods, concurrency * 10)); invalid with model closed.
                   type: integer
                   format: int64
                   minimum: 1
                   maximum: 100000
+                maxConsecutiveRefusals:
+                  description: Optional closed-model cap that stops a worker after this many consecutive sidecar refusals (spec §7.8, LDT-24).
+                  type: integer
+                  format: int64
+                  minimum: 1
                 rampUp:
                   description: Time to reach the full concurrency or rate; at most duration.
                   type: string

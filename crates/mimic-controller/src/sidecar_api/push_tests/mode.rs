@@ -484,7 +484,7 @@ async fn places(s: &Setup) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn mck_23_the_noted_pulls_of_a_namespace_are_limited() {
+async fn mck_24_the_noted_pulls_of_a_namespace_are_limited() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
     let s = setup(Options {
         max_deployments: 2,
@@ -530,7 +530,7 @@ async fn mck_23_the_noted_pulls_of_a_namespace_are_limited() {
 }
 
 #[tokio::test]
-async fn mck_23_an_old_pull_leaves_its_place_and_a_new_one_keeps_it() {
+async fn mck_24_an_old_pull_leaves_its_place_and_a_new_one_keeps_it() {
     let s = setup(Options {
         max_deployments: 2,
         ttl: Duration::from_secs(3),
@@ -549,5 +549,11 @@ async fn mck_23_an_old_pull_leaves_its_place_and_a_new_one_keeps_it() {
     pull_as(&s, &s.ns, &pod, &names[2]).await;
     noted_soon(&s.ns, &names[2]).await;
     assert_eq!(places(&s).await, names[1..]);
+    let index_ttl: i64 = redis::cmd("PTTL")
+        .arg(keys(&s.ns, "pay").unwrap().pulls_index)
+        .query_async(&mut conn().await)
+        .await
+        .unwrap();
+    assert!((1..=3000).contains(&index_ttl), "{index_ttl}");
     assert!(!noted(&s.ns, &names[0]).await);
 }
