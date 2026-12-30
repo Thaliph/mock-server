@@ -146,6 +146,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- **`spec.mock.matchHeaders` compares the header in each case (#1068).** A header with many values, such as a tenant,
+  was not compared after three calls. A sample recorded before the header was in the list could answer in place of the
+  sample with the right value.
 - **Gateway.** The memory of a gateway pod stays in its documented limit when many HTTP/2 clients send large request
   heads or bodies that wait. **New limits for HTTP/2, in the gateway, the sidecars and the controller:** a head or trailers have at most
   128 field lines, and the trailers of a request at most 8 field lines and 1 KiB. A request head over the limit gets
