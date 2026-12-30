@@ -70,11 +70,22 @@ fi
 
 mkdir -p "$VM_CACHE"
 VM_CACHE=$(cd "$VM_CACHE" && pwd)
+# download <url> <file>: `--retry` of curl does not cover a transfer that the server cuts in the middle (exit status 18), so
+# each new try continues the file. The hash of the caller finds a file that is not right.
+download() {
+  local try
+  for try in 1 2 3 4 5; do
+    curl -fsSL --retry 3 -C - -o "$2" "$1" && return 0
+    log "download try $try failed at $(stat -c %s "$2") bytes"
+    sleep $((try * 2))
+  done
+  return 1
+}
 verified() { echo "$SHA512  $1" | sha512sum --quiet -c - >/dev/null 2>&1; }
 if ! verified "$VM_CACHE/$IMAGE"; then
   log "download $URL"
   part=$(mktemp "$VM_CACHE/download.XXXXXX")
-  curl -fsSL --retry 3 -o "$part" "$URL" && verified "$part" || { rm -f "$part"; fail "the download failed, or its SHA-512 is wrong"; }
+  download "$URL" "$part" && verified "$part" || { rm -f "$part"; fail "the download failed, or its SHA-512 is wrong"; }
   mv "$part" "$VM_CACHE/$IMAGE"
 fi
 podman build -t localhost/mimic-vm-runner "$here/vm" > "$VM_CACHE/runner.log" 2>&1 || fail "the build of the QEMU runner failed: $VM_CACHE/runner.log"
