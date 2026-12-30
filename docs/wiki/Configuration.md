@@ -199,7 +199,7 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_STORE_MAX_PUSH_ENDPOINTS` | `256` | Per direction in one push; 1-10000, at most `MAX_ENDPOINTS`. |
 | `MIMIC_STORE_MAX_LITERALS` | `32` | Literal limit of the store's templating. 2-1000. |
 | `MIMIC_STORE_SAMPLE_BUDGET` | `4Mi` | Sample bytes per deployment. 1Mi-1Gi. |
-| `MIMIC_STORE_MAX_DEPLOYMENTS` | `50` | Deployments with data per namespace. 1-100000. |
+| `MIMIC_STORE_MAX_DEPLOYMENTS` | `50` | Deployments with data per namespace. Also the number of deployments without a `MimicWorkload` whose pulls the controller notes. Raise it to keep data of more deployments: Valkey then needs more memory. 1-100000. |
 | `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` | `8` | Pinned mock assets that a deployment keeps at once. A pin over this number gets `507`. 1-64. |
 | `MIMIC_STATUS_INTERVAL` | `30s` | 1s-1h (chart: `controller.status.interval`). |
 | `MIMIC_STATUS_POD_WINDOW` | `5m` | 1s-24h (chart: `controller.status.podWindow`). |

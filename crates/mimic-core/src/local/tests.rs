@@ -29,6 +29,7 @@ fn full_spec() -> Value {
             "assetImport": true,
             "latencyFactor": 0.5,
             "match": "lenient",
+            "matchHeaders": ["X-Tenant", "x-api-version"],
             "passthrough": ["*.example.com", "10.0.0.1"],
             "tcp": "refuse",
         },

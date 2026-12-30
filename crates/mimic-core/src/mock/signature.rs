@@ -223,17 +223,13 @@ impl Signature {
     }
 }
 
-/// A gRPC request: HTTP/2 with a `content-type` of `application/grpc` or `application/grpc+…`.
-fn is_grpc(req: &Request<'_>) -> bool {
-    req.h2
-        && req
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .any(|(_, value)| {
-                let media = value.split(';').next().unwrap_or_default().trim();
-                media.to_ascii_lowercase().starts_with("application/grpc")
-            })
+/// A gRPC request: HTTP/2 with, among the values of `content-type`, `application/grpc` or
+/// `application/grpc+…`.
+pub fn is_grpc<'a>(h2: bool, mut content_types: impl Iterator<Item = &'a str>) -> bool {
+    h2 && content_types.any(|value| {
+        let media = value.split(';').next().unwrap_or_default().trim();
+        media.to_ascii_lowercase().starts_with("application/grpc")
+    })
 }
 
 /// The signature of a request. `redactor` holds the names of `MIMIC_DISCOVERY_REDACT_NAMES`;
@@ -258,6 +254,12 @@ pub fn signature_with_headers(
     let authority = authority_key(req.target, default_port, req.sni, req.dst);
     let path = redact::path(req.path);
     let segments = split_path(&path).into_iter().map(str::to_string).collect();
+
+    let content_types = req
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| *value);
 
     let mut fields = Fields::default();
     let query = query_pairs(&redactor, req.query);
@@ -295,7 +297,7 @@ pub fn signature_with_headers(
         authority,
         path,
         segments,
-        grpc: is_grpc(req),
+        grpc: is_grpc(req.h2, content_types),
         media,
         fields,
     }

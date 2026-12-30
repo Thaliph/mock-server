@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 
 use crate::Mode;
 use crate::asset::subdomain;
-use crate::mock::{MatchPolicy, TcpPolicy, valid_asset_digest};
+use crate::mock::{
+    MAX_MATCH_HEADERS, MatchPolicy, TcpPolicy, is_valid_match_header_name, valid_asset_digest,
+};
 use crate::proxy::tls::{MAX_EXCLUDES, valid_host};
 
 #[cfg(test)]
@@ -63,7 +65,7 @@ type Key = (&'static str, &'static str, fn(&Value) -> bool);
 /// The schema of `spec` in the `MimicWorkload` CRD (`deploy/helm/mimic/templates/crd.yaml`), without
 /// `vm`. `local/spec_keys.txt` lists the same paths, and `scripts/check-chart.sh` compares it with
 /// the CRD. A change of a pattern, a range or an enumeration of the CRD must also change this table.
-const KEYS: [Key; 13] = [
+const KEYS: [Key; 14] = [
     ("spec", "deployment", |v| text(v, subdomain)),
     ("spec", "discovery", Value::is_object),
     ("spec.discovery", "redact", |v| {
@@ -77,6 +79,9 @@ const KEYS: [Key; 13] = [
     }),
     ("spec.mock", "match", |v| {
         text(v, |s| s.parse::<MatchPolicy>().is_ok())
+    }),
+    ("spec.mock", "matchHeaders", |v| {
+        list(v, MAX_MATCH_HEADERS, is_valid_match_header_name)
     }),
     ("spec.mock", "passthrough", |v| list(v, MAX_EXCLUDES, host)),
     ("spec.mock", "tcp", |v| {

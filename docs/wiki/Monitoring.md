@@ -102,6 +102,7 @@ curl -s http://localhost:8080/v1/workloads/demo/front/endpoints |
 | `/v1/workloads` | Each service that has data |
 | `/v1/workloads/<namespace>/<name>/endpoints` | What the service exposes (`inbound`) and calls (`outbound`) |
 | `/v1/workloads/<namespace>/<name>/openapi` | The list of the OpenAPI 3.1 documents. Add `/<id>` to read one. |
+| `/v1/workloads/<namespace>/<name>/missing` | The calls that got `599` in `mock`: [Find the calls to record](Mock-mode#find-the-calls-to-record) |
 | `/v1/map` | The services and the calls between them |
 | `/ui/` | The same data in a web page |
 
@@ -448,6 +449,11 @@ The `mimic-mock-load` dashboard has, in its *Load (sidecar)* row, the panel "Adm
 (`sum by (result) (rate(mimic_admission_requests_total[…]))`): a load test above the contract shows its
 refusals there, next to "Load requests received by result" (`mimic_load_inbound_total`, where they are
 `refused_admission`). A pod without a contract shows no admission data.
+
+Its generator panels separate the runs by `load_test` and `run` (the [identity of the run](Load-test#results)). In the row
+*Load (controller)*, the panels "Final requests of each run", "Final rate and end state of each run" and "Final latency
+p50, p99 of each run" show the final results, also for a run that is shorter than the scrape interval.
+The namespace of a run is in `run_namespace` there, because `namespace` is the namespace of the controller.
 
 ### Connect your own Prometheus and Grafana
 

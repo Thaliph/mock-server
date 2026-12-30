@@ -52,6 +52,7 @@ mod local;
 #[cfg(test)]
 mod local_tests;
 mod mesh;
+mod missing;
 pub mod vm;
 
 pub use admission::{BodyBudget, RateLimiter, ReviewCache};
@@ -413,6 +414,7 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
                 },
             ),
         )
+        .route(missing::ENDPOINT, post(missing::route))
         .route(
             "/v1/workloads/{deployment}/egress",
             // `any`, not `get`: axum would answer HEAD too and list it in `Allow`.

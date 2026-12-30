@@ -69,6 +69,8 @@ If the answer is `599` with `x-mimic-miss: 1`, there are three causes:
 - On a virtual machine or with Docker Compose, the sidecar did not get its mode from the controller yet. The access line has
   `"mock_miss":"mode_unknown"`. See [Virtual machines](VM#outages-restarts-and-changes).
 
+To see all the calls without a recording, see [Find the calls to record](#find-the-calls-to-record).
+
 The same fact is in the access log of `front`'s
 sidecar, the line has a `mock` field:
 
@@ -144,6 +146,50 @@ The sidecar answers from the **egress snapshot** of its own Deployment, and from
 4. **Miss.** No authority, endpoint or matching status: `599` with `x-mimic-miss: 1` and an empty body, at once.
    The destination is still not called. Each distinct miss is logged once per mock period (WARN `mock miss`, the
    path without its query).
+
+## Find the calls to record
+
+The controller keeps a list of the calls that got `599` because the recording does not have them. The page of the service
+in the UI shows it as "Calls without a recording". To read the list with `curl`, open the port of the controller as in
+[Reading the API](Reading-the-API), then do:
+
+```bash
+curl -s localhost:8080/v1/workloads/demo/front/missing | jq
+```
+
+```json
+{
+  "calls": [
+    {
+      "authority": "users.demo.svc:8080",
+      "count": 3,
+      "last_seen": "2026-12-29T15:04:05Z",
+      "method": "GET",
+      "pods": 1,
+      "reason": "no_match",
+      "template": "/users/{users_id}"
+    }
+  ],
+  "truncated": false
+}
+```
+
+| `reason` | Meaning | What to do |
+|---|---|---|
+| `authority` | There is no recording of this destination. | Record the call. |
+| `endpoint` | There is a recording of the destination, but not of this path and method. | Record the call. |
+| `no_match` | There is a recording of the endpoint, but not of this request. | Record the call, or set `spec.mock.match: lenient`. |
+| `connect`, `upgrade` | The call opens a tunnel or a WebSocket. mimic cannot mock it. | Let the destination pass: see [Settings](#settings). |
+
+To record the calls, set the mode to `discovery`, do the calls again, then set the mode to `mock`. The list stays while you
+record. It becomes empty when the pod goes into `mock` again.
+
+- A new call is in the list after 30 seconds at most (`MIMIC_DISCOVERY_PUSH_INTERVAL`).
+- The list has the 64 latest calls. `truncated` is `true` when there were more.
+- The list has no header, no query and no body. An identifier or a secret that mimic recognises in the path is replaced by a name, for example
+  `{users_id}`.
+- The controller forgets the list of a pod 24 hours after its last change.
+- With Docker Compose, two containers of one service share one entry: the list is that of the container that wrote last.
 
 ## Match policy
 
