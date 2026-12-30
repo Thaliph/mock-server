@@ -116,7 +116,8 @@ Add it to the bind mounts of your services if they do not have it.
 > - **The services that you intercept can call the UI.** They can read the recordings and add one. The UI is open on
 >   `localhost` only, not on your network.
 > - **Some calls are not intercepted, also in `mock`:** the calls to TCP port 53, and the calls of a process with UID
->   1337, or in a container with `NET_ADMIN` or `privileged: true`.
+>   1337, or in a container with `NET_ADMIN` or `privileged: true`. An app that runs as root can take this UID. See
+>   [Security](Security#accepted-limits).
 > - **After a restart of the daemon or of the laptop,** some first calls can be real, because no order of start exists.
 >   Do `docker compose restart` before you use a project in `mock`.
 > - All sidecars of a project use one token. Use one project for each developer.

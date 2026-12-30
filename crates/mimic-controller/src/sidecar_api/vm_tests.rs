@@ -46,6 +46,9 @@ pub(super) fn unique(prefix: &str) -> String {
     format!("{prefix}-{hex}")
 }
 
+const MISSING: &str = "/v1/workloads/pay/missing";
+const NO_CALL: &[u8] = br#"{"calls":[],"truncated":false}"#;
+
 fn jwt_with_payload(payload_json: &[u8]) -> String {
     let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let hdr = enc.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
@@ -487,6 +490,7 @@ async fn vm_04_authorisation_push_egress_claims_routes_and_observability() {
     for (method, path, body) in [
         (Method::POST, ENDPOINT, intermediate_body("pay")),
         (Method::POST, "/v1/workloads/pay/report", push_body()),
+        (Method::POST, MISSING, NO_CALL.to_vec()),
         (Method::GET, "/v1/workloads/pay/egress?format=1", vec![]),
     ] {
         let (status, _) = send(&h.vm_router, method, path, Some(&cred), body).await;
@@ -526,6 +530,17 @@ async fn vm_04_authorisation_push_egress_claims_routes_and_observability() {
         .await;
         assert_eq!(status, 403, "payload len {}", payload.len());
     }
+
+    // The list of the missing calls (#1027).
+    let (status, _) = send(
+        &h.vm_router,
+        Method::POST,
+        MISSING,
+        Some(&cred),
+        NO_CALL.to_vec(),
+    )
+    .await;
+    assert_eq!(status, 200);
 
     // Disallowed routes answer 404 with no TokenReview call.
     let reviews_before_404 = h.reviews.lock().unwrap().len();
@@ -605,10 +620,11 @@ async fn vm_05_short_intermediate_root_and_in_cluster_isolation() {
         .as_secs() as i64;
     assert!((x509.validity().not_after.timestamp() - (now_ts + 3600)).abs() <= 10);
 
-    // In-cluster listener refuses VM credential on all three routes with 403.
+    // In-cluster listener refuses VM credential on all four routes with 403.
     for (method, path, body) in [
         (Method::POST, ENDPOINT, intermediate_body("pay")),
         (Method::POST, "/v1/workloads/pay/report", push_body()),
+        (Method::POST, MISSING, NO_CALL.to_vec()),
         (Method::GET, "/v1/workloads/pay/egress?format=1", vec![]),
     ] {
         let (status, _) = send(&h.cluster_router, method, path, Some(&cred), body).await;

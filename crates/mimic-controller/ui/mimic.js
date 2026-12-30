@@ -384,17 +384,45 @@
     }).catch(failed);
   }
 
+  var MISSING_REASONS = {
+    authority: "No recording of this destination",
+    endpoint: "No recording of this path and method",
+    no_match: "Recorded, but not this request",
+    connect: "Tunnel: mimic cannot mock it",
+    upgrade: "WebSocket or other upgrade: mimic cannot mock it"
+  };
+
+  // The calls that got 599 in mock because no recording has them (MIS-09); nothing for an empty list.
+  function missingBlock(data) {
+    var calls = (data && data.calls) || [];
+    if (calls.length === 0) {
+      return [];
+    }
+    return [
+      el("h2", "Calls without a recording"),
+      el("p", "In mock, these calls got the status 599. To record them, set the mode to discovery and do " +
+        "the calls again." + (data.truncated ? " Only the latest calls are here." : "")),
+      table(["Last call", "Authority", "Method", "Path", "Reason", "Calls", "Pods"],
+        calls.map(function (c) {
+          return [c.last_seen, c.authority, c.method, c.template, MISSING_REASONS[c.reason] || c.reason,
+            c.count, c.pods];
+        }))
+    ];
+  }
+
   function workloadPage(ns, dep) {
     Promise.all([
       api(apiPath(ns, dep)),
       api(apiPath(ns, dep, "/endpoints")),
       api(apiPath(ns, dep, "/openapi")),
-      api(apiPath(ns, dep, "/loadtests"))
+      api(apiPath(ns, dep, "/loadtests")),
+      api(apiPath(ns, dep, "/missing"))
     ]).then(function (results) {
       var summary = results[0];
       var title = el("h1", ns + "/" + dep);
+      var missing = missingBlock(results[4]);
       if (summary === null) {
-        show([title, el("p", "No data")]);
+        show([title, el("p", "No data")].concat(missing));
         return;
       }
       var pods = Object.keys(summary.pods || {}).sort();
@@ -411,7 +439,8 @@
       show([
         title,
         table(["Endpoints", "Exchanges", "Sample bytes", "Last push"],
-          [[summary.endpoints, summary.exchanges, summary.sample_bytes, summary.last_push]]),
+          [[summary.endpoints, summary.exchanges, summary.sample_bytes, summary.last_push]])
+      ].concat(missing, [
         el("h2", "Pods"),
         table(["Pod", "Last push"], pods.map(function (pod) {
           return [pod, summary.pods[pod]];
@@ -432,16 +461,16 @@
         ),
         el("h2", "Load tests"),
         table(
-          ["Name", "Phase", "Reason", "Start", "End", "Requests", "Missed", "Statuses", "Errors",
+          ["Name", "Run", "Phase", "Reason", "Start", "End", "Requests", "Missed", "Statuses", "Errors",
             "RPS", "p99 \u00b5s"],
           runs.map(function (r) {
             var total = r.total || {};
             var latency = total.latencyMicros || {};
-            return [r.name, r.phase, r.reason, r.start, r.end, total.requests, total.missed,
+            return [r.name, r.run, r.phase, r.reason, r.start, r.end, total.requests, total.missed,
               pairs(total.statuses), pairs(total.errors), total.rps, latency.p99];
           })
         )
-      ]);
+      ]));
     }).catch(failed);
   }
 
@@ -658,7 +687,7 @@
               var total = r.total || {};
               var latency = total.latencyMicros || {};
               rows.push([link(id, workloadPath(ns, dep)), link(r.name || r.uid,
-                runPath(ns, dep, r.uid)), r.phase, r.reason, total.requests, total.rps,
+                runPath(ns, dep, r.uid)), r.run, r.phase, r.reason, total.requests, total.rps,
                 latency.p99, r.start, r.end]);
             });
           });
@@ -667,7 +696,7 @@
             return;
           }
           show([el("h1", "Load tests"), table(
-            ["Deployment", "Name", "Phase", "Reason", "Requests", "RPS", "p99 µs", "Start",
+            ["Deployment", "Name", "Run", "Phase", "Reason", "Requests", "RPS", "p99 µs", "Start",
               "End"], rows)]);
         });
       });
@@ -689,8 +718,8 @@
       show([
         el("h1", "Load test " + (run.name || uid)),
         back,
-        table(["Deployment", "Phase", "Reason", "Start", "End"],
-          [[ns + "/" + dep, run.phase, run.reason, run.start, run.end]]),
+        table(["Deployment", "Run", "Phase", "Reason", "Start", "End"],
+          [[ns + "/" + dep, run.run, run.phase, run.reason, run.start, run.end]]),
         el("h2", "Total"),
         table(["Requests", "Missed", "RPS", "Statuses", "p50 µs", "p90 µs", "p99 µs",
           "max µs"], [[total.requests, total.missed, total.rps, pairs(total.statuses),

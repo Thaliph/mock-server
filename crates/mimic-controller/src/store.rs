@@ -16,7 +16,7 @@ use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Limits, Report};
 use mimic_core::discovery::status::Meta as StatusMeta;
 use mimic_core::discovery::store::{Kind, Refusal, drop_expired, merge_bounded_json};
-use mimic_core::mock::valid_asset_digest;
+use mimic_core::mock::{MissingCalls, valid_asset_digest};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
@@ -206,6 +206,54 @@ redis.call('PEXPIRE', KEYS[6], ttl)
 return 1
 ";
 
+/// The most pods of a deployment whose missing calls are held (#1027).
+const MAX_MISSING_PODS: u64 = 64;
+
+/// Replaces the field of a pod in `:missing`, or removes it for an empty value. `KEYS[2]` is the
+/// index of the deployments of the namespace that have a list. Returns, with no change, 0 for a
+/// new pod when the hash holds `ARGV[3]` pods, and -1 for a new deployment when the index holds
+/// `ARGV[8]` deployments.
+const WRITE_MISSING: &str = r"
+if ARGV[2] == '' then
+  redis.call('HDEL', KEYS[1], ARGV[1])
+  if redis.call('EXISTS', KEYS[1]) == 0 then
+    redis.call('ZREM', KEYS[2], ARGV[7])
+  end
+  return 1
+end
+local now = tonumber(ARGV[6])
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', tostring(now - tonumber(ARGV[4])))
+if not redis.call('ZSCORE', KEYS[2], ARGV[7])
+  and redis.call('ZCARD', KEYS[2]) >= tonumber(ARGV[8]) then
+  return -1
+end
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0
+  and redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[3]) then
+  return 0
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('HPEXPIRE', KEYS[1], ARGV[4], 'FIELDS', 1, ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+redis.call('ZADD', KEYS[2], now, ARGV[7])
+redis.call('PEXPIRE', KEYS[2], ARGV[4])
+return 1
+";
+
+/// Gives the pulls of a deployment that no `MimicWorkload` names a place in its namespace (spec
+/// §7.7). `KEYS[1]` is the index, `ARGV[1]` the time, `ARGV[2]` the life of a place in ms, `ARGV[3]`
+/// the deployment and `ARGV[4]` the number of places. Returns 0, with no place, when all are taken.
+const ADMIT_PULL: &str = r"
+local now = tonumber(ARGV[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tostring(now - tonumber(ARGV[2])))
+if not redis.call('ZSCORE', KEYS[1], ARGV[3])
+   and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[4]) then
+  return 0
+end
+redis.call('ZADD', KEYS[1], now, ARGV[3])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return 1
+";
+
 /// Pins an immutable format-2 egress snapshot in Valkey under `:asset:<sha256>` and `:assets`
 /// with `MIMIC_STORE_TTL` (#611). `KEYS[3]` is `:asset-sources` and `ARGV[6]` the canonical
 /// `source` of an import, empty for a pin (#709). `KEYS[4..]` are the asset keys of the members
@@ -325,6 +373,8 @@ pub struct Keys {
     pub relayed: String,
     /// The normalised unquoted `ETag` of each pod's last egress pull (#610).
     pub sets: String,
+    /// The calls of each pod in `mock` that the recording does not have (#1027).
+    pub missing: String,
     /// Sorted set of live pinned mock asset digests for the deployment (#611).
     pub assets: String,
     /// Hash of the `source` of each imported asset, by digest (#709).
@@ -335,6 +385,10 @@ pub struct Keys {
     /// Bounded 1-minute outbound call buckets for windowed map views (spec §7.5, #973).
     pub map_buckets: String,
     pub ns_index: String,
+    /// The deployments of the namespace that have a `missing` key (#1027).
+    pub missing_index: String,
+    /// The deployments without a `MimicWorkload` whose pulls are noted (spec §7.7).
+    pub pulls_index: String,
     pub workloads: String,
     /// The deployment's name in `ns_index`.
     pub deployment: String,
@@ -370,12 +424,15 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         pulls: format!("{base}:pulls"),
         relayed: format!("{base}:relayed"),
         sets: format!("{base}:sets"),
+        missing: format!("{base}:missing"),
         assets: format!("{base}:assets"),
         asset_sources: format!("{base}:asset-sources"),
         seq: format!("{base}:seq"),
         sessions: format!("{base}:sessions"),
         map_buckets: format!("{base}:map_buckets"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
+        missing_index: format!("mimic:v1:ns:{namespace}:missing"),
+        pulls_index: format!("mimic:v1:ns:{namespace}:pulls"),
         workloads: WORKLOADS_KEY.to_string(),
         deployment: deployment.to_string(),
         member: format!("{namespace}/{deployment}"),
@@ -920,6 +977,8 @@ pub struct Store {
     sweep_sessions: redis::Script,
     /// The script of a pull in mock (spec §7.7).
     keep_mock: redis::Script,
+    write_missing: redis::Script,
+    admit_pull: redis::Script,
     writers: Semaphore,
     /// The cache of `MimicWorkload`s: the mode of a deployment decides what a write drops.
     workloads: OnceLock<Arc<WorkloadCache>>,
@@ -1104,6 +1163,8 @@ impl Store {
             script: redis::Script::new(WRITE),
             sweep_sessions: redis::Script::new(SWEEP_SESSIONS),
             keep_mock: redis::Script::new(KEEP_MOCK),
+            write_missing: redis::Script::new(WRITE_MISSING),
+            admit_pull: redis::Script::new(ADMIT_PULL),
             writers: Semaphore::new(MAX_WRITERS),
             workloads: OnceLock::new(),
             pull_writes: Arc::new(Semaphore::new(MAX_PULL_WRITES)),
@@ -1904,6 +1965,70 @@ impl Store {
         self.hash(&k.sets).await
     }
 
+    /// The missing calls of each pod of a deployment (spec §7.3 `:missing`). A field that does not
+    /// parse is left out, with one ERROR for each streak.
+    pub async fn missing(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<Vec<MissingCalls>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let fields = self.hash(&k.missing).await?;
+        let stored = fields.len();
+        // Written by a controller that checked it: the times are not after its own clock.
+        let lists: Vec<MissingCalls> = fields
+            .into_values()
+            .filter_map(|json| MissingCalls::parse(json.as_bytes(), u64::MAX))
+            .collect();
+        self.unreadable_streak(
+            namespace,
+            deployment,
+            "stored missing calls unreadable",
+            (stored - lists.len()) as u64,
+        );
+        Ok(lists)
+    }
+
+    /// Replaces the missing calls of `pod`; an empty list removes them. `TooLarge` when the
+    /// deployment already holds the lists of [`MAX_MISSING_PODS`] other pods, `Deployments` when
+    /// the namespace already holds the lists of `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments.
+    pub async fn write_missing(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        pod: &str,
+        list: &MissingCalls,
+    ) -> Result<(), StoreError> {
+        let k = keys(namespace, deployment).map_err(|_| StoreError::Name)?;
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
+        let json = if list.calls.is_empty() {
+            Vec::new()
+        } else {
+            list.to_json()
+        };
+        let mut conn = self.connection().await?;
+        let written = self
+            .write_missing
+            .key(&k.missing)
+            .key(&k.missing_index)
+            .arg(pod)
+            .arg(json)
+            .arg(MAX_MISSING_PODS)
+            .arg(ttl_ms.min(FIELD_TTL_MS))
+            .arg(ttl_ms)
+            .arg(now_ms())
+            .arg(&k.deployment)
+            .arg(self.config.max_deployments)
+            .invoke_async::<i64>(&mut conn)
+            .await;
+        match written {
+            Ok(1) => Ok(()),
+            Ok(-1) => Err(StoreError::Deployments),
+            Ok(_) => Err(StoreError::TooLarge),
+            Err(e) => Err(self.failed(e).await),
+        }
+    }
+
     async fn hash(&self, key: &str) -> Result<BTreeMap<String, String>, ReadError> {
         let mut conn = self
             .connection()
@@ -2238,6 +2363,8 @@ impl Store {
     /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), the
     /// checked `Mimic-Relayed` it sent (`:relayed`, removed when `None`, #608), and its normalised
     /// unquoted `ETag` (`:sets`, #610), in a task of its own: the answer never waits for Valkey.
+    /// Without a `MimicWorkload`, only `MIMIC_STORE_MAX_DEPLOYMENTS` deployments of a namespace are
+    /// noted.
     #[allow(clippy::too_many_arguments)]
     pub fn record_pull(
         self: &Arc<Self>,
@@ -2256,12 +2383,17 @@ impl Store {
             self.metrics.write("dropped");
             return;
         };
+        let limited = !self
+            .workloads
+            .get()
+            .is_some_and(|workloads| workloads.has(namespace, deployment));
         let store = self.clone();
         let pod = pod.to_string();
         tokio::spawn(async move {
             store
                 .write_pull(
                     &k,
+                    limited,
                     &pod,
                     mode,
                     relayed.as_deref(),
@@ -2277,6 +2409,7 @@ impl Store {
     async fn write_pull(
         &self,
         k: &Keys,
+        limited: bool,
         pod: &str,
         mode: &str,
         relayed: Option<&str>,
@@ -2295,6 +2428,35 @@ impl Store {
             self.metrics.write("error");
             return;
         };
+        let field_ttl_ms = ttl_ms.min(FIELD_TTL_MS);
+        if limited {
+            let admitted = self
+                .admit_pull
+                .key(&k.pulls_index)
+                .arg(now)
+                .arg(field_ttl_ms)
+                .arg(&k.deployment)
+                .arg(self.config.max_deployments)
+                .invoke_async::<i64>(&mut conn)
+                .await;
+            match admitted {
+                Ok(0) => {
+                    self.metrics.write("refused");
+                    let namespace = k.member.split('/').next().unwrap_or_default();
+                    if self.once(namespace, "", "pull notes limit reached") {
+                        let limit = self.config.max_deployments;
+                        tracing::warn!(namespace, limit, "pull notes limit reached");
+                    }
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.failed(e).await;
+                    self.metrics.write("error");
+                    return;
+                }
+            }
+        }
         let pull_value = match pod_uid {
             Some(uid)
                 if !uid.is_empty()
@@ -2322,7 +2484,7 @@ impl Store {
                 .ignore()
                 .cmd("HPEXPIRE")
                 .arg(key)
-                .arg(ttl_ms.min(FIELD_TTL_MS))
+                .arg(field_ttl_ms)
                 .arg("FIELDS")
                 .arg(1)
                 .arg(pod)

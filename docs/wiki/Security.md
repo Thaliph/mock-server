@@ -344,8 +344,8 @@ server, never an object body.
 With `vm.enabled` (off by default), a workload outside Kubernetes can use mimic ([Virtual machines](VM)).
 
 - **VM listener (8445):** HTTPS, **reachable from outside the cluster**, from `vm.sourceRanges` only. It serves
-  three routes: the intermediate certificate, the report push and the egress pull. It has its own connection cap,
-  rate limit and `TokenReview` limits.
+  four routes: the intermediate certificate, the report push, the list of missing calls and the egress pull. It has its
+  own connection cap, rate limit and `TokenReview` limits.
 - **VM credential:** a service account token of audience `mimic.platform.io` that is bound to one Secret. If you delete
   the Secret, the token is revoked. The `MimicWorkload` must name the service account in `spec.vm`.
 - **Short intermediates:** 1 hour. Thus a revoked credential keeps a CA for at most 1 hour.
@@ -421,7 +421,15 @@ The main ones (full list: [the spec](https://github.com/Thaliph/mock-server/blob
   retry budget (#446) a reset that every tier propagates can cost 4 tries per tier. A response the sidecar
   cannot frame closes the inbound connection while the mesh is on. See [Mesh](Mesh#limits).
 - **Capture is not a security boundary**: an app container with `NET_ADMIN`, or whose image runs as
-  UID 1337 without declaring it, escapes the redirection.
+  UID 1337 without declaring it, escapes the redirection. An app that runs as root can take the UID 1337 with the default
+  rights of a container. To prevent this, do both:
+  1. Run the app as a user that is not root and not 1337. If it must be root, remove the capabilities `SETUID` and `SETGID`
+     (`cap_drop` in Compose, `securityContext.capabilities.drop` in Kubernetes).
+  2. Forbid new privileges: `security_opt: ["no-new-privileges:true"]` in Compose, `allowPrivilegeEscalation: false` in
+     Kubernetes. **One of the two steps alone is not sufficient.**
+
+  An image that starts as root and then changes its user needs these capabilities: start it directly as this user.
+  To stop a hostile app, limit the network outside its container too: a `NetworkPolicy`, or an `internal` network in Compose.
 - **Mock.** Whoever may create or edit a `MimicWorkload` in a namespace decides the egress of every
   Deployment there. A mock replays samples with no state across calls. Roll back mimic only out of mock.
 - **Load tests.** Requests in flight at a switch out of mock can reach real destinations; the

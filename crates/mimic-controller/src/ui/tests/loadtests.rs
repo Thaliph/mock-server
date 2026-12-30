@@ -91,6 +91,7 @@ async fn ldt_19_list_is_newest_first_with_the_fields_of_a_run() {
     assert_eq!(uids, [LIVE, NEW, OLD], "{body}");
     let second = &runs[1];
     assert_eq!(second["name"], "second");
+    assert_eq!(second["run"], mimic_core::load::job::run_id(NEW)); // LDT-25
     assert_eq!(second["phase"], "Succeeded");
     assert_eq!(second["reason"], "Completed");
     assert_eq!(second["start"], "1970-01-01T00:33:20Z");
