@@ -5984,10 +5984,10 @@ Terms of this section:
     that the sidecar recorded before.
   - *Declared paths* (#986). `spec.discovery.paths` is the fourth list, with the variable
     `MIMIC_DISCOVERY_PATHS`. Until an answer carries `Mimic-Discovery-Paths`, only the variable
-    applies, and the sidecar records. A union of more than 64 entries is cut (§7), not refused. A controller older
-    than #986 sends no such header. The store (§7.3) knows the entries of `spec.discovery.paths` only:
-    a declared literal that is only in the variable can go into the parameter there, when its place passes the limit.
-    With no such header, the sidecar writes the WARN `workload list missing` once.
+    applies, and the sidecar records. A controller older than #986 never sends this header: the sidecar writes the
+    WARN `workload list missing` once. A union of more than 64 entries is cut (§7), not refused. The store (§7.3)
+    knows the entries of `spec.discovery.paths` only. Thus a declared literal that is only in the variable can go into
+    the parameter there, when its place passes the limit.
 - **Root.** The external sidecar gets its root before it is ready:
   1. If `MIMIC_TRUST_DIR/state/root.pem` holds a certificate, the sidecar uses it.
   2. Else the sidecar asks for an intermediate for at most 10 s. It writes the `root` of the
