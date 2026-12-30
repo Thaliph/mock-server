@@ -308,6 +308,11 @@ impl ServiceView {
     pub fn endpoint_count(&self) -> usize {
         self.endpoints.values().map(Vec::len).sum()
     }
+
+    /// The addresses of the endpoints, one for each port.
+    fn addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.endpoints.values().flatten().map(|e| e.ip)
+    }
 }
 
 /// Whether `new_gens`/`new_svcs` has a lower generation than `old_gens`/`old_svcs` for any shared
@@ -897,25 +902,7 @@ pub fn build_format(
         view.pending = Some(fit.take_pending());
     }
 
-    // A route that names a Service the view does not hold is left out of its Service.
-    let mut skipped_routes = BTreeSet::new();
-    let held: BTreeSet<String> = view.services.keys().cloned().collect();
-    for service in view.services.values_mut() {
-        service.routes.retain(|r| {
-            let Some(e) = by_name.get(&r.name) else {
-                return false;
-            };
-            let complete = e.compiled.targets().iter().all(|(s, _)| held.contains(s));
-            if !complete {
-                skipped_routes.insert(r.name.clone());
-                service.generations.remove(&format!(
-                    "httproute/{}/{}@{}",
-                    e.route.namespace, e.route.name, e.route.uid
-                ));
-            }
-            complete
-        });
-    }
+    let skipped_routes = leave_out_incomplete_routes(&mut view.services);
     let json = view.to_json();
     Built {
         etag: etag_for(view.format, &json),
@@ -1462,8 +1449,13 @@ impl Fit {
 /// without an entry is unmarked. On `mesh: false`, preserves `prev_v2` Services/ports/endpoints/strict
 /// with default policy and without routes or admission.
 ///
-/// The Services enter within `limits`, as in a view that the controller builds, those of `prev_v2`
-/// first. Else the next start could not read the saved view, and would lose the mode.
+/// Format 1 does not say which Services are strict. Thus a Service is strict too when it names an
+/// endpoint of a strict Service of `prev_v2`, unless `prev_v2` held it with this endpoint and said that
+/// it is not strict.
+///
+/// The Services enter within `limits`, as in a view that the controller builds: the strict ones of
+/// `prev_v2` first, then its others. Else the next start could not read the saved view, and would lose
+/// the mode.
 pub fn merge_format1_onto_format2(v1: &View, prev_v2: &View, limits: &Limits) -> View {
     let mut identities = prev_v2.identities.clone().unwrap_or_default();
     let mut fit = Fit {
@@ -1492,30 +1484,42 @@ pub fn merge_format1_onto_format2(v1: &View, prev_v2: &View, limits: &Limits) ->
     fit.endpoints = view.endpoint_count();
 
     let mut known: BTreeSet<(&str, IpAddr)> = BTreeSet::new();
+    let mut of_strict: BTreeSet<(&str, IpAddr)> = BTreeSet::new();
     for (ns, ips) in prev_v2.identities.iter().flatten() {
         known.extend(ips.keys().map(|ip| (ns.as_str(), *ip)));
     }
     for (key, service) in &prev_v2.services {
         let ns = namespace_of(key);
-        known.extend(service.endpoints.values().flatten().map(|e| (ns, e.ip)));
+        known.extend(service.addresses().map(|ip| (ns, ip)));
+        if service.strict {
+            of_strict.extend(service.addresses().map(|ip| (ns, ip)));
+        }
     }
 
     let from = if v1.mesh { v1 } else { prev_v2 };
     let mut keys: Vec<&String> = from.services.keys().collect();
-    keys.sort_by_key(|key| !prev_v2.services.contains_key(*key));
+    // The strict ones, the others of `prev_v2`, the new ones.
+    keys.sort_by_key(|key| {
+        prev_v2
+            .services
+            .get(*key)
+            .map_or(2, |s| u8::from(!s.strict))
+    });
     for key in keys {
+        let ns = namespace_of(key);
         let mut service = from.services[key].clone();
-        service.strict = prev_v2.services.get(key).is_some_and(|s| s.strict);
+        let before = prev_v2.services.get(key);
+        let had: BTreeSet<IpAddr> = before.iter().flat_map(|s| s.addresses()).collect();
+        service.strict = before.is_some_and(|s| s.strict)
+            || service
+                .addresses()
+                .any(|ip| of_strict.contains(&(ns, ip)) && !had.contains(&ip));
         if !v1.mesh {
             service.policy = super::policy::defaults();
             service.routes = Vec::new();
         }
-        let ns = namespace_of(key);
         let unknown: BTreeSet<IpAddr> = service
-            .endpoints
-            .values()
-            .flatten()
-            .map(|e| e.ip)
+            .addresses()
             .filter(|ip| !known.contains(&(ns, *ip)))
             .collect();
         let join = ServiceJoin {
@@ -1545,7 +1549,9 @@ fn namespace_of(key: &str) -> &str {
 }
 
 /// Leaves out each route that names a Service that `services` does not hold, with its generation.
-fn leave_out_incomplete_routes(services: &mut BTreeMap<String, ServiceView>) {
+/// Gives the names of these routes.
+fn leave_out_incomplete_routes(services: &mut BTreeMap<String, ServiceView>) -> BTreeSet<String> {
+    let mut left_out = BTreeSet::new();
     let held: BTreeSet<String> = services.keys().cloned().collect();
     for service in services.values_mut() {
         let ServiceView {
@@ -1565,8 +1571,10 @@ fn leave_out_incomplete_routes(services: &mut BTreeMap<String, ServiceView>) {
             if !complete {
                 let object = format!("httproute/{}@", route.name);
                 generations.retain(|key, _| !key.starts_with(&object));
+                left_out.insert(route.name.clone());
             }
             complete
         });
     }
+    left_out
 }
