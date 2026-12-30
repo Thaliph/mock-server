@@ -325,3 +325,49 @@ fn mck_30_a_sample_with_the_header_value_wins_over_one_recorded_before_the_list(
         );
     }
 }
+
+#[test]
+fn mck_31_a_listed_header_that_looks_volatile_is_still_compared() {
+    let allow = vec!["x-tenant".to_string()];
+    let redactor =
+        Redactor::default().with_allowed_outbound_headers(allow.iter().map(String::as_str));
+    // One call for each tenant: 3 observations, all distinct, are volatile (spec §6).
+    let set = record_each(&[
+        (&redactor, "alpha", r#"{"tenant":"alpha"}"#),
+        (&redactor, "beta", r#"{"tenant":"beta"}"#),
+        (&redactor, "gamma", r#"{"tenant":"gamma"}"#),
+    ]);
+    assert!(
+        serde_json::to_string(&set)
+            .expect("an egress set")
+            .contains(r#""request.header/x-tenant""#),
+        "the header must be volatile, else this test checks nothing"
+    );
+    let index = Index::build(set);
+    for tenant in ["alpha", "beta", "gamma"] {
+        let headers = [("x-tenant", tenant)];
+        let hit = index
+            .lookup_with_headers(
+                &redactor,
+                &make_request(&headers),
+                MatchPolicy::Strict,
+                &allow,
+            )
+            .expect("an exact sample");
+        let body = String::from_utf8(hit.answer.body.to_vec()).expect("a JSON text");
+        assert_eq!(body, format!(r#"{{"tenant":"{tenant}"}}"#));
+    }
+    let unknown = [("x-tenant", "delta")];
+    assert_eq!(
+        index
+            .lookup_with_headers(
+                &redactor,
+                &make_request(&unknown),
+                MatchPolicy::Strict,
+                &allow,
+            )
+            .unwrap_err(),
+        Miss::NoMatch,
+        "a tenant that was not recorded has no exact sample"
+    );
+}
