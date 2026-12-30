@@ -272,16 +272,18 @@ The controller is stateless; run two or more replicas (`controller.replicas`, de
 converge on one webhook certificate and one TLS seed, any replica can receive any push (applied once,
 by sequence number), and each computes the status (no leader; a pod count can differ by one at a window
 edge). `PodDisruptionBudget` `maxUnavailable: 1` and preferred anti-affinity spread them. Do not scale
-to 0 or drain both at once: the webhook then fails open, and each new pod in the selected scope
-starts without a sidecar. See [Pods without a sidecar](#pods-without-a-sidecar).
+to 0: the webhook then fails open, and each new pod in the selected scope starts without a sidecar.
+See [Pods without a sidecar](#pods-without-a-sidecar).
 
 A controller pod that stops still answers the webhook. It waits 5 s before `SIGTERM` (`preStop`
 sleep) while the Service removes its endpoint. After `SIGTERM`, each kept-alive connection closes
 with its next answer. With two or more replicas, a rolling update thus gives no pod without a
-sidecar, except in the cases of [Pods without a sidecar](#pods-without-a-sidecar). The same is true for a node drain,
-also when you drain the two nodes of the controller at the same time (measured on a cluster of 4 nodes). It is not true
-when the cluster needs more than 5 s to remove an endpoint, for example with a stopped or overloaded `kube-proxy` on
-the node of the API server: look for pods without a sidecar after the update.
+sidecar, except in the cases of [Pods without a sidecar](#pods-without-a-sidecar). The same is true for a node drain
+(measured on a cluster of 4 nodes). You can also drain the two nodes of the controller at the same time: the
+`PodDisruptionBudget` evicts one replica at a time.
+
+It is not true when the cluster needs more than 5 s to remove an endpoint. A stopped or overloaded `kube-proxy` on the
+node of the API server can cause this. Look for pods without a sidecar after an update or a drain.
 
 ## Pods without a sidecar
 

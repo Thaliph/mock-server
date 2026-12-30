@@ -14,6 +14,15 @@
 3. **Method**: kind with 1 control plane and 3 workers, the images and the chart of `v1.0.0-beta.1.rc.1` (it has #882),
    the loop of `inj_11`. A stopped `kube-proxy` (`kill -STOP`) on the control plane simulates a slow removal of the
    endpoint.
+
+   | Case | Creations | No answer of the webhook |
+   |---|---|---|
+   | 3 rolling updates | 5540 | 0 |
+   | 6 node drains | 6364 | 0 |
+   | 3 drains of both controller nodes at the same time | 5955 | 0 |
+   | 3 rolling updates, endpoints kept for 12 s | 5838 | 25 |
+   | 3 rolling updates, endpoints kept for 30 s | 5749 | 128 |
+
 4. **Limit**: one run for each case, on one machine. The images are not those of `main`.
 5. **Trap**: kind 0.30 cannot load an image in the node `v1.33.12` (containerd config version 4). `docker save` and
    `ctr -n k8s.io images import` in each node work.
