@@ -9,7 +9,8 @@
 #   INIT_IMAGE=ghcr.io/thaliph/mimic-init:$TAG  mimic-init image (built here unless SKIP_BUILD=1)
 #   CLUSTER=mimic-e2e                           kind cluster name
 #   NODE_IMAGE=kindest/node:v1.33.12@sha256:…    kind node image (default: kind's own)
-#   E2E_SUITE=all                               suite to run: all (default), core, discovery, or mesh-ha
+#   E2E_SUITE=all                               suite to run: all (default), core, discovery, mock, mesh, or resilience
+#   E2E_SECTION=                                optional single sec_* function to run standalone
 #   KEEP_CLUSTER=1                              keep the cluster afterwards (default: keep locally, delete in CI)
 set -Eeuo pipefail
 # A command that fails outside a condition ends the run: name it, so that no exit (141 from a SIGPIPE included) is
