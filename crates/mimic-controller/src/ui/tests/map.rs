@@ -808,3 +808,72 @@ async fn exp_27_map_namespace_filter_and_window_exclude_old_calls() {
         "1h window must include the 10 calls from 20 minutes ago"
     );
 }
+
+#[tokio::test]
+async fn exp_28_ui_saved_filters_retention_keyboard_and_non_color_cues() {
+    let app = with_store().await;
+    let body = json_of(&fetch(&app, "/v1/map?window=5m").await);
+    assert_eq!(body["retention"]["windowed_hours"], 24);
+    assert!(body["retention"]["report_retention_seconds"].is_number());
+    assert!(body["retention"]["out_of_retention"].is_boolean());
+    assert!(
+        body["retention"]["boundary_reason"].is_null()
+            || body["retention"]["boundary_reason"].is_string()
+    );
+
+    let js = mimic_js();
+    let css =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/mimic.css")).unwrap();
+    let html =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/pages/page.html"))
+            .unwrap();
+
+    for needle in [
+        "mimic.ui.filters.v1",
+        "mimic.ui.reducedMotion",
+        "map-retention",
+        "reset-filters",
+        "copy-filter-link",
+        "toggle-reduced-motion",
+        "aria-pressed",
+        "role",
+        "aria-live",
+        "keydown",
+        "kbd-help",
+        "tabindex",
+        "statusBadge",
+        "[ERR]",
+        "[WARN]",
+        "[MOCK]",
+        "[OK]",
+        "[RUN]",
+        "not declared",
+    ] {
+        assert!(js.contains(needle), "mimic.js lacks {needle}");
+    }
+    for needle in [
+        ".skip-link",
+        ":focus-visible",
+        ".controls-bar",
+        ".kbd-help",
+        ".badge",
+        ".badge-err",
+        ".badge-warn",
+        ".badge-ok",
+        ".badge-mock",
+        ".badge-info",
+        "prefers-reduced-motion: reduce",
+        "body.reduced-motion",
+    ] {
+        assert!(css.contains(needle), "mimic.css lacks {needle}");
+    }
+    assert!(html.contains("skip-link"), "page.html lacks skip-link");
+    assert!(
+        html.contains("href=\"#app\""),
+        "page.html skip link must target #app"
+    );
+    assert!(
+        html.contains("id=\"app\" tabindex=\"-1\""),
+        "page.html main must have tabindex=\"-1\""
+    );
+}
