@@ -46,7 +46,7 @@ pub struct EgressApi {
 /// One header of an answer.
 pub type Header = (&'static str, String);
 
-fn tls_config() -> (ServerConfig, String) {
+pub fn tls_config() -> (ServerConfig, String) {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];

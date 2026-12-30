@@ -384,17 +384,45 @@
     }).catch(failed);
   }
 
+  var MISSING_REASONS = {
+    authority: "No recording of this destination",
+    endpoint: "No recording of this path and method",
+    no_match: "Recorded, but not this request",
+    connect: "Tunnel: mimic cannot mock it",
+    upgrade: "WebSocket or other upgrade: mimic cannot mock it"
+  };
+
+  // The calls that got 599 in mock because no recording has them (MIS-09); nothing for an empty list.
+  function missingBlock(data) {
+    var calls = (data && data.calls) || [];
+    if (calls.length === 0) {
+      return [];
+    }
+    return [
+      el("h2", "Calls without a recording"),
+      el("p", "In mock, these calls got the status 599. To record them, set the mode to discovery and do " +
+        "the calls again." + (data.truncated ? " Only the latest calls are here." : "")),
+      table(["Last call", "Authority", "Method", "Path", "Reason", "Calls", "Pods"],
+        calls.map(function (c) {
+          return [c.last_seen, c.authority, c.method, c.template, MISSING_REASONS[c.reason] || c.reason,
+            c.count, c.pods];
+        }))
+    ];
+  }
+
   function workloadPage(ns, dep) {
     Promise.all([
       api(apiPath(ns, dep)),
       api(apiPath(ns, dep, "/endpoints")),
       api(apiPath(ns, dep, "/openapi")),
-      api(apiPath(ns, dep, "/loadtests"))
+      api(apiPath(ns, dep, "/loadtests")),
+      api(apiPath(ns, dep, "/missing"))
     ]).then(function (results) {
       var summary = results[0];
       var title = el("h1", ns + "/" + dep);
+      var missing = missingBlock(results[4]);
       if (summary === null) {
-        show([title, el("p", "No data")]);
+        show([title, el("p", "No data")].concat(missing));
         return;
       }
       var pods = Object.keys(summary.pods || {}).sort();
@@ -411,7 +439,8 @@
       show([
         title,
         table(["Endpoints", "Exchanges", "Sample bytes", "Last push"],
-          [[summary.endpoints, summary.exchanges, summary.sample_bytes, summary.last_push]]),
+          [[summary.endpoints, summary.exchanges, summary.sample_bytes, summary.last_push]])
+      ].concat(missing, [
         el("h2", "Pods"),
         table(["Pod", "Last push"], pods.map(function (pod) {
           return [pod, summary.pods[pod]];
@@ -441,7 +470,7 @@
               pairs(total.statuses), pairs(total.errors), total.rps, latency.p99];
           })
         )
-      ]);
+      ]));
     }).catch(failed);
   }
 

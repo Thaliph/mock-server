@@ -21,6 +21,7 @@ use mimic_sidecar::listener::{self, Direction, Shared, TunnelConfig, TunnelMetri
 use mimic_sidecar::load::{LoadConfig, Marker};
 use mimic_sidecar::mesh::certificate::{self, CertificateClient, CertificateState};
 use mimic_sidecar::mesh::{Follower, MeshConfig, MeshState};
+use mimic_sidecar::missing::MissingClient;
 use mimic_sidecar::mock::Mock;
 use mimic_sidecar::mode::{ModeConfig, ModeState};
 use mimic_sidecar::probes::{self, Probes};
@@ -217,6 +218,7 @@ async fn run(
     mode.redact_names = discovery.redact_names.clone();
     let discovery = Discovery::start(&discovery, pod)?;
     discovery.register(&mut metrics);
+    let missing_config = ship.clone();
     let shipper = discovery.shipper(ship).map_err(std::io::Error::other)?;
     let egress_metrics = EgressMetrics::default();
     egress_metrics.register(&mut metrics);
@@ -283,6 +285,8 @@ async fn run(
     );
     mock.register(&mut metrics);
     mock.set_passthrough(passthrough);
+    let missing =
+        MissingClient::new(missing_config, mock.clone()).map_err(std::io::Error::other)?;
     let external_target = external.as_ref().and_then(|_| egress.target.clone());
     let (notify_socket, sockets) = external.map_or((None, None), |e| (e.notify_socket, e.sockets));
     let puller =
@@ -394,6 +398,13 @@ async fn run(
             shipper
         })
     });
+    let missing = missing.map(|mut client| {
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            client.run(stop.wait()).await;
+            client
+        })
+    });
     // With shipping, the drain stops at three quarters of the grace: a drain held open by a request
     // that never ends must not leave the flush with nothing (spec §4.1, §7.2).
     let drain_grace = if shipping.is_some() {
@@ -421,9 +432,23 @@ async fn run(
             Some(task) => task.await.ok(),
             None => None,
         };
-        if let Some(mut shipper) = shipper {
-            shipper.flush(grace.saturating_sub(begun.elapsed())).await;
-        }
+        let missing = match missing {
+            Some(task) => task.await.ok(),
+            None => None,
+        };
+        let left = grace.saturating_sub(begun.elapsed());
+        tokio::join!(
+            async {
+                if let Some(mut shipper) = shipper {
+                    shipper.flush(left).await;
+                }
+            },
+            async {
+                if let Some(mut missing) = missing {
+                    missing.drain(left).await;
+                }
+            }
+        );
     };
     // Ready once the listeners accept connections and the first view is in, or has been waited
     // for (spec §7.9). An external sidecar, once its mode is known (spec §7.11, #900): the app then

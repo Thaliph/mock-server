@@ -27,6 +27,10 @@ hour, and remove a line when a script or a hook makes it impossible.
   resets, keepalive and access lines. `scripts/test-mesh-receiver.sh` does it for the receiver.
 - **Known flakes:** the load job `adm_61` (#809). Read the log before you run a job again, and run it again once only.
 
+- **A key in Valkey that a caller can create needs a limit for each namespace,** with a test against
+  `MIMIC_STORE_MAX_DEPLOYMENTS`. A limit for each deployment is not sufficient.
+- **A new client of the sidecar needs one test with the binary.** The tests in process pass also when `main.rs` never starts it.
+
 ## Shell
 
 - **A pipe hides the exit status.** Never `check | tail && git push`. Write the output to a file, keep `$?`, then push.

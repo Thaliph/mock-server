@@ -12,7 +12,8 @@
 //! 7. an egress set, as `EgressSet::from_json` reads it. A set it refuses is replaced by the
 //!    projection of the outbound part of a recorded report, so that the request parts always
 //!    meet a real set;
-//! 8. a `Mimic-Relayed` value (spec §7.7, MTC-06), as a sidecar would send it.
+//! 8. a `Mimic-Relayed` value (spec §7.7, MTC-06), as a sidecar would send it;
+//! 9. a list of missing calls (spec §7.2, MIS-10), as a sidecar would send it.
 //!
 //! A canary (a 32-character string) is added to the request's query, headers and body. The
 //! signature, the lookup, the tiers and the answer never panic, and every answer is a miss or
@@ -20,20 +21,23 @@
 //! authority or from the fixed values, and the canary is not in it (unless the set holds it).
 //! The lookup runs with both policies, and `strict` and `lenient` agree as MSX-01 says. The latency draw stays within 300 s. The `Mimic-Relayed` check never panics; what it accepts
 //! holds 1 to 8 destinations, and its canonical form is at most 512 bytes and passes the check
-//! unchanged.
+//! unchanged. The check of a list of missing calls never panics; what it accepts has no secret in a
+//! path, is at most 32 KiB and passes the check unchanged, as each list of a sidecar does.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use mimic_core::discovery::egress::EgressSet;
-use mimic_core::discovery::redact::Redactor;
+use mimic_core::discovery::redact::{Redactor, segment_rule};
 use mimic_core::discovery::report::Report;
 use mimic_core::discovery::sample::Payload;
+use mimic_core::discovery::scope::authority_key;
 use mimic_core::grpc::frame::Parser;
 use mimic_core::grpc::wire::Message;
 use mimic_core::mock::{
-    Index, MAX_DELAY_MS, MAX_RELAYED, MAX_RELAYED_BYTES, MatchPolicy, Miss, Random, Relayed,
-    Request, Tier, draw, signature,
+    Index, MAX_DELAY_MS, MAX_MISSING, MAX_MISSING_BYTES, MAX_RELAYED, MAX_RELAYED_BYTES,
+    MatchPolicy, Miss, MissingCall, MissingCalls, MissingTable, Random, Relayed, Request, Tier,
+    draw, merge_missing, signature,
 };
 
 const PUSH: usize = 16;
@@ -167,6 +171,28 @@ fn check_relayed(part: &[u8]) {
     }
 }
 
+/// The check of a list of missing calls (spec §7.2): bounded, with no secret in a path, and what
+/// it gives is a fixed point.
+fn check_missing(part: &[u8]) -> Option<MissingCalls> {
+    let list = MissingCalls::parse(part, 100)?;
+    assert!(list.calls.len() <= MAX_MISSING);
+    for call in &list.calls {
+        assert!(call.last_seen <= 100);
+        assert!(segment_rule(&call.method).is_none());
+        for segment in call.template.split('/') {
+            assert!(segment_rule(segment).is_none() && !segment.contains('@'));
+        }
+    }
+    let json = list.to_json();
+    assert!(json.len() <= MAX_MISSING_BYTES);
+    // The JSON has the latest calls first.
+    let again = MissingCalls::parse(&json, 100).expect("a checked list");
+    assert_eq!(again.to_json(), json);
+    let (merged, _) = merge_missing([list.clone(), again]);
+    assert!(merged.len() <= MAX_MISSING);
+    Some(list)
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut parts = data.split(|b| *b == 0);
     let mut next = || parts.next().unwrap_or_default();
@@ -180,6 +206,7 @@ fuzz_target!(|data: &[u8]| {
     let body = next();
     let set = set_of(next());
     check_relayed(next());
+    check_missing(next());
     let seed = data.iter().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
     });
@@ -206,6 +233,23 @@ fuzz_target!(|data: &[u8]| {
         headers: &headers,
         body: (!body.is_empty()).then_some(body),
     };
+    // The list of a sidecar with this call: the controller takes it as it is.
+    let call = MissingCall::new(
+        Miss::NoMatch,
+        authority_key(request.target, 80, None, request.dst),
+        &method,
+        &path,
+        flags & 4 != 0,
+    );
+    // The mock reads the method and the path of a parsed HTTP request.
+    let token = !method.is_empty() && method.bytes().all(|b| b.is_ascii_graphic());
+    if let Some(call) = call.filter(|_| token) {
+        let mut table = MissingTable::default();
+        table.record(call, 50);
+        let (_, list) = table.snapshot();
+        assert_eq!(check_missing(&list.to_json()), Some(list));
+    }
+
     let redactor = Redactor::default();
     let sig = signature(&redactor, &request);
     let canary = !set.to_json().unwrap_or_default().contains(CANARY);

@@ -79,8 +79,9 @@ are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` 
 **`docker compose up` fails, or a service has no network.** See the table in
 [Restarts](Docker-Compose#restarts).
 
-**The service gets the status `599`.** It is in `mock`, and mimic has no recording of this request. The log of
-`<service>-mimic` has a `mock miss` line with the path. See [Mock mode](Mock-mode).
+**The service gets the status `599`.** It is in `mock`, and mimic has no recording of this request. To see
+the calls without a recording: open `http://localhost:8080/ui/workloads/local/<service>`. See
+[Find the calls to record](Mock-mode#find-the-calls-to-record).
 
 **A database or a socket is closed in `mock`.** See
 [Databases, brokers and WebSockets](Docker-Compose#databases-brokers-and-websockets).

@@ -102,6 +102,7 @@ curl -s http://localhost:8080/v1/workloads/demo/front/endpoints |
 | `/v1/workloads` | Each service that has data |
 | `/v1/workloads/<namespace>/<name>/endpoints` | What the service exposes (`inbound`) and calls (`outbound`) |
 | `/v1/workloads/<namespace>/<name>/openapi` | The list of the OpenAPI 3.1 documents. Add `/<id>` to read one. |
+| `/v1/workloads/<namespace>/<name>/missing` | The calls that got `599` in `mock`: [Find the calls to record](Mock-mode#find-the-calls-to-record) |
 | `/v1/map` | The services and the calls between them |
 | `/ui/` | The same data in a web page |
 
