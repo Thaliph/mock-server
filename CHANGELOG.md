@@ -110,7 +110,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
-- **Views of the mesh.** The build of large views no longer holds up the other requests of the controller.
+- **Views of the mesh.** The build of large views no longer holds up the other requests of the controller, and a namespace
+  with many of them does not hold up the views of the others.
+- **Mock.** The sidecar no longer panics at the end of its grace period when a client stopped inside the head of a request,
+  after 1 s of silence, with `MIMIC_MOCK_PASSTHROUGH` set. Only this connection was concerned, and it closes as the others do.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`
   and `invalid`, as in the sidecars. **Check your alerts** if they use the old values.

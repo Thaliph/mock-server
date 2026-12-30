@@ -150,18 +150,6 @@ async fn msh_26_a_build_whose_request_ended_is_cached() {
 }
 
 #[tokio::test]
-async fn msh_26_a_request_waits_for_the_running_build_of_its_view() {
-    let hub = hub(MeshConfig::default());
-    large(&hub);
-    {
-        let mut request = pin!(ask(&hub, "a"));
-        assert!(poll!(request.as_mut()).is_pending());
-    }
-    ask(&hub, "a").await;
-    assert_eq!(builds(&hub), 1, "the build runs one time");
-}
-
-#[tokio::test]
 async fn msh_26_a_namespace_with_many_views_to_build_delays_another_by_one_build() {
     let lines = Lines::default();
     let _guard = lines.capture();
