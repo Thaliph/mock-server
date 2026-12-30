@@ -47,7 +47,7 @@ class Fnd10E2eSuites(unittest.TestCase):
         suite_arrays = dict(SUITE_ARRAY_RE.findall(self.e2e_text))
         self.assertEqual(
             set(suite_arrays),
-            {"SUITE_CORE", "SUITE_DISCOVERY", "SUITE_MESH_HA"},
+            {"SUITE_CORE", "SUITE_DISCOVERY", "SUITE_MOCK", "SUITE_MESH", "SUITE_RESILIENCE"},
         )
 
         assigned = []
@@ -122,9 +122,9 @@ class Fnd10E2eSuites(unittest.TestCase):
     def test_fnd_10_prod_valkey_ha_runs_last_in_last_suite(self):
         sm = SUITES_RE.search(self.e2e_text)
         self.assertIsNotNone(sm)
-        self.assertEqual(sm.group(1).split()[-1], "mesh-ha")
+        self.assertEqual(sm.group(1).split()[-1], "resilience")
         suite_arrays = dict(SUITE_ARRAY_RE.findall(self.e2e_text))
-        self.assertEqual(suite_arrays["SUITE_MESH_HA"].split()[-1], "sec_prod_valkey_ha")
+        self.assertEqual(suite_arrays["SUITE_RESILIENCE"].split()[-1], "sec_prod_valkey_ha")
 
 
 class JrnTimingJson(unittest.TestCase):
@@ -223,6 +223,62 @@ class Vm586E2eSteps(unittest.TestCase):
             self.assertFalse(calls.exists(), "a refused name reached kind")
             self.assertNotEqual(run("mimic-vm-guard").returncode, 0)
             self.assertEqual(calls.read_text(encoding="utf-8"), "get clusters\n")
+
+
+class E2eBaselineAndReportingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.e2e_text = E2E_SH.read_text(encoding="utf-8")
+        cls.ci_text = CI_YML.read_text(encoding="utf-8")
+
+    def test_875_list_sections_and_invalid_section_exit_two(self):
+        defined = set(SEC_DEF_RE.findall(self.e2e_text))
+        proc = subprocess.run(
+            ["bash", str(E2E_SH), "--list-sections"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        listed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(set(listed), defined)
+
+        bad = subprocess.run(
+            ["bash", str(E2E_SH), "--section", "invalid"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(bad.returncode, 2)
+
+    def test_875_baseline_chart_reset_between_sections(self):
+        self.assertIn("CHART_DIRTY=", self.e2e_text)
+        self.assertRegex(self.e2e_text, r"(?m)^ensure_baseline_chart\(\)\s*\{")
+        m = re.search(r"(?m)^run_suite\(\)\s*\{(.*?)^\}", self.e2e_text, re.S)
+        self.assertIsNotNone(m, "run_suite() not found")
+        self.assertIn("ensure_baseline_chart", m.group(1))
+
+    def test_875_ci_ok_reports_failed_vs_cancelled_and_writes_summary(self):
+        m = re.search(r"(?m)^  ci-ok:\n(.*?)\Z", self.ci_text, re.S)
+        self.assertIsNotNone(m, "ci-ok job not found in ci.yml")
+        body = m.group(1)
+        for marker in ("FAILED:", "CANCELLED:", "GITHUB_STEP_SUMMARY"):
+            self.assertIn(marker, body, f"ci-ok lacks {marker}")
+        self.assertIn("fail-fast: true", self.ci_text)
+
+    def test_875_timing_flake_helper_exists_and_pins_two_cpus(self):
+        helper = ROOT / "scripts" / "check-timing-flake.sh"
+        self.assertTrue(helper.exists(), "scripts/check-timing-flake.sh missing")
+        self.assertTrue(os.access(helper, os.X_OK), "scripts/check-timing-flake.sh must be executable")
+        text = helper.read_text(encoding="utf-8")
+        self.assertIn("taskset -c 0,1", text)
+        proc = subprocess.run(
+            [str(helper)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2)
 
 
 if __name__ == "__main__":
