@@ -210,7 +210,7 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_CLUSTER_NAME` | `local` | Name of the cluster in the view. 1-63 characters of `a-z`, `0-9`, `-`. |
 | `MIMIC_MESH_WATCH_TIMEOUT` | `30s` | A held view request ends `304` after this long without a change. 100ms-10m. |
 | `MIMIC_MESH_DEBOUNCE` | `100ms` | Changes are coalesced for this long, doubled up to 1s while they keep arriving. 10ms-1s. |
-| `MIMIC_MESH_VIEW_CACHE_BYTES` | `64Mi` | Built views cached per replica, least recently used out first. At least `MIMIC_MESH_MAX_VIEW_BYTES`, at most 4Gi. |
+| `MIMIC_MESH_VIEW_CACHE_BYTES` | `64Mi` | Built views cached per replica, least recently used out first. At least twice `MIMIC_MESH_MAX_VIEW_BYTES` and `8Mi`, at most 4Gi: a view and its gzip copy. |
 | `MIMIC_MESH_MAX_SERVICES`, `MIMIC_MESH_MAX_ENDPOINTS`, `MIMIC_MESH_MAX_VIEW_BYTES` | `1024`, `10000`, `4Mi` | Bounds of one view: 1-100000, 1-1000000, 64Ki-256Mi. A view over a bound is served truncated (`mimic_mesh_view_truncated_total`). |
 | `MIMIC_MESH_STALE_AFTER`, `MIMIC_MESH_STARTUP_WAIT` | `60s`, `2s` | Not used by the controller: written to the sidecars it injects (1s-1h and 0s-1m). The sidecars also read `MIMIC_MESH` (always written by the webhook; `off` when unset) and, when they differ from the defaults, the three bounds above. |
 | `MIMIC_SIDECAR_API_MAX_WATCHES` | `10000` | Held view requests at once per replica, 1-1000000; over it `503` with `Retry-After: 1`. |

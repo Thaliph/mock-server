@@ -114,6 +114,8 @@ impl MeshConfig {
             64 * KIB,
             256 * MIB,
         )?;
+        // The cache holds a view with its gzip copy: without that, each request would build it again.
+        let min_cache_bytes = 2 * max_view_bytes.max(defaults.limits.max_view_bytes as u64);
         Ok(MeshConfig {
             enabled,
             tls_mode,
@@ -138,8 +140,8 @@ impl MeshConfig {
             cache_bytes: size(
                 env,
                 "MIMIC_MESH_VIEW_CACHE_BYTES",
-                defaults.cache_bytes,
-                max_view_bytes,
+                defaults.cache_bytes.max(min_cache_bytes),
+                min_cache_bytes,
                 4 * GIB,
             )?,
             max_watches: number(

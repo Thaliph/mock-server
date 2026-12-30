@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use mimic_core::Mode;
@@ -24,7 +26,8 @@ use mimic_core::mesh::view::FORMAT;
 use mimic_core::mesh::view::{Limits, build_format};
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch};
-use tracing::dispatcher;
+use tracing::dispatcher::{self, Dispatch};
+use tracing::instrument::WithSubscriber;
 
 use super::config::MeshConfig;
 use super::convert::{ConfigObserved, Key, RouteObserved};
@@ -38,6 +41,14 @@ const MAX_DEBOUNCE: Duration = Duration::from_secs(1);
 /// The views built at the same time. A build uses one CPU for the whole of it: the webhook, the
 /// sidecar API and the probes need the others.
 const MAX_BUILDS: usize = 2;
+
+/// How long after its build a view of an older publication is still served (spec §7.2).
+const OLDER_VIEW_FOR: Duration = Duration::from_secs(60);
+
+/// The `ETag`s whose last publication the hub remembers, and the longest one: a request can hold any
+/// text.
+const MAX_KNOWN: usize = 8192;
+const MAX_ETAG: usize = 130;
 
 /// What a watch delivers, as `kube::runtime::watcher::Event` does.
 #[derive(Debug, Clone, PartialEq)]
@@ -226,6 +237,7 @@ impl CacheKey {
 struct Slot {
     epoch: u64,
     entry: Arc<Entry>,
+    built: tokio::time::Instant,
     used: u64,
 }
 
@@ -234,6 +246,8 @@ struct Cache {
     slots: BTreeMap<CacheKey, Slot>,
     bytes: u64,
     tick: u64,
+    /// The newest publication that each `ETag` can be of ([`Cache::note`]).
+    known: BTreeMap<String, u64>,
 }
 
 impl Cache {
@@ -241,6 +255,32 @@ impl Cache {
         let entry = self.slots.remove(key)?.entry;
         self.bytes = self.bytes.saturating_sub(entry.cost());
         Some(entry)
+    }
+
+    /// Notes that the view `etag` is of the publication `epoch`, or of an older one. The oldest ones are
+    /// forgotten first: a request that holds one of them waits for the newest view.
+    fn note(&mut self, etag: &str, epoch: u64) {
+        if let Some(known) = self.known.get_mut(etag) {
+            *known = epoch.max(*known);
+            return;
+        }
+        if self.known.len() >= MAX_KNOWN {
+            let oldest = self.known.values().min().copied();
+            self.known.retain(|_, epoch| Some(*epoch) != oldest);
+        }
+        self.known.insert(etag.to_string(), epoch);
+    }
+
+    /// The view of `key` of an older publication, for a request that holds `held`: only one built a
+    /// short time ago, and never one that is older than the view that the request holds.
+    fn older(&self, key: &CacheKey, held: &[&str]) -> Option<Arc<Entry>> {
+        let slot = self.slots.get(key)?;
+        let newer = match held {
+            [] => true,
+            [held] => self.known.get(*held).is_some_and(|of| *of < slot.epoch),
+            _ => false,
+        };
+        (newer && slot.built.elapsed() < OLDER_VIEW_FOR).then(|| slot.entry.clone())
     }
 }
 
@@ -393,6 +433,47 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
             // The runtime stops before the work started: the caller ends with it.
             Err(_) => std::future::pending().await,
         },
+    }
+}
+
+/// Work that goes on in a task of its own when the request that waits for it ends.
+struct Outlive<T: Send + 'static> {
+    /// `None` after its end.
+    work: Option<Pin<Box<dyn Future<Output = T> + Send>>>,
+    logs: Dispatch,
+}
+
+impl<T: Send + 'static> Outlive<T> {
+    fn new(work: impl Future<Output = T> + Send + 'static) -> Outlive<T> {
+        Outlive {
+            work: Some(Box::pin(work)),
+            logs: dispatcher::get_default(Clone::clone),
+        }
+    }
+}
+
+impl<T: Send + 'static> Future for Outlive<T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        // Taken out for the poll: work that panics does not go on.
+        let Some(mut work) = self.work.take() else {
+            return Poll::Pending;
+        };
+        let done = work.as_mut().poll(cx);
+        if done.is_pending() {
+            self.work = Some(work);
+        }
+        done
+    }
+}
+
+impl<T: Send + 'static> Drop for Outlive<T> {
+    fn drop(&mut self) {
+        if let (Some(work), Ok(runtime)) = (self.work.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(work.with_subscriber(self.logs.clone()));
+        }
     }
 }
 
@@ -813,7 +894,7 @@ impl Hub {
         namespace: &str,
         name: &str,
     ) -> Option<Arc<Entry>> {
-        self.gateway_view_format(published, namespace, name, FORMAT)
+        self.gateway_view_format(published, namespace, name, FORMAT, None)
             .await
     }
 
@@ -823,6 +904,7 @@ impl Hub {
         namespace: &str,
         name: &str,
         format: u32,
+        older_than: Option<&[&str]>,
     ) -> Option<Arc<Entry>> {
         let key = CacheKey::Gateway {
             namespace: namespace.to_string(),
@@ -830,7 +912,7 @@ impl Hub {
             format,
         };
         let (ns, name) = (namespace.to_string(), name.to_string());
-        self.view_or_build(key, published, move |published, _| {
+        self.view_or_build(key, published, older_than, move |published, _| {
             let (snapshot, attached) = (&published.snapshot, &published.attached);
             let gateway_id = format!("{ns}/{name}");
             let view = gateway_view::build_format(snapshot, attached, &gateway_id, format)?;
@@ -872,12 +954,18 @@ impl Hub {
         held: &[&str],
         on_hold: &(dyn Fn() + Send + Sync),
     ) -> Answer {
-        self.answer_with(namespace, pod, held, on_hold, |published| async move {
-            check_gateway(&published, namespace, gateway)?;
-            self.gateway_view_format(&published, namespace, gateway, format)
-                .await
-                .ok_or(Answer::NotFound)
-        })
+        self.answer_with(
+            namespace,
+            pod,
+            held,
+            on_hold,
+            |published, older| async move {
+                check_gateway(&published, namespace, gateway)?;
+                self.gateway_view_format(&published, namespace, gateway, format, older)
+                    .await
+                    .ok_or(Answer::NotFound)
+            },
+        )
         .await
     }
 
@@ -948,6 +1036,7 @@ impl Hub {
         deployment: &str,
         mode: Mode,
         format: u32,
+        older_than: Option<&[&str]>,
     ) -> Arc<Entry> {
         let own = published
             .own
@@ -960,7 +1049,7 @@ impl Hub {
             own,
         };
         let (ns, name) = (namespace.to_string(), deployment.to_string());
-        self.view_or_build(key, published, move |published, limits| {
+        self.view_or_build(key, published, older_than, move |published, limits| {
             let snapshot = &published.snapshot;
             let view = build_format(snapshot, &ns, &name, mode, limits, format);
             let built = built!(view);
@@ -980,13 +1069,55 @@ impl Hub {
         .expect("mesh view always builds")
     }
 
+    /// The view of `key` of `published` or of a newer publication. `None`: there is no such view.
+    ///
+    /// `older_than` holds the `ETag`s of a request that can also get a view of an older publication, when
+    /// the newest one is late (spec §7.2). Without that, a publication during each build and a request
+    /// shorter than a build give no view at all.
+    async fn view_or_build(
+        self: &Arc<Self>,
+        key: CacheKey,
+        published: &Arc<Published>,
+        older_than: Option<&[&str]>,
+        build: impl FnOnce(&Published, &Limits) -> Option<Built> + Send + 'static,
+    ) -> Option<Arc<Entry>> {
+        if let Some([held]) = older_than
+            && held.len() <= MAX_ETAG
+        {
+            self.note_held(held, published.epoch);
+        }
+        let mut newest = std::pin::pin!(self.newest(key.clone(), published, build));
+        loop {
+            tokio::select! {
+                biased;
+                entry = &mut newest => return entry,
+                () = tokio::time::sleep(self.config.older_view_after), if older_than.is_some() => {
+                    let older = lock(&self.cache).older(&key, older_than.unwrap_or_default());
+                    if older.is_some() {
+                        return older;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes the `ETag` that a request holds: no publication after `epoch` is the origin of this view,
+    /// so a view of a later one is newer.
+    fn note_held(&self, etag: &str, epoch: u64) {
+        let mut cache = lock(&self.cache);
+        if !cache.known.contains_key(etag) {
+            cache.note(etag, epoch);
+        }
+    }
+
     /// The cached view of `key`, else the one that `build` makes from `published`. `None`: there
     /// is no such view.
     ///
     /// The build, the gzip copy and the cache are the work of a blocking thread. A large view takes
     /// seconds: on a worker, it would stop the requests of the webhook, whose timeout is 2 s. The
-    /// request can also end before the build: its view is cached for the next one.
-    async fn view_or_build(
+    /// request can also end before the build, or while the build waits: its view is cached for the next
+    /// one.
+    async fn newest(
         self: &Arc<Self>,
         key: CacheKey,
         published: &Arc<Published>,
@@ -1002,22 +1133,26 @@ impl Hub {
         if let Some(entry) = self.cached(&key, epoch) {
             return Some(entry);
         }
-        let namespace = self.namespaces.wait(key.namespace().to_string()).await;
-        let permit = self.builds.clone().acquire_owned().await;
+        // From here the work holds the turn of the view: there is one at most for each key.
         let (hub, published) = (self.clone(), published.clone());
-        blocking(move || {
-            // Until the end of the build, also when the request that asked for it is gone.
-            let _turns = (view, namespace, permit);
-            // What the build reads goes first.
-            let published = published;
-            let started = Instant::now();
-            let Some(built) = build(&published, &hub.config.limits) else {
-                hub.forget(&key);
-                return None;
-            };
-            let entry = hub.record_built(built, started);
-            hub.admit(key, epoch, &entry);
-            Some(entry)
+        Outlive::new(async move {
+            let namespace = hub.namespaces.wait(key.namespace().to_string()).await;
+            let permit = hub.builds.clone().acquire_owned().await;
+            blocking(move || {
+                // Until the end of the build.
+                let _turns = (view, namespace, permit);
+                // What the build reads goes first.
+                let published = published;
+                let started = Instant::now();
+                let Some(built) = build(&published, &hub.config.limits) else {
+                    hub.forget(&key);
+                    return None;
+                };
+                let entry = hub.record_built(built, started);
+                hub.admit(key, epoch, &entry);
+                Some(entry)
+            })
+            .await
         })
         .await
     }
@@ -1056,12 +1191,19 @@ impl Hub {
 
     /// Caches a view, least recently used out first; a view over the whole budget is not cached.
     fn admit(&self, key: CacheKey, epoch: u64, entry: &Arc<Entry>) {
+        let log_key = key.clone();
+        if self.replace(key, epoch, entry) {
+            // Without the lock of the cache: a write of a log line can wait.
+            log_key.log_change(&entry.etag);
+        }
+    }
+
+    /// Whether the cache did not hold a view of this `ETag` for `key`.
+    fn replace(&self, key: CacheKey, epoch: u64, entry: &Arc<Entry>) -> bool {
         let mut cache = lock(&self.cache);
+        cache.note(&entry.etag, epoch);
         let old = cache.remove(&key);
         let changed = old.is_none_or(|old| old.etag != entry.etag);
-        if changed {
-            key.log_change(&entry.etag);
-        }
         let size = entry.cost();
         if size <= self.config.cache_bytes {
             while cache.bytes + size > self.config.cache_bytes {
@@ -1076,11 +1218,13 @@ impl Hub {
             let slot = Slot {
                 epoch,
                 entry: entry.clone(),
+                built: tokio::time::Instant::now(),
                 used: cache.tick,
             };
             cache.slots.insert(key, slot);
         }
         self.count_cache(&cache);
+        changed
     }
 
     /// Drops the view of `key` from the cache: there is no such view any more.
@@ -1171,32 +1315,40 @@ impl Hub {
         held: &[&str],
         on_hold: &(dyn Fn() + Send + Sync),
     ) -> Answer {
-        self.answer_with(namespace, pod, held, on_hold, |published| async move {
-            if published.epoch == 0 || !published.synced {
-                return Err(Answer::NotReady);
-            }
-            Ok(self
-                .view(&published, namespace, deployment, mode(), format)
-                .await)
-        })
+        self.answer_with(
+            namespace,
+            pod,
+            held,
+            on_hold,
+            |published, older| async move {
+                if published.epoch == 0 || !published.synced {
+                    return Err(Answer::NotReady);
+                }
+                Ok(self
+                    .view(&published, namespace, deployment, mode(), format, older)
+                    .await)
+            },
+        )
         .await
     }
 
-    async fn answer_with<F, Fut>(
+    /// `resolve` finds the view in a publication. Its second value is for the first look only, which has
+    /// a limit of time: what [`Hub::view_or_build`] calls `older_than`.
+    async fn answer_with<'h, F, Fut>(
         &self,
         namespace: &str,
         pod: &str,
-        held: &[&str],
+        held: &'h [&'h str],
         on_hold: &(dyn Fn() + Send + Sync),
         resolve: F,
     ) -> Answer
     where
-        F: Fn(Arc<Published>) -> Fut,
+        F: Fn(Arc<Published>, Option<&'h [&'h str]>) -> Fut,
         Fut: std::future::Future<Output = Result<Arc<Entry>, Answer>>,
     {
         let mut changes = self.published.subscribe();
         // The snapshot is not kept while the request waits: a view is all it needs.
-        let mut entry = match resolve(latest(&mut changes)).await {
+        let mut entry = match resolve(latest(&mut changes), Some(held)).await {
             Ok(entry) => entry,
             Err(answer) => return answer,
         };
@@ -1233,7 +1385,7 @@ impl Hub {
             if !woken {
                 return Answer::NotModified(held_etag);
             }
-            entry = match resolve(latest(&mut changes)).await {
+            entry = match resolve(latest(&mut changes), None).await {
                 Ok(entry) => entry,
                 Err(answer) => return answer,
             };
@@ -1250,7 +1402,7 @@ impl Hub {
                 if stop || tokio::time::Instant::now() >= deadline {
                     return Answer::NotModified(held_etag);
                 }
-                entry = match resolve(latest(&mut changes)).await {
+                entry = match resolve(latest(&mut changes), None).await {
                     Ok(entry) => entry,
                     Err(answer) => return answer,
                 };
@@ -1280,4 +1432,25 @@ fn check_gateway(published: &Published, namespace: &str, gateway: &str) -> Resul
         return Err(Answer::NotReady);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msh_26_the_hub_remembers_a_limited_number_of_etags_the_newest_ones() {
+        let mut cache = Cache::default();
+        for epoch in 1..=MAX_KNOWN as u64 {
+            cache.note(&format!("e{epoch}"), epoch);
+        }
+        // A view can come back: it is as new as its newest publication.
+        cache.note("e1", 9000);
+        cache.note("e9", 3);
+        assert_eq!((cache.known["e1"], cache.known["e9"]), (9000, 9));
+        cache.note("last", 9001);
+        assert_eq!(cache.known.len(), MAX_KNOWN);
+        assert!(!cache.known.contains_key("e2"));
+        assert!(cache.known.contains_key("e1") && cache.known.contains_key("e3"));
+    }
 }
