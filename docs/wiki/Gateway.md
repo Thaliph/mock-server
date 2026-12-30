@@ -694,7 +694,7 @@ The listeners face clients that mimic does not trust, so they have bounds:
 | Socket buffers | `SO_RCVBUF` and `SO_SNDBUF` set to 16 KiB before `listen` (autotuning off; ~32 KiB each on Linux) |
 | Time for a request head | `MIMIC_GATEWAY_HEADER_TIMEOUT` (default `10s`), from the accept and again after each answer, for HTTP/1 and HTTP/2. An HTTP/2 connection that sends no `HEADERS` is closed at this timeout. |
 | Size of a request head | 64 KiB, or 48 KiB on HTTP/2, else `431` or the connection is closed. On HTTP/2 also 128 field lines, else `431` without the field `x-mimic-error` and without an access line. A browser can send each cookie in its own field line, and each one counts. |
-| Heads in progress on one HTTP/2 connection | 64 KiB together, and 80 KiB of memory, else `431`. Eight requests with 40 field lines and 2 KiB each fit. |
+| Heads in progress on one HTTP/2 connection | 64 KiB together, and 80 KiB of memory, else `431`. Eight requests with 40 field lines and 2 KiB each fit. The method and the path count twice, so a path of about 40 KiB is the longest. |
 | Trailers of an HTTP/2 request | 8 field lines and 1 KiB, else the stream is reset with `PROTOCOL_ERROR` |
 | Idle keep-alive connection | closed after `MIMIC_GATEWAY_IDLE_TIMEOUT` (default `60s`), once the connection has had its first answer |
 | HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 48 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, the reset-flood limits of `hyper`, and a budget of 100 requests that the client resets or breaks, or that an HTTP/1.1 backend answers before the end of the body, for each connection, plus 10 each second (over it, the connection closes with the INFO line `the client reset or did not end too many requests`) |
@@ -713,7 +713,8 @@ variables. The admission policy admits no other value, so the gateway view has t
 
 One held connection uses at most 576 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
 together). The worst case is an HTTP/2 connection with TLS: 8 requests that wait, one more request head without its end,
-and a client that does not read the answers. The process itself uses at most 48 MiB: 32 MiB for the process, 8 MiB for
+and a client that does not read the answers. Leave more room if your pods send answers with more than 40 field lines: they are not
+in this maximum. The process itself uses at most 48 MiB: 32 MiB for the process, 8 MiB for
 the retry and mirror bodies and 8 MiB for 256 mirror copies. So
 `gateway.maxConnections` × 576 KiB + 48 MiB must fit `gateway.resources.limits.memory`:
 

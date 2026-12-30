@@ -806,16 +806,17 @@ fn many_fields() -> Vec<Vec<Vec<u8>>> {
     ]
 }
 
-/// Seven heads with a long path, which the access line copies.
-fn long_path_heads() -> Vec<Vec<u8>> {
-    (0..7)
+/// `heads` heads with a method and a path of these sizes, which the access line copies. The first is
+/// for a body of 64,000 bytes if `body`.
+fn long_line_heads(heads: usize, method: usize, path: usize, body: bool) -> Vec<Vec<u8>> {
+    (0..heads)
         .map(|i| {
             let mut block = Vec::new();
-            hpack_line(&mut block, ":method", b"POST");
+            hpack_line(&mut block, ":method", "M".repeat(method).as_bytes());
             hpack_line(&mut block, ":scheme", b"http");
             hpack_line(&mut block, ":authority", b"app.example");
-            hpack_line(&mut block, ":path", format!("/{:a>8900}", "").as_bytes());
-            if i == 0 {
+            hpack_line(&mut block, ":path", format!("/{:a>path$}", "").as_bytes());
+            if i == 0 && body {
                 hpack_line(&mut block, "content-length", b"64000");
             }
             block.extend(hpack_lines(8, 0));
@@ -903,7 +904,7 @@ struct Load<'a> {
     /// One request gets an answer of 1 MiB that the client does not read.
     unread: bool,
     /// In place of the body, one more request, which waits, gets this number of `DATA` frames of this
-    /// size, each before a large frame that is ignored.
+    /// size, each before a large frame that is ignored (not with `unread`: it would take too long).
     small: Option<(usize, usize)>,
 }
 
@@ -962,7 +963,10 @@ fn gw_152_the_routing_reserve_holds_over_tls() {
 /// so each answer waits.
 #[test]
 fn gw_152_unread_answers_stay_in_the_budget() {
-    for heads in [many_fields_heads(7, 48, 32), long_path_heads()] {
+    for heads in [
+        many_fields_heads(7, 48, 32),
+        long_line_heads(7, 4, 8900, true),
+    ] {
         routing_reserve(&Load {
             heads: &heads,
             trailers: Some(&hpack_lines(8, 90)),
@@ -970,6 +974,21 @@ fn gw_152_unread_answers_stay_in_the_budget() {
             tls: true,
             unread: true,
             ..Load::default()
+        });
+    }
+}
+
+/// As the run above, with long methods, and with small body frames that wait.
+#[test]
+fn gw_152_unread_answers_and_small_body_frames_stay_in_the_budget() {
+    for open in [OPEN_HEADS[0], OPEN_HEADS[2]] {
+        routing_reserve(&Load {
+            heads: &long_line_heads(6, 10_500, 1, false),
+            trailers: Some(&hpack_lines(8, 90)),
+            open: Some(open),
+            tls: true,
+            unread: true,
+            small: Some((255, 256)),
         });
     }
 }
@@ -1397,7 +1416,9 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
         bytes.extend(h2_frames::frame(HEADERS, END_HEADERS, 301, &h2_post(None)));
         for _ in 0..count {
             bytes.extend(h2_frames::frame(DATA, 0, 301, &vec![b'd'; size]));
-            bytes.extend(h2_frames::frame(UNKNOWN, 0, 0, &[0; 16_384]));
+            if !unread {
+                bytes.extend(h2_frames::frame(UNKNOWN, 0, 0, &[0; 16_384]));
+            }
         }
     }
     if let Some(open) = open {
