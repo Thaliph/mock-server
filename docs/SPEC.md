@@ -2910,10 +2910,10 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   deployment either names (sorted by namespace then deployment), reads
   `GET /v1/workloads/<ns>/<dep>/loadtests` for each and shows one row per stored run, the
   runs of a deployment newest first: deployment (a link to its page), name (a link to the run
-  page), phase, reason, requests, RPS, p99 in microseconds, start and end; "No load test
+  page), run id (§7.8 "Identity"), phase, reason, requests, RPS, p99 in microseconds, start and end; "No load test
   runs" when there is none. The run page `GET /ui/workloads/<ns>/<dep>/loadtests/<uid>` (the
   same static bytes; `400` for a name outside DNS-1123 or a `<uid>` that is not 8-4-4-4-12
-  lower-case hex) is filled from `…/loadtests/<uid>`: the name, phase, reason, start and end,
+  lower-case hex) is filled from `…/loadtests/<uid>`: the name, run id, phase, reason, start and end,
   the total row, the error kinds of the run with their counts (the keys of `errors`, written as
   text whatever they are) and a table with one row per endpoint of the summary (method, port,
   template, requests, missed, RPS, statuses, errors, p50, p90, p99 and max in microseconds);
@@ -3675,7 +3675,7 @@ no `MimicLoadTest` and creates no Job).
   credential towards mimic, UID 65532, `fsGroup` 65532 with `fsGroupChangePolicy: OnRootMismatch` (the Secret files are group-readable),
   `runAsNonRoot`, read-only root, all capabilities
   dropped, `RuntimeDefault`, `MIMIC_LOAD_RESOURCES`, labels `mimic.platform.io/inject:
-  disabled`, `app.kubernetes.io/managed-by: mimic`, `mimic.platform.io/load-test: <name>`, the
+  disabled`, `app.kubernetes.io/managed-by: mimic`, `mimic.platform.io/load-test: <name>`, `mimic.platform.io/load-run: <run id>` (#991), the
   credentials Secret (when given) mounted at `/mimic/credentials` (`optional: false`, mode
   0440, read through `fsGroup`), and then the Job annotation `mimic.platform.io/credentials-secret: <secretName>`
   (§11). Job: `backoffLimit: 0` (a retried pod would send unplanned load),
@@ -3760,6 +3760,15 @@ no `MimicLoadTest` and creates no Job).
       total: {requests, missed, statuses, errors, mimicErrors, rps, latencyMicros, offered, useful2xx, usefulRps, refusals, errorCount, timedResponses}
       endpoints: [{method, port, template, requests, missed, statuses, errors, mimicErrors, rps, latencyMicros, offered, useful2xx, usefulRps, refusals, errorCount, timedResponses}]  # plan order, ≤ MIMIC_LOAD_MAX_ENDPOINTS
   ```
+- **Identity** (#991). The *run id* of a run is the first 12 hex digits of its uid, as in the name of its Job. A
+  `MimicLoadTest` that is deleted and created again with the same name is another run, with another run id. The generator
+  pods have it in the label `mimic.platform.io/load-run`, which becomes the target label `run` of their series (§10.7).
+  The read API gives it as `run` (§7.5), and the page shows it next to the name. A generator pod can end before
+  Prometheus reads it. Thus the controller also gives the final results of the runs, from their `status`
+  (`mimic_load_run_*`, §9): the 64 last runs that ended with results in the last 10 minutes. A `MimicLoadTest` that is
+  deleted leaves these series. A person with write access to a status can put any text there. Thus a run whose
+  `endTime` is more than 1 minute after the time of the scrape has no series, and a `reason` that is not one of the
+  reasons of an ended run is `other`.
 - **Consumers.** From the F11 UI step the read API lists a deployment's runs (§7.5:
   `GET /v1/workloads/<ns>/<dep>/loadtests` and `…/loadtests/<uid>`, the stored summaries) and the deployment page shows them. Scripted multi-step scenarios, gRPC and
   inbound TLS load, and load across clusters are v2. Mesh traffic management is v2.
@@ -8403,6 +8412,9 @@ random numbers it hands to the draw.
 | `mimic_gateway_gateways` | gauge (M6, controller), Gateways of a mimic class in the listed namespaces at the last pass (§7.10) | `state` (`programmed`, `pending`, `not_accepted`) |
 | `mimic_load_runs_total` | counter (F11, controller), load test runs ended (§7.8); a run that fails before its admission is counted by every replica that writes its status, so two replicas can count it twice in a rare race (an admitted run is counted once, by the replica whose end script wins) | `phase` (`Succeeded`, `Failed`, `Aborted`), `reason` |
 | `mimic_load_active_runs` | gauge (F11, controller), members of `mimic:v1:loads:active` at the last status pass | — |
+| `mimic_load_run_requests` | gauge (#991, controller), requests of a run that ended, from its final results (§7.8 "Identity"). `result` is that of `mimic_load_requests_total`, or `missed` for the sends that were missed. The namespace is in `run_namespace`, because `namespace` is a target label. Each replica gives the same values: read them with `max` | `run_namespace`, `deployment`, `load_test`, `run`, `result` |
+| `mimic_load_run_rps` | gauge (#991, controller), requests per second of the same runs, with their end state | `run_namespace`, `deployment`, `load_test`, `run`, `phase`, `reason` (`other` when it is not a known reason) |
+| `mimic_load_run_latency_seconds` | gauge (#991, controller), latency of the same runs | `run_namespace`, `deployment`, `load_test`, `run`, `quantile` (`0.5`, `0.99`) |
 
   `mimic-load` (F11) exposes on its admin port, besides the common metrics:
   `mimic_load_requests_total{endpoint,result}` (`result`: `2xx` … `5xx`, an error kind of
@@ -8637,7 +8649,7 @@ They hold no data, no secret and no value of a deployment: only queries.
   with the 0 ("never") values filtered out by `> 0` first. A label name in a matcher is a label of
   that metric in §9 (its Labels column, or the `{…}` written after its name); one in `by (…)` is a
   label of a metric inside that aggregation; the target labels of §10.7 (`cluster`, `job`, `namespace`, `pod`,
-  `deployment`, `load_test`) are always allowed, and `le` on a `_bucket` series. No `without`, no
+  `deployment`, `load_test`, `run`) are always allowed, and `le` on a `_bucket` series. No `without`, no
   `label_replace` or `label_join`, no regex matcher on `authority` (its values come from traffic).
 - Units (Grafana unit ids): `s` for durations and ages, `bytes` for sizes, `Bps` for byte rates,
   `reqps` for request rates, `ops` for other event rates, `percentunit` for ratios, `short` for
@@ -8784,7 +8796,7 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 
 **`mimic-mock-load`** (#383; variables `datasource`, `controller`, `namespace`, `deployment`,
 `load_test`). The generator panels have data only while a Job pod is scraped (`loadTest.metricsFrom`,
-§10.7); the last values of a finished Job can be lost (§11.1).
+§10.7); the last values of a finished Job can be lost (§11.1). The "Final …" panels have the final results of each run (#991).
 
 | Row | Panel | Unit | Query |
 |---|---|---|---|
@@ -8800,11 +8812,14 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | Mock | Pulls by result | ops | `sum by (result) (rate(mimic_egress_pulls_total{S}[$__rate_interval]))` |
 | Load (controller) | Active runs, limit | short | `max(mimic_load_active_runs{C})`; `max(mimic_limit{C, name="load_max_runs"})` |
 | Load (controller) | Runs ended | short | `sum by (phase, reason) (increase(mimic_load_runs_total{C}[$__range]))` (table) |
-| Load (generator) | Achieved and planned rate | reqps | `sum by (load_test) (rate(mimic_load_requests_total{L}[$__rate_interval]))`; `sum by (load_test) (mimic_load_planned_rate{L})` (dashed) |
-| Load (generator) | Results | reqps | `sum by (load_test, result) (rate(mimic_load_requests_total{L}[$__rate_interval]))` |
-| Load (generator) | Rate by endpoint | reqps | `sum by (endpoint) (rate(mimic_load_requests_total{L}[$__rate_interval]))` |
-| Load (generator) | Latency p50, p99 by endpoint | s | `histogram_quantile(0.99, sum by (le, endpoint) (rate(mimic_load_request_duration_seconds_bucket{L}[$__rate_interval])))` |
-| Load (generator) | In flight, missed, targets | short, ops | `sum by (load_test) (mimic_load_in_flight{L})`; `sum by (load_test) (rate(mimic_load_missed_total{L}[$__rate_interval]))`; `max by (load_test) (mimic_load_targets{L})` |
+| Load (controller) | Final requests of each run | short | `max by (load_test, run, result) (last_over_time(mimic_load_run_requests{C, run_namespace="$namespace", deployment="$deployment"}[$__range]))` (table) |
+| Load (controller) | Final rate and end state of each run | reqps | `max by (load_test, run, phase, reason) (last_over_time(mimic_load_run_rps{C, run_namespace="$namespace", deployment="$deployment"}[$__range]))` (table) |
+| Load (controller) | Final latency p50, p99 of each run | s | `max by (load_test, run, quantile) (last_over_time(mimic_load_run_latency_seconds{C, run_namespace="$namespace", deployment="$deployment"}[$__range]))` (table) |
+| Load (generator) | Achieved and planned rate | reqps | `sum by (load_test, run) (rate(mimic_load_requests_total{L}[$__rate_interval]))`; `sum by (load_test, run) (mimic_load_planned_rate{L})` (dashed) |
+| Load (generator) | Results | reqps | `sum by (load_test, run, result) (rate(mimic_load_requests_total{L}[$__rate_interval]))` |
+| Load (generator) | Rate by endpoint | reqps | `sum by (load_test, run, endpoint) (rate(mimic_load_requests_total{L}[$__rate_interval]))` |
+| Load (generator) | Latency p50, p99 by endpoint | s | `histogram_quantile(0.99, sum by (le, load_test, run, endpoint) (rate(mimic_load_request_duration_seconds_bucket{L}[$__rate_interval])))` |
+| Load (generator) | In flight, missed, targets | short, ops | `sum by (load_test, run) (mimic_load_in_flight{L})`; `sum by (load_test, run) (rate(mimic_load_missed_total{L}[$__rate_interval]))`; `max by (load_test, run) (mimic_load_targets{L})` |
 | Load (generator) | Generator memory and CPU per pod | bytes, short | `max by (pod) (process_resident_memory_bytes{L})`; `sum by (pod) (rate(process_cpu_seconds_total{L}[$__rate_interval]))` |
 | Load (sidecar) | Load requests received by result | reqps | `sum by (result) (rate(mimic_load_inbound_total{S}[$__rate_interval]))` |
 | Load (sidecar) | Admission by result | reqps | `sum by (result) (rate(mimic_admission_requests_total{S}[$__rate_interval]))` (#454: a load test above the contract shows its refusals here) |
@@ -9146,7 +9161,7 @@ pods in phase `Succeeded` or `Failed`, as the Operator does:
 | `<release>-controller` (the Service name, the Operator's job name for the ServiceMonitor) | `app.kubernetes.io/instance=<release>`, `app.kubernetes.io/name=mimic-controller` | the release namespace | `admin` (8081) | `namespace`, `pod` |
 | `mimic-sidecar` | `mimic.platform.io/deployment` Exists | `monitoring.prometheus.namespaces`, or all | `mimic-admin` (15100) | `namespace`, `pod`, `deployment` |
 | `mimic-sidecar-statefulset` (From §7.13, STS-05) | `mimic.platform.io/statefulset` Exists | as `mimic-sidecar` | `mimic-admin` | `namespace`, `pod`, `statefulset` |
-| `mimic-load` | `mimic.platform.io/load-test` Exists | as `mimic-sidecar` | `mimic-admin` | `namespace`, `pod`, `load_test` |
+| `mimic-load` | `mimic.platform.io/load-test` Exists | as `mimic-sidecar` | `mimic-admin` | `namespace`, `pod`, `load_test`, `run` (#991) |
 | `mimic-valkey`, only with `valkey.metrics.enabled` | the Valkey pods of the release | the release namespace | `metrics` (9121) | `namespace`, `pod` |
 
 The intervals are `metrics.serviceMonitor.interval` (controller) and `metrics.podMonitor.interval` (the
@@ -9889,8 +9904,9 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   pod and load test names) to every Grafana viewer, as the Prometheus API does (above). No label
   holds a secret or a request value (§9).
 - (#380) **Generator series end with the Job.** A finished load test's last values are kept only
-  if a scrape happened before its pod ended; the run's result is in its `MimicLoadTest` status
-  (§7.8), not in the dashboard.
+  if a scrape happened before its pod ended. The final results are in the `MimicLoadTest` status (§7.8) and, from #991,
+  in the "Final …" panels, which the controller feeds for 10 minutes after the end. A run is not there when its
+  `MimicLoadTest` is deleted before the next scrape of the controller.
 - (#380) **No resource limits as series.** The memory panels show `process_resident_memory_bytes`
   without the pod's limit, which is a Kubernetes object (kube-state-metrics, outside §9); the panel
   description gives the chart's default limit.
@@ -11447,12 +11463,13 @@ with no `mimic-load-run` header unchanged).
 | LDT-16 | **E.** On kind, with `loadTest.enabled=true` and the MCK-19 setup in `mock`: a `MimicLoadTest` on `front` (concurrency 8, rate 50, 60 s, `rampUp` 10 s) runs as a Job in `front`'s namespace whose pod passes Pod Security `restricted`, next to its NetworkPolicy (both gone after the CR is deleted), reaches `Succeeded` with, for each planned endpoint, requests > 0 and `latencyMicros.p99` > 0; during it the `users` and provider pods log no request and `front`'s `status.discovery.exchanges` does not grow. A second run, with `spec.mode: discovery` set 20 s after it started, is `Aborted`/`ModeLeft`, its Job is gone within 10 s, and `users` and the provider receive at most 8 (the concurrency) requests from `front` from then until the end of the check. A run on a deployment in `discovery` stays `Pending` and ends `Failed`/`NotMock` without a pod. No canary of the credentials Secret is in any log line of the cluster. |
 | LDT-17 | **E.** RBAC (§11): `kubectl auth can-i` as the controller is `yes` for `create jobs`, `delete jobs`, `delete networkpolicies` and `list endpointslices` in an injected namespace and `patch mimicloadtests/status`, `no` for `get secrets` there, `get pods` and `update mimicloadtests`. As the controller (impersonation), the Job `ValidatingAdmissionPolicy` refuses a Job with another image (another digest, or the tag instead of the digest), `args`, a second container, an init container, an `env` with `valueFrom` or a name outside §10.6, `envFrom`, `automountServiceAccountToken` true, another service account, a projected token with audience absent, empty, the API server's or anything but `mimic.platform.io/load`, or with `expirationSeconds` 3600, a projected source other than `serviceAccountToken`, a `hostPath` volume, `hostNetwork`, `hostPID` or `hostIPC` true, a `hostPort`, `nodeName`, a toleration, `hostAliases`, a privileged or root container, an added capability, a Secret volume not mounted read-only at `/mimic/credentials`, a second Secret volume, a Job without the labels of §7.8, or in a namespace without `mimic.platform.io/inject` `enabled` or `selected`; it refuses a NetworkPolicy of another shape; an ephemeral container cannot be added (no `pods/ephemeralcontainers` permission); the LDT-05 objects are admitted. The policy has `failurePolicy: Fail` and its binding `validationActions: [Deny]`; the same Jobs created by another user are not matched by it (the policy targets the controller only). For a Job it also refuses `priorityClassName`, `runtimeClassName`, `affinity`, `seLinuxOptions` or `appArmorProfile` set, a `schedulerName` other than `default-scheduler`, a `parallelism` other than `completions`, a pod `fsGroup` other than 65532 (the generator reads its credentials through it), a Secret volume whose `defaultMode` is not 0440, a Secret volume whose `secretName` is not the annotation `mimic.platform.io/credentials-secret` (and the annotation without a Secret volume). A `DELETE` is admitted for the controller's own objects (the §7.8 labels on `oldObject`, also in a namespace that is no longer injected) and refused for a Job or NetworkPolicy without them, while the same `DELETE` by the cluster administrator is not matched. |
 | LDT-18 | **C.** A fuzz target feeds reports accepted by `Report::from_json` and arbitrary specs to the plan and request builders: no panic, and every request satisfies the LDT-02 property. Same CI schedule as DSC-23. |
-| LDT-19 | **I** (controller). Read API (§7.5): `GET /v1/workloads/<ns>/<dep>/loadtests` lists the stored runs (uid, name, phase, reason, start, end, total) newest first; `…/loadtests/<uid>` answers the run with its stored summary (per-endpoint results); `404` for an unknown uid, `400` for a uid outside the UUID grammar; headers and loopback rules of §7.5. **E.** The deployment page shows a "Load tests" table filled from these routes (pinned headless Chromium, §12.7). |
+| LDT-19 | **I** (controller). Read API (§7.5): `GET /v1/workloads/<ns>/<dep>/loadtests` lists the stored runs (uid, run, name, phase, reason, start, end, total) newest first; `…/loadtests/<uid>` answers the run with its stored summary (per-endpoint results); `404` for an unknown uid, `400` for a uid outside the UUID grammar; headers and loopback rules of §7.5. **E.** The deployment page shows a "Load tests" table filled from these routes (pinned headless Chromium, §12.7). |
 | LDT-20 | **U.** Load ticket and injection label (§7.8): a ticket signed with a deployment's root verifies with its root certificate's public key and yields the payload; one byte changed in the payload or signature, another deployment's root, an `exp` in the past or a ticket without the `v1.` prefix do not verify; the signed bytes start with `mimic-load-ticket\0`; the same inputs give a ticket that verifies (ECDSA signatures are randomised, the payload is canonical). The injection patch also adds the label `mimic.platform.io/deployment: <deployment>` (INJ-03 amended), creating `metadata.labels` when absent and replacing a value the pod set. |
 | LDT-21 | **U, I, E** (#970). Each `status.results` row reports `offered` (`requests + missed`), `useful2xx` (`statuses["2xx"]`), `usefulRps` (`useful2xx × 1000 / elapsed ms`, rounded), `refusals` (sum of `mimicErrors` and `errors.refused`), `errorCount` (sum of non-refused `errors` and `statuses["5xx"]`), and `timedResponses` (sum of `statuses`). F11 summaries without those fields still read and re-serialise byte-identically. Optional immutable `spec.thresholds.maxRefusalPercent` and `spec.thresholds.maxErrorPercent` (integers `0` to `100`, values above `100` fail `Invalid`) fail a completed run with `Failed`/`ThresholdExceeded` when `count × 100 > requests × limit` (exact integer arithmetic; 80 % refusals fails a 1 % limit, 1/100 passes 1 %, 1/1000 fails 0 %, 0 sent requests never breaches; absent thresholds preserve `Succeeded`/`Completed`). |
 | LDT-22 | **U, I** (#967). Optional immutable `spec.isolation` (`mode`: `default` \| `strict`, `allowedPassthrough`: at most 32 exact entries, `allowMirrors`: default `false`) guards isolated load runs. In `default` mode, existing behaviour does not change. In `strict` mode, preflight fails `Failed`/`IsolationViolation` with no Job or NetworkPolicy created when `spec.mock.tcp` is `relay`, any `spec.mock.passthrough` entry is not in `allowedPassthrough` (trimmed, case-insensitive), or any active mesh `HTTPRoute` mirror exists in the namespace while `allowMirrors` is `false`. An unknown `isolation.mode` or invalid `allowedPassthrough` list fails `Invalid`. While `Running`, the controller re-checks on each tick and aborts `Aborted`/`IsolationViolation` (deleting Job and NetworkPolicy) if an egress violation appears. A sidecar canary database (raw TCP) and canary mirror endpoint receive zero connections and zero requests during an isolated mock run, including across a mode switch from `mock` to `discovery`. |
 | LDT-23 | **U, I** (#990). `plan::plan` computes weighted traffic `coverage` (`total_exchanges`, `covered_exchanges`, `skipped_exchanges`, `coverage_permille`, `coverage_percent`, and `skipped_by_reason`) across all inbound endpoints of the stored report, using exact observed exchange counts before and after skips (`grpc`, `upgrade`, `excluded`, `no_sample`, `credentials`, `opaque_body`, `limit`, `plan_size`). One frequent unreplayable gRPC endpoint (900 calls) alongside 10 rare HTTP endpoints (10 calls each) yields `total_exchanges: 1000`, `covered_exchanges: 100`, `skipped_exchanges: 900`, `skipped_by_reason: {"grpc": 900}`, and `coverage_permille: 100` (`10.0%`). Truncation by `max_endpoints` (`limit`) and sample shrinking (`plan_size`) credit `skipped_by_reason` so `covered_exchanges + skipped_exchanges == total_exchanges`. An empty report yields `total_exchanges: 0` and `coverage_permille: 0`. The controller writes `status.coverage` (`totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, `skippedByReason`) alongside `status.skipped` before the Job runs (`Running` and `Failed`/`NoEndpoints`) and preserves it on terminal status and recovery. |
 | LDT-24 | **U, I** (#992). Optional immutable `spec.model` (`open` \| `closed`, default `open`) and optional immutable `spec.maxConsecutiveRefusals` (integer ≥ 1) guard against closed-loop refusal storms. When `spec.model` is `open` and `spec.rate` is absent, the controller derives a capped open-model rate `min(max_rate, max(pods, concurrency × 10))` with explicit `missed` tracking. Setting `spec.rate` with `spec.model: closed`, an unknown `spec.model`, or `spec.maxConsecutiveRefusals: 0` fails `Failed`/`Invalid`. In `closed` mode, `mimic-load` applies exponential backoff (`10 ms`, `20 ms`, ..., capped at `1000 ms`, reset on any non-refused answer) after each sidecar refusal (`Answer::Inbound` or `ErrorKind::Refused`), and stops the worker when consecutive refusals reach `maxConsecutiveRefusals`. |
+| LDT-25 | **U, I, C** (#991). The run id (§7.8 "Identity") is in the name of the Job, in the pod label `mimic.platform.io/load-run`, in the target label `run` of the job `mimic-load`, in the `run` of the read API and in the tables of the page. Two runs with the same name and other uids have other run ids. `/metrics` of the controller gives `mimic_load_run_requests`, `mimic_load_run_rps` and `mimic_load_run_latency_seconds` for the runs that ended with results in the last 10 minutes, from the `status` only, at most 64 runs (the last ones to end). A run that is not ended, that has no results, that ended before, or whose object is deleted has no series. A run whose `endTime` is 2 minutes in the future has no series, so 70 of them do not remove the run of another person. An unknown `reason` is `other`. The panels of the generator group by `load_test` and `run`. |
 
 ### 12.13 Monitoring (#378 to #385)
 

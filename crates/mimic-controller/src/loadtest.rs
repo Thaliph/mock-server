@@ -32,11 +32,14 @@ use crate::workloads::WorkloadCache;
 
 mod cluster;
 mod reconcile;
+mod results;
 
 pub use cluster::{KubeCluster, Object, watch};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_results;
 
 /// The generator's reporting period (`MIMIC_LOAD_REPORT_INTERVAL`, spec §10.6).
 pub const REPORT_INTERVAL_MS: u64 = 5_000;
@@ -221,6 +224,13 @@ impl Test {
             .unwrap_or("")
     }
 
+    fn reason(&self) -> &str {
+        self.status
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+
     /// `Succeeded`, `Failed` or `Aborted`.
     pub fn ended(&self) -> bool {
         matches!(self.phase(), "Succeeded" | "Failed" | "Aborted")
@@ -359,7 +369,7 @@ pub fn parse(object: &Object) -> Option<Test> {
 }
 
 /// The `MimicLoadTest`s of the cluster by `(namespace, name)`.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Tests {
     items: RwLock<BTreeMap<(String, String), Test>>,
 }
@@ -396,6 +406,12 @@ impl Tests {
             .keys()
             .cloned()
             .collect()
+    }
+
+    /// What `pick` takes from each test, without a copy of the others.
+    pub fn select<T>(&self, pick: impl Fn(&Test) -> Option<T>) -> Vec<T> {
+        let items = self.items.read().unwrap_or_else(PoisonError::into_inner);
+        items.values().filter_map(pick).collect()
     }
 
     /// Every test, oldest first (then by namespace and name).
@@ -462,8 +478,10 @@ pub struct LoadMetrics {
 }
 
 impl LoadMetrics {
-    pub fn register(registry: &mut Registry) -> LoadMetrics {
+    /// Also the results of the runs of `tests` that ended a short time ago.
+    pub fn register(registry: &mut Registry, tests: Arc<Tests>) -> LoadMetrics {
         let metrics = LoadMetrics::default();
+        registry.register_collector(Box::new(results::RunResults(tests)));
         registry.register("load_runs", "Load test runs ended", metrics.runs.clone());
         registry.register(
             "load_active_runs",

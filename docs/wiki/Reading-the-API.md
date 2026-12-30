@@ -38,7 +38,7 @@ deleted: data leaves by expiry ([Operations](Operations#retention)).
 | `GET /v1/workloads/<ns>/<dep>/report` | The stored merged report. |
 | `GET /v1/workloads/<ns>/<dep>/endpoints` | Every endpoint: direction, port, method, template, exchanges, statuses, latency quantiles, hosts, last seen and the `document` that holds it. |
 | `GET /v1/workloads/<ns>/<dep>/missing` | The calls that got `599` in `mock` because the recording does not have them, the latest first. See [Find the calls to record](Mock-mode#find-the-calls-to-record). |
-| `GET /v1/workloads/<ns>/<dep>/loadtests` | The stored [load test](Load-test) runs of the deployment, newest first: `uid`, `name`, `phase`, `reason`, `start`, `end` and `total`. |
+| `GET /v1/workloads/<ns>/<dep>/loadtests` | The stored [load test](Load-test) runs of the deployment, newest first: `uid`, `run`, `name`, `phase`, `reason`, `start`, `end` and `total`. |
 | `GET /v1/workloads/<ns>/<dep>/loadtests/<uid>` | One run, with its `summary`: the totals and one row per endpoint (`400` for a uid that is not a UUID, `404` for an unknown one). |
 | `GET /v1/resources` | Every deployment named by a `MimicWorkload` (or a `MimicLoadTest`), with its `mode` and the `kind` and `name` of those resources. Read from the controller's watch, not from the store, so a deployment with no data yet is listed. |
 | `GET /v1/workloads/<ns>/<dep>/resources` | The mimic custom resources that configure the deployment, sorted by kind then name: `metadata` (creation time, generation, labels, annotations), `spec` and its read-only `yaml`, the status `conditions` and, for a `MimicLoadTest`, its `phase`. `managedFields` and the `last-applied` annotation are left out, and a load test's `credentials` shows the Secret's name and the fields it fills, never a key or a value. `400` for an invalid name; an empty list when nothing configures it. |
@@ -191,7 +191,7 @@ answers `400`. To list the runs, then print the per-endpoint summary of one (her
 [Load test](Load-test) page, on the deployment `front`):
 
 ```bash
-curl -s localhost:8080/v1/workloads/demo/front/loadtests | jq -c '.loadtests[] | {uid, name, phase, reason}'
+curl -s localhost:8080/v1/workloads/demo/front/loadtests | jq -c '.loadtests[] | {uid, run, name, phase, reason}'
 uid=$(kubectl -n demo get mimicloadtest front-1 -o jsonpath='{.metadata.uid}')
 curl -s localhost:8080/v1/workloads/demo/front/loadtests/$uid |
   jq -r '.summary.endpoints[] | [.method, .template, .requests, .rps, .latencyMicros.p99] | @tsv'
@@ -204,7 +204,7 @@ curl -s localhost:8080/v1/workloads/demo/front/loadtests/$uid |
 
 Every row (`summary.total` and each entry of `summary.endpoints`) holds `requests`, `missed`, `statuses` (by
 class: `2xx`, `3xx`, `4xx`, `5xx`), `errors` (by kind), `rps` and `latencyMicros` (`p50`, `p90`, `p99`, `max`,
-in microseconds). An endpoint row also has `method`, `port` and `template`. Times are UTC (RFC 3339). The
+in microseconds). `run` is the first 12 hex digits of the uid: the metrics and the dashboard name the run with it. An endpoint row also has `method`, `port` and `template`. Times are UTC (RFC 3339). The
 same numbers are in `kubectl get mimicloadtest front-1 -o jsonpath='{.status.results}'` while the object
 exists; the read API keeps them after it is deleted.
 
@@ -232,7 +232,7 @@ The same listener serves a small read-only UI. With the port-forward above, open
 - `/ui/` is the Workloads tab: every deployment with its mode, pods, endpoints, last push and a link to each mimic resource that configures it (`MimicWorkload`, `MimicLoadTest`);
 - `/ui/workloads/<ns>/<dep>/resources/<kind>/<name>` is the resource view: the spec as read-only YAML, the labels and annotations, and the status conditions. Annotation values are shown as their authors set them, as plain text (the UI is loopback-only and writes every value as text, never as markup);
 - `/ui/endpoints` is the Endpoints tab: pick a deployment (the pick is kept in the address, `/ui/endpoints?deployment=<ns>/<dep>`, so you can bookmark or share a view) to list its inbound and outbound endpoints, each with a link to the Swagger UI page of its document. Four filters narrow the table in the browser, without a new request: method, template and authority (case-insensitive substring), and status class (`2xx` to `5xx`: the endpoint has at least one recorded status of that class);
-- `/ui/loadtests` is the Load tests tab: the stored runs of every deployment (deployment, name, phase, reason, requests, RPS, p99, start and end), newest first for each deployment. The name links to the run page, `/ui/workloads/<ns>/<dep>/loadtests/<uid>`, which shows the total, the error kinds with their counts and one row per endpoint (requests, missed, RPS, statuses, errors, p50, p90, p99 and max in microseconds). When load tests are not enabled in the chart (`loadTest.enabled`), the tab says so and shows nothing else; it reads `GET /v1/features` (`{"loadTest": {"enabled": false}}`) to know. No credential field, value or Secret key is ever shown, and a run cannot be started or stopped from the UI;
+- `/ui/loadtests` is the Load tests tab: the stored runs of every deployment (deployment, name, run id, phase, reason, requests, RPS, p99, start and end), newest first for each deployment. The name links to the run page, `/ui/workloads/<ns>/<dep>/loadtests/<uid>`, which shows the total, the error kinds with their counts and one row per endpoint (requests, missed, RPS, statuses, errors, p50, p90, p99 and max in microseconds). When load tests are not enabled in the chart (`loadTest.enabled`), the tab says so and shows nothing else; it reads `GET /v1/features` (`{"loadTest": {"enabled": false}}`) to know. No credential field, value or Secret key is ever shown, and a run cannot be started or stopped from the UI;
 - `/ui/workloads/<ns>/<dep>` shows the summary, the pods, the endpoints and one link per document;
 - the deployment page also has a "Load tests" table, filled from the routes above;
 - `/ui/workloads/<ns>/<dep>/openapi/<id>` shows the document in Swagger UI, with a link to the raw JSON.

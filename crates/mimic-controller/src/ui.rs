@@ -837,6 +837,7 @@ fn run_object(
     });
     let Value::Object(map) = json!({
         "uid": uid,
+        "run": mimic_core::load::job::run_id(uid),
         "name": name,
         "phase": phase,
         "reason": fields.get("reason").cloned().unwrap_or_default(),

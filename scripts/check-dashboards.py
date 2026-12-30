@@ -21,7 +21,7 @@ MAX_BYTES = 150 * 1024
 DS = {"type": "prometheus", "uid": "${datasource}"}
 UNITS = {"s", "bytes", "Bps", "reqps", "ops", "percentunit", "short"}
 PANEL_TYPES = {"timeseries", "stat", "table", "bargauge", "text"}
-TARGET_LABELS = {"cluster", "job", "namespace", "pod", "deployment", "load_test"}
+TARGET_LABELS = {"cluster", "job", "namespace", "pod", "deployment", "load_test", "run"}
 # The selectors of section 9.1, expanded in the queries of its tables.
 SELECTORS = {
     "C": 'cluster=~"$cluster", job="$controller"',

@@ -208,7 +208,8 @@ async fn run(config: Config) -> std::io::Result<()> {
     let ui_metrics = ui::UiMetrics::register(metrics.registry_mut());
     let status_metrics = status::StatusMetrics::register(metrics.registry_mut());
     let valkey_metrics = valkey::ValkeyMetrics::register(metrics.registry_mut());
-    let load_metrics = loadtest::LoadMetrics::register(metrics.registry_mut());
+    let load_tests = Arc::new(loadtest::Tests::default());
+    let load_metrics = loadtest::LoadMetrics::register(metrics.registry_mut(), load_tests.clone());
     let mesh_metrics = mesh::MeshMetrics::register(metrics.registry_mut());
     let authority_metrics = config
         .authority
@@ -370,7 +371,7 @@ async fn run(config: Config) -> std::io::Result<()> {
             config: config.load.clone(),
             store: store.clone(),
             workloads: cache.clone(),
-            tests: Arc::new(loadtest::Tests::default()),
+            tests: load_tests,
             runs,
             slices,
             cluster: Arc::new(loadtest::KubeCluster::new(kube_client.clone())),
