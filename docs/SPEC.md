@@ -2096,6 +2096,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   | `mimic:v1:{<ns>}:mesh-tls` | hash | (From §7.13) field `<pod>` → the time in ms and the checked `Mimic-Mesh-Tls` value. They come from the last pull of the mesh view or of the gateway view by that pod. It holds no traffic content | each field 5 min, or two times `MIMIC_MESH_WATCH_TIMEOUT` if that is longer, after its last write |
   | `mimic:v1:{<ns>}:mesh-access` | hash | (From §7.14) field `<pod>` → the time in ms and the checked `Mimic-Mesh-Access` value of the last pull of the mesh view by that pod. It holds two counts and a digest, and no traffic content | as `:mesh-tls` |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
+  | `mimic:v1:ns:<ns>:pulls` | sorted set | member `<dep>` that no `MimicWorkload` named when the pull took the place (§7.7), score = the time in ms of the last pull that used the place. At most `MIMIC_STORE_MAX_DEPLOYMENTS` members. It holds no traffic content | min(24 h, `MIMIC_STORE_TTL`) after the last write; each write removes the members that are older |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
   | `mimic:v1:loads:active` | sorted set | (F11) member `<ns>/<dep>/<uid>`, score = the run's deadline (ms: start + `activeDeadlineSeconds`); the admission script removes members past their score, then refuses a member of a deployment already present (`Busy`) or past `MIMIC_LOAD_MAX_RUNS` members (`ClusterBusy`); the end of a run removes it | none (members expire by score) |
@@ -3221,6 +3222,15 @@ held, measured and summarised, never used to answer a request.
     writes `:relayed` `<pod>`: the value in canonical form (sorted, deduplicated) when the
     header passed the check, else it removes the field. The two writes go in one pipeline and
     count as one write in `mimic_store_writes_total`.
+  - A namespace has a limit for the notes of its pulls. The task always writes `:pulls`, `:relayed` and `:sets`
+    for a deployment that a `MimicWorkload` names. For another deployment, it first adds the
+    deployment to `mimic:v1:ns:<ns>:pulls` (§7.3). When this index already holds
+    `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments, the task writes nothing and counts one
+    `mimic_store_writes_total{result="refused"}`. It also writes one WARN `pull notes limit reached`
+    (`namespace`, `limit`) per namespace per process. The answer does not change. The status (§7.4) and the
+    load tests (§7.8) read these keys only for a deployment with a `MimicWorkload`. When a user creates the
+    `MimicWorkload` of a deployment over the limit, the status shows its pods after their next pull. Before
+    the first list of the `MimicWorkload`s, the limit applies to each deployment.
   - (#609) When the answer carries `mock`, the same task also runs one Lua script, after the
     `:pulls` write. The script does nothing when the deployment is not in the index
     `mimic:v1:ns:<ns>` with a score that is not older than `MIMIC_STORE_TTL`. Otherwise it sets
@@ -8339,7 +8349,7 @@ random numbers it hands to the draw.
 
   | Metric | Type | Labels |
   |---|---|---|
-  | `mimic_store_writes_total` | counter, store write attempts (§7.3); `refused` is an attempt the script refused for `MIMIC_STORE_MAX_DEPLOYMENTS` (`507`), which writes nothing | `result` (`ok`, `conflict`, `error`, `refused`, from F10 `dropped`: a `:pulls` write (§7.7) not started because 16 were already in flight) |
+  | `mimic_store_writes_total` | counter, store write attempts (§7.3); `refused` is an attempt refused for `MIMIC_STORE_MAX_DEPLOYMENTS`, which writes nothing: a push (`507`), or the note of a pull (§7.7) | `result` (`ok`, `conflict`, `error`, `refused`, from F10 `dropped`: a `:pulls` write (§7.7) not started because 16 were already in flight) |
   | `mimic_store_write_duration_seconds` | histogram, one write from read to script result; buckets 0.005 … 10 as `mimic_http_request_duration_seconds` | — |
   | `mimic_store_report_bytes` | histogram, size of each report written; buckets 4Ki, 16Ki, 64Ki, 256Ki, 1Mi, 4Mi, 16Mi, 64Mi | — |
   | `mimic_store_pushes_total` | counter, pushes by outcome | `result` (`applied`, `duplicate`) |
@@ -8862,7 +8872,7 @@ discovery pushes.
 | `MIMIC_STORE_MAX_AUTHORITIES` | `128` | (F8) Outbound scopes (authorities) per deployment in the store and in one push (§7.3), 1–10000. |
 | `MIMIC_STORE_MAX_LITERALS` | `32` | Literal limit of the store's templating (§6), 2–1000. |
 | `MIMIC_STORE_SAMPLE_BUDGET` | `4Mi` | Sample bytes per deployment in the store (1Mi–1Gi). |
-| `MIMIC_STORE_MAX_DEPLOYMENTS` | `50` | Deployments with data per namespace (§7.3), 1–100000. |
+| `MIMIC_STORE_MAX_DEPLOYMENTS` | `50` | Deployments with data per namespace (§7.3), 1–100000. The same number is the limit of the deployments without a `MimicWorkload` whose pulls the controller notes (§7.7). |
 | `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` | `8` | (#611) Live pinned mock assets per deployment (§7.3, §7.5), 1–64. |
 | `MIMIC_ENVIRONMENT` | absent | (#709) Name of the environment of this controller, for example `prod`: a DNS-1123 label, 1–63 characters. The export route writes it in the `source` of an asset file (§7.5). It changes no other behaviour. The chart sets it from the value `environment` (default `""`: absent). |
 | `MIMIC_ASSET_IMPORT` | `false` | (#709) `true` or `false`. `true` opens the import route `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (§7.5) for deployments whose `MimicWorkload`s set `spec.mock.assetImport: true` (§7). The chart sets it from the value `assets.import.enabled` (default `false`). `values-production.yaml` sets `assets.import.enabled: false`. It needs no RBAC rule. Keep it `false` in production. |
@@ -9457,6 +9467,9 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   not possible on a TLS stream.
 - Capture is an observability and test tool, not a security boundary: an app container with
   `NET_ADMIN`, or whose image runs as UID 1337 without declaring it in the pod spec, escapes it.
+  A process that runs as root with the default rights of a container runtime can take the UID 1337, so it can
+  escape too. A process that is not root can do so if its image holds a file that gives this UID. The same limit
+  exists in the sidecars of other meshes.
 - `exec` probes are left as they are. A `tcpSocket` probe only checks that the sidecar can
   connect to the app, a `grpc` probe only supports the cleartext `grpc.health.v1` protocol.
 - Rewritten probes depend on the sidecar: while it restarts, the app's liveness probe can fail
@@ -11377,6 +11390,7 @@ Controller integration tests run against a real Valkey and the fake API server a
 | MCK-21 | **I** (controller, then sidecar; #900). Mode on a refusal (§7.7). <ul><li>Controller: with a `MimicWorkload` in `mock` (factor 0.5) and Valkey down, the pull answers `503` with `Mimic-Mode: mock`, `Mimic-Latency-Factor: 0.5`, `Mimic-Mock-Tcp`, `Mimic-Mock-Match` and `Retry-After: 1`, and with no `ETag`. A `507` and a `500` carry the mode headers too. When the mode changes from `discovery` to `mock` while Valkey holds the pull, the `503` carries `mock`. With a cache that is not synced, the `503` carries no mode header.</li><li>Sidecar: with no saved state and no `MIMIC_MODE`, and a controller that answers only `503` with `Mimic-Mode: mock`, the mode becomes `mock` and the state file holds it. The pull still counts as failed. A later `503` without the header, and a `403` with `Mimic-Mode: discovery`, keep `mock` and write no `mode unknown`. A `500` and a `507` with `Mimic-Mode: mock` also change the mode.</li></ul> |
 | MCK-22 | **U** (controller, the watch of the `MimicWorkload`s). The watch can list all the objects again, for example after a restart of the API server. While 200 new lists of the same objects replace the cache, a reader always gets the mode `mock`, the TCP policy `refuse` and the service account of the VM of a deployment. After a list without one of the objects, its deployment is in no `MimicWorkload`. |
 | MCK-23 | **U, I** (#984). Pure OTLP collector passthrough preflight (`mimic_core::mock::otlp::check_otlp_passthrough`, no I/O) matches the sidecar's `MIMIC_MOCK_PASSTHROUGH` rules (`Exclusions::matches`). For `http` (default `:4318`), it accepts a matching collector IP, hostname, or wildcard entry. For `https` and `grpc-tls`, it matches hostname or wildcard when `host` (SNI) is set, or IP only when `host` is absent, and adds a hint when only IP is listed while SNI is present. For `grpc` (cleartext `h2c`, default `:4317`), it requires `ip` (otherwise `invalid_target`) and matches by IP only, returning `intercepted` with an actionable hint when only a hostname entry is listed. Malformed `spec.mock.passthrough` entries (such as `host:port` or URLs) appear in `invalid_passthrough_entries`. Outside `mock` mode (`none` or `discovery`), it returns `not_applicable` while still reporting invalid entries. When strict load isolation (`allowedPassthrough`) is evaluated and the matched entry is absent (trimmed, case-insensitive), it returns `blocked_by_strict_isolation`. The read-only loopback endpoint `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` validates bounded query parameters (`protocol`, `host`, `ip`, `strict`, `allowed`), enforces `MIMIC_UI_AUTHZ_POLICY` namespace authorization (`403` on unauthorized namespace), returns `400` on invalid input, and returns `200` JSON with no outbound network calls. |
+| MCK-24 | **I** (controller, Valkey). Limit of the notes of the pulls (§7.7), with `MIMIC_STORE_MAX_DEPLOYMENTS` at 2. <ul><li>One pod pulls for 5 deployment names that TLS-06 accepts for it. Each answer is `200`. Only 2 names have a key `:pulls`, `:relayed` or `:sets`, `mimic_store_writes_total{result="refused"}` is 3, and the log has one WARN.</li><li>A name that has a place keeps it: its next pull is noted.</li><li>In the same full namespace, the pull of a deployment that a `MimicWorkload` names is noted, and it takes no place.</li><li>Another namespace has its own places.</li><li>A place is free again when its last pull is older than min(24 h, `MIMIC_STORE_TTL`), also while another deployment pulls. A deployment that pulls again keeps its place.</li></ul> |
 
 ### 12.12 F11 — Load test of a mocked deployment
 
