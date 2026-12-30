@@ -391,6 +391,7 @@ impl Follower {
                                 factor: None,
                                 tcp: None,
                                 matching: None,
+                                match_headers: None,
                                 discovery_until: None,
                             })
                             .await;

@@ -15,6 +15,10 @@ All notable changes to mimic are documented in this file. The format follows
   Reset, Copy link, and Reduced motion controls, displays a live retention boundary notice (`#map-retention`), adds a
   skip link, keyboard shortcuts (`1`–`4`, `/`, `?`, `Escape`), focusable SVG links, `prefers-reduced-motion: reduce`,
   and non-color status badges (`[ERR]`, `[WARN]`, `[MOCK]`, `[OK]`, `[RUN]`).
+- **Opt-in allowlisted business header matching in mock mode (#989).** `MimicWorkload` adds `spec.mock.matchHeaders`
+  (up to 16 non-secret ASCII header names, delivered in `Mimic-Mock-Match-Headers` without pod restart). Allowlisted
+  headers are kept in outbound request samples and compared as `request.header/<lower-name>` while built-in secret
+  names, `spec.discovery.redact` names, value detectors and URL redaction remain enforced.
 - **Per-stage discovery sample retention and truncation metrics (#987).** Sidecars now count `413`-stripped samples
   per direction in `mimic_discovery_samples_total{direction,result="stripped"}`, and the controller store now exposes
   `mimic_store_samples_total{direction,result}` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`,

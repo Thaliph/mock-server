@@ -314,6 +314,18 @@ spec:
                       type: string
                       enum: [strict, lenient]
                       default: strict
+                    matchHeaders:
+                      description: >-
+                        Opt-in allowlist of non-secret business request header names used for mock matching
+                        (spec §6.1, §7.7, §8). Built-in secret names and `spec.discovery.redact` names are always
+                        rejected, and header values still pass through all value-based redaction rules.
+                      type: array
+                      maxItems: 16
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                        pattern: '^[A-Za-z0-9-]+$'
                     assetImport:
                       description: >-
                         Permits the import of a mock asset file for the Deployment (spec §7.5). The Deployment accepts
