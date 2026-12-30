@@ -17,15 +17,18 @@ use mimic_runtime::metrics::Metrics;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
-use rustls::ServerConnection;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio_rustls::TlsAcceptor;
 
 use crate::listener::Shared;
 use crate::mesh::certificate::CertificateState;
+use crate::mesh::handshake::handshake_reason;
 use crate::opaque;
 use crate::transport::{ServerTlsStream, Socket, Stream};
 
 const READ_CHUNK: usize = 4096;
+/// The most bytes that a mesh connection holds for a peer that does not read.
+const TLS_BUFFER: usize = 16 * 1024;
 /// Deadline of a mesh TLS handshake, measured from the accept (spec §7.13 "The receiver").
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 /// Maximum concurrent inbound mesh TLS handshakes across all source addresses (MTL-22).
@@ -501,18 +504,17 @@ impl<'a> Receiver<'a> {
         hello: Vec<u8>,
         abort: impl Future<Output = ()>,
     ) -> Option<(Stream, String)> {
-        let mut socket = client.socket().replaying(hello);
+        let socket = client.socket().replaying(hello);
         let done = tokio::select! {
             biased;
             () = abort => None,
-            done = self.accept(&mut socket) => Some(done),
+            done = self.accept(socket.clone()) => Some(done),
         };
         let reason = match done {
-            Some(Ok((conn, peer))) => {
+            Some(Ok((stream, peer))) => {
                 if self.first_result() {
                     self.state.count_connection("inbound", "mtls");
                 }
-                let stream = ServerTlsStream::new_mesh(socket, conn);
                 return Some((Stream::server_tls(stream), peer));
             }
             Some(Err(reason)) => Some(reason),
@@ -529,7 +531,7 @@ impl<'a> Receiver<'a> {
         None
     }
 
-    async fn accept(&self, socket: &mut Socket) -> Result<(ServerConnection, String), Reason> {
+    async fn accept(&self, socket: Socket) -> Result<(ServerTlsStream, String), Reason> {
         let _slot = self
             .state
             .acquire_slot(self.peer.ip())
@@ -539,12 +541,14 @@ impl<'a> Receiver<'a> {
             return Err(Reason::Expired);
         }
         let config = held.receiver.ok_or(Reason::Protocol)?;
-        let mut conn = ServerConnection::new(config).map_err(|_| Reason::Protocol)?;
-        conn.set_buffer_limit(Some(16 * 1024));
         let deadline = HANDSHAKE_DEADLINE.saturating_sub(self.started.elapsed());
-        tokio::time::timeout(deadline, drive_handshake(socket, &mut conn))
+        let accept = TlsAcceptor::from(config)
+            .accept_with(socket, |conn| conn.set_buffer_limit(Some(TLS_BUFFER)));
+        let (socket, conn) = tokio::time::timeout(deadline, accept)
             .await
-            .map_err(|_| Reason::Timeout)??;
+            .map_err(|_| Reason::Timeout)?
+            .map_err(|e| handshake_reason(&e))?
+            .into_inner();
         // `rustls` accepts a caller that offers no ALPN even when `alpn_protocols` is set (§7.13).
         if conn.alpn_protocol() != Some(mimic_mesh_tls::ALPN) {
             return Err(Reason::Protocol);
@@ -556,62 +560,6 @@ impl<'a> Receiver<'a> {
             .ok_or(Reason::InvalidIdentity)?
             .application
             .to_string();
-        Ok((conn, peer))
+        Ok((ServerTlsStream::new_mesh(socket, conn), peer))
     }
-}
-
-/// Drives a `rustls::ServerConnection` handshake to completion over a Tokio `Socket`.
-async fn drive_handshake(socket: &mut Socket, conn: &mut ServerConnection) -> Result<(), Reason> {
-    let mut read_buf = [0u8; READ_CHUNK];
-    while conn.is_handshaking() {
-        while conn.wants_write() {
-            let mut out = Vec::new();
-            conn.write_tls(&mut out).map_err(|_| Reason::Protocol)?;
-            if !out.is_empty() {
-                socket.write_all(&out).await.map_err(|_| Reason::Protocol)?;
-                socket.flush().await.map_err(|_| Reason::Protocol)?;
-            }
-        }
-        if !conn.is_handshaking() {
-            break;
-        }
-        if conn.wants_read() {
-            let n = socket
-                .read(&mut read_buf)
-                .await
-                .map_err(|_| Reason::Protocol)?;
-            if n == 0 {
-                return Err(Reason::Protocol);
-            }
-            let mut slice = &read_buf[..n];
-            while !slice.is_empty() {
-                let consumed = conn.read_tls(&mut slice).map_err(|_| Reason::Protocol)?;
-                if consumed == 0 {
-                    return Err(Reason::Protocol);
-                }
-                if let Err(err) = conn.process_new_packets() {
-                    let reason = mimic_mesh_tls::failure_reason(&err);
-                    // Flush any fatal TLS alert generated before returning.
-                    while conn.wants_write() {
-                        let mut out = Vec::new();
-                        if conn.write_tls(&mut out).is_ok() && !out.is_empty() {
-                            let _ = socket.write_all(&out).await;
-                        } else {
-                            break;
-                        }
-                    }
-                    return Err(reason);
-                }
-            }
-        }
-    }
-    while conn.wants_write() {
-        let mut out = Vec::new();
-        conn.write_tls(&mut out).map_err(|_| Reason::Protocol)?;
-        if !out.is_empty() {
-            socket.write_all(&out).await.map_err(|_| Reason::Protocol)?;
-            socket.flush().await.map_err(|_| Reason::Protocol)?;
-        }
-    }
-    Ok(())
 }

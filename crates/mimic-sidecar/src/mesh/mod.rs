@@ -9,6 +9,7 @@ mod dial;
 pub(crate) mod follow;
 pub(crate) mod framing;
 mod gate;
+pub mod handshake;
 mod metrics;
 mod pool;
 pub mod receiver;
