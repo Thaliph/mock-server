@@ -1,5 +1,5 @@
-//! What the two directions of a mesh connection share (spec §7.13, §9): why a handshake failed, and
-//! the `mimic_mesh_tls_*` counters and the `WARN` lines of the connections.
+//! What the two directions of a mesh connection tell the operator (spec §7.13, §9): the
+//! `mimic_mesh_tls_*` counters, the `WARN` lines, and the reason of a handshake that failed.
 
 use std::collections::HashMap;
 use std::io;

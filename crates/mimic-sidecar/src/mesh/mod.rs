@@ -9,7 +9,6 @@ mod dial;
 pub(crate) mod follow;
 pub(crate) mod framing;
 mod gate;
-pub(crate) mod handshake;
 mod metrics;
 mod pool;
 pub mod receiver;
@@ -18,6 +17,7 @@ mod router;
 mod serve;
 mod signal;
 mod store;
+mod tls_signals;
 
 #[cfg(test)]
 mod tests;
@@ -47,7 +47,6 @@ pub(crate) use admit::{Admitter, Slot};
 pub(crate) use dial::Dialed;
 pub use follow::Follower;
 pub(crate) use gate::{Gate, Progress};
-pub use handshake::MeshTlsSignals;
 pub(crate) use metrics::{INVALID_BACKEND, NO_BACKEND, REDIRECT_BACKEND};
 pub(crate) use pool::Protocol;
 pub use replay::{Replay, ReplayBudget};
@@ -59,6 +58,7 @@ pub(crate) use serve::{
     execute_route, field_list, head_kind, own_answer, redirect_answer, request_parts, serve,
     strip_headers, strip_hop_by_hop,
 };
+pub use tls_signals::MeshTlsSignals;
 
 const MESH_VAR: &str = "MIMIC_MESH";
 const TLS_VAR: &str = "MIMIC_MESH_TLS";

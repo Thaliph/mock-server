@@ -1,11 +1,12 @@
 //! One redirected connection (spec §4.1): original destination, connect, socket options and
 //! protocol detection. Opaque traffic goes to [`crate::opaque`].
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Poll, ready};
 use std::time::{Duration, Instant};
 
 use mimic_core::mock::{Opaque, OpaqueAction, opaque as opaque_action};
@@ -90,12 +91,28 @@ pub(crate) async fn handle(
         }
     };
     let abort = pin!(shared.aborted());
+    let abort = pin!(repeatable(abort));
     // The gateway has listeners of its own.
     if direction == Direction::Inbound {
         inbound(&shared, client, dst, started, abort).await;
     } else {
         outbound(&shared, client, dst, started, abort).await;
     }
+}
+
+/// `end`, which can be polled again after its end: it is then over at once. Each step of a connection
+/// waits for the end of the grace, also a step that follows it.
+fn repeatable(
+    mut end: Pin<&mut (impl Future<Output = ()> + Send)>,
+) -> impl Future<Output = ()> + Send {
+    let mut over = false;
+    poll_fn(move |cx| {
+        if !over {
+            ready!(end.as_mut().poll(cx));
+            over = true;
+        }
+        Poll::Ready(())
+    })
 }
 
 /// An outbound connection: the mock (spec §8), the pods of a Service of the mesh (spec §7.9), or the
@@ -1321,7 +1338,7 @@ impl<'a> Conn<'a> {
                 if let Some(e) = &relayed.error {
                     tracing::debug!(direction = direction.as_str(), %dst, error = %e, "http relay ended");
                 }
-                // `abort` ended: nothing below may wait for it again.
+                // The grace is over: nothing below may start.
                 if relayed.outcome == access::Outcome::Shutdown {
                     tracing::debug!(direction = direction.as_str(), %dst, unanswered = relayed.unanswered, "http relay closed at the end of the grace");
                     return;
@@ -2097,6 +2114,27 @@ mod mesh_first_tests {
                     _ => panic!("{sizes:?} {end:?}: not routed"),
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn prx_20_the_end_of_the_grace_can_be_awaited_again() {
+        let (end, grace) = tokio::sync::oneshot::channel::<()>();
+        let grace = pin!(async move {
+            let _ = grace.await;
+        });
+        let mut abort = pin!(repeatable(grace));
+        assert!(abort.as_mut().now_or_never().is_none());
+        end.send(()).unwrap();
+        for _ in 0..3 {
+            assert!(abort.as_mut().now_or_never().is_some());
         }
     }
 }

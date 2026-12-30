@@ -8,7 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use mimic_core::mesh::tls::{Reason, ReceiverDecision, TlsMode, receiver_decision};
 use mimic_core::proxy::DETECT_LIMIT;
@@ -17,8 +17,9 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::listener::{Direction, Shared};
 use crate::mesh::certificate::CertificateState;
-use crate::mesh::handshake::{MeshTlsSignals, handshake_reason};
 use crate::mesh::lock;
+use crate::mesh::tls_signals::{MeshTlsSignals, handshake_reason};
+use crate::mesh::unix_now;
 use crate::opaque;
 use crate::transport::{ServerTlsStream, Socket, Stream};
 
@@ -76,12 +77,6 @@ impl Drop for HandshakeSlot<'_> {
             }
         }
     }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// How the wait for the first bytes of a client ended.
