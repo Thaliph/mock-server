@@ -9,7 +9,7 @@ mod dial;
 pub(crate) mod follow;
 pub(crate) mod framing;
 mod gate;
-pub mod handshake;
+pub(crate) mod handshake;
 mod metrics;
 mod pool;
 pub mod receiver;
@@ -47,6 +47,7 @@ pub(crate) use admit::{Admitter, Slot};
 pub(crate) use dial::Dialed;
 pub use follow::Follower;
 pub(crate) use gate::{Gate, Progress};
+pub use handshake::MeshTlsSignals;
 pub(crate) use metrics::{INVALID_BACKEND, NO_BACKEND, REDIRECT_BACKEND};
 pub(crate) use pool::Protocol;
 pub use replay::{Replay, ReplayBudget};
@@ -597,6 +598,8 @@ struct Inner {
     admitter: Admitter,
     /// `mimic_admission_*` (spec §4.1 "Signals").
     signals: Signals,
+    /// `mimic_mesh_tls_*` (spec §9).
+    tls_signals: MeshTlsSignals,
 }
 
 /// The view held by the sidecar, shared between the client, the listeners and the probes.
@@ -661,6 +664,7 @@ impl MeshState {
             certificate: OnceLock::new(),
             admitter: Admitter::new(),
             signals: Signals::default(),
+            tls_signals: MeshTlsSignals::default(),
         }))
     }
 
@@ -710,6 +714,12 @@ impl MeshState {
     /// `SIGTERM` came: no copy starts any more (spec §7.9 "Mirrors").
     pub fn stop(&self) {
         self.0.env.stop();
+    }
+
+    /// The counters and the lines of the mesh connections, in the two directions. A process that opens
+    /// or accepts them registers it.
+    pub fn tls_signals(&self) -> &MeshTlsSignals {
+        &self.0.tls_signals
     }
 
     pub(crate) fn env(&self) -> &MeshEnv {

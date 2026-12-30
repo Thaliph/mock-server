@@ -1,28 +1,24 @@
 //! The inbound mesh receiver (spec §7.13 "The receiver", design `docs/design/mesh-security.md` §8):
-//! which connection is a mesh connection, its handshake, and the counters and lines of the ones that
-//! fail. The bytes of a connection and its end stay in `connection` and in `opaque`.
+//! which connection is a mesh connection, and its handshake. The bytes of a connection and its end stay in `connection` and in `opaque`.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mimic_core::mesh::tls::{Reason, ReceiverDecision, TlsMode, receiver_decision};
 use mimic_core::proxy::DETECT_LIMIT;
-use mimic_runtime::metrics::Metrics;
-use prometheus_client::encoding::EncodeLabelSet;
-use prometheus_client::metrics::counter::Counter;
-use prometheus_client::metrics::family::Family;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_rustls::TlsAcceptor;
 
-use crate::listener::Shared;
+use crate::listener::{Direction, Shared};
 use crate::mesh::certificate::CertificateState;
-use crate::mesh::handshake::handshake_reason;
+use crate::mesh::handshake::{MeshTlsSignals, handshake_reason};
+use crate::mesh::lock;
 use crate::opaque;
 use crate::transport::{ServerTlsStream, Socket, Stream};
 
@@ -35,196 +31,21 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 pub const MAX_HANDSHAKES: usize = 256;
 /// Maximum concurrent inbound mesh TLS handshakes from one source address (MTL-22).
 pub const MAX_HANDSHAKES_PER_IP: usize = 16;
-/// Minimum interval between `WARN mesh handshake failed` lines per reason (spec §9).
-const LOG_INTERVAL: Duration = Duration::from_secs(1);
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
-struct ConnLabel {
-    direction: &'static str,
-    result: &'static str,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
-struct FailureLabel {
-    direction: &'static str,
-    reason: &'static str,
-}
 
 #[derive(Default)]
-struct SlotsInner {
+struct Slots {
     total: usize,
     per_ip: HashMap<IpAddr, usize>,
 }
 
-struct LogWindow {
-    last: Instant,
-    suppressed: u64,
-}
-
-struct ReceiverInner {
-    connections: Family<ConnLabel, Counter>,
-    failures: Family<FailureLabel, Counter>,
-    slots: Mutex<SlotsInner>,
-    logs: Mutex<HashMap<Reason, LogWindow>>,
-    refused_log: Mutex<Option<LogWindow>>,
-}
-
-/// Shared inbound mesh receiver state: `mimic_mesh_tls_*` counters, 256 / 16 handshake slot
-/// limits, and 1/s per-reason failure and refusal log throttling (MTL-18, MTL-19, MTL-22).
-#[derive(Clone)]
-pub struct ReceiverState(Arc<ReceiverInner>);
-
-impl Default for ReceiverState {
-    fn default() -> ReceiverState {
-        ReceiverState::new()
-    }
-}
+/// The slots of the handshakes that run (MTL-22).
+#[derive(Default)]
+pub(crate) struct ReceiverState(Mutex<Slots>);
 
 impl ReceiverState {
-    pub fn new() -> ReceiverState {
-        ReceiverState(Arc::new(ReceiverInner {
-            connections: Family::default(),
-            failures: Family::default(),
-            slots: Mutex::new(SlotsInner::default()),
-            logs: Mutex::new(HashMap::new()),
-            refused_log: Mutex::new(None),
-        }))
-    }
-
-    pub fn register(&self, metrics: &mut Metrics) {
-        for direction in ["inbound", "outbound"] {
-            for result in ["mtls", "plain", "refused", "failed"] {
-                let _ = self
-                    .0
-                    .connections
-                    .get_or_create(&ConnLabel { direction, result });
-            }
-            for reason in Reason::ALL {
-                let _ = self.0.failures.get_or_create(&FailureLabel {
-                    direction,
-                    reason: reason.label(),
-                });
-            }
-        }
-        let registry = metrics.registry_mut();
-        registry.register(
-            "mesh_tls_connections",
-            "Mesh connections by direction and TLS decision result",
-            self.0.connections.clone(),
-        );
-        registry.register(
-            "mesh_tls_failures",
-            "Failed mesh connections by direction and reason",
-            self.0.failures.clone(),
-        );
-    }
-
-    pub(crate) fn count_connection(&self, direction: &'static str, result: &'static str) {
-        self.0
-            .connections
-            .get_or_create(&ConnLabel { direction, result })
-            .inc();
-    }
-
-    pub(crate) fn count_refused(&self, direction: &'static str, peer: SocketAddr, dst: SocketAddr) {
-        self.count_connection(direction, "refused");
-        let mut guard = self
-            .0
-            .refused_log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        match guard.as_mut() {
-            Some(window) if now.duration_since(window.last) < LOG_INTERVAL => {
-                window.suppressed = window.suppressed.saturating_add(1);
-            }
-            Some(window) => {
-                let suppressed = window.suppressed;
-                window.last = now;
-                window.suppressed = 0;
-                tracing::warn!(
-                    target: "mesh",
-                    %peer,
-                    %dst,
-                    suppressed,
-                    "mesh plain connection refused"
-                );
-            }
-            None => {
-                *guard = Some(LogWindow {
-                    last: now,
-                    suppressed: 0,
-                });
-                tracing::warn!(
-                    target: "mesh",
-                    %peer,
-                    %dst,
-                    suppressed = 0u64,
-                    "mesh plain connection refused"
-                );
-            }
-        }
-    }
-
-    pub(crate) fn count_failure(&self, direction: &'static str, reason: Reason, peer: &str) {
-        self.0
-            .connections
-            .get_or_create(&ConnLabel {
-                direction,
-                result: "failed",
-            })
-            .inc();
-        self.0
-            .failures
-            .get_or_create(&FailureLabel {
-                direction,
-                reason: reason.label(),
-            })
-            .inc();
-        let mut logs = self.0.logs.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        match logs.get_mut(&reason) {
-            Some(window) if now.duration_since(window.last) < LOG_INTERVAL => {
-                window.suppressed = window.suppressed.saturating_add(1);
-            }
-            Some(window) => {
-                let suppressed = window.suppressed;
-                window.last = now;
-                window.suppressed = 0;
-                tracing::warn!(
-                    target: "mesh",
-                    direction,
-                    peer,
-                    reason = reason.label(),
-                    expected = "",
-                    suppressed,
-                    "mesh handshake failed"
-                );
-            }
-            None => {
-                logs.insert(
-                    reason,
-                    LogWindow {
-                        last: now,
-                        suppressed: 0,
-                    },
-                );
-                tracing::warn!(
-                    target: "mesh",
-                    direction,
-                    peer,
-                    reason = reason.label(),
-                    expected = "",
-                    suppressed = 0u64,
-                    "mesh handshake failed"
-                );
-            }
-        }
-    }
-
-    fn acquire_slot(&self, peer_ip: IpAddr) -> Option<HandshakeSlot> {
+    fn acquire_slot(&self, peer_ip: IpAddr) -> Option<HandshakeSlot<'_>> {
         let ip = peer_ip.to_canonical();
-        let mut slots = self.0.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slots = lock(&self.0);
         if slots.total >= MAX_HANDSHAKES {
             return None;
         }
@@ -234,26 +55,18 @@ impl ReceiverState {
         }
         slots.total += 1;
         slots.per_ip.insert(ip, count + 1);
-        Some(HandshakeSlot {
-            state: self.clone(),
-            ip,
-        })
+        Some(HandshakeSlot { state: self, ip })
     }
 }
 
-struct HandshakeSlot {
-    state: ReceiverState,
+struct HandshakeSlot<'a> {
+    state: &'a ReceiverState,
     ip: IpAddr,
 }
 
-impl Drop for HandshakeSlot {
+impl Drop for HandshakeSlot<'_> {
     fn drop(&mut self) {
-        let mut slots = self
-            .state
-            .0
-            .slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut slots = lock(&self.state.0);
         slots.total = slots.total.saturating_sub(1);
         if let Some(count) = slots.per_ip.get_mut(&self.ip) {
             if *count <= 1 {
@@ -284,7 +97,8 @@ enum Heard {
 /// The receiver, for one inbound connection. It counts the connection one time: as the result that
 /// it finds, else as `plain` when it is dropped.
 pub(crate) struct Receiver<'a> {
-    state: &'a ReceiverState,
+    signals: &'a MeshTlsSignals,
+    slots: &'a ReceiverState,
     certificate: &'a CertificateState,
     mode: TlsMode,
     plain_ports: Vec<u16>,
@@ -310,7 +124,8 @@ impl<'a> Receiver<'a> {
         started: Instant,
     ) -> Option<Receiver<'a>> {
         Some(Receiver {
-            state: shared.mesh_receiver(),
+            signals: shared.mesh_tls_signals(),
+            slots: shared.mesh_receiver(),
             certificate: shared.mesh_certificate()?,
             mode: shared.mesh_tls(),
             plain_ports: shared.mesh_plain_ports(),
@@ -361,20 +176,21 @@ impl<'a> Receiver<'a> {
     /// The connection is a plain one.
     fn plain(&self) {
         if self.first_result() {
-            self.state.count_connection("inbound", "plain");
+            self.signals.plain(Direction::Inbound);
         }
     }
 
     fn refused(&self) {
         if self.first_result() {
-            self.state.count_refused("inbound", self.peer, self.dst);
+            self.signals
+                .refused(Direction::Inbound, self.peer, self.dst);
         }
     }
 
     fn failed(&self, reason: Reason) {
         if self.first_result() {
-            self.state
-                .count_failure("inbound", reason, &self.peer.to_string());
+            self.signals
+                .failed(Direction::Inbound, reason, self.peer, "");
         }
     }
 
@@ -513,7 +329,7 @@ impl<'a> Receiver<'a> {
         let reason = match done {
             Some(Ok((stream, peer))) => {
                 if self.first_result() {
-                    self.state.count_connection("inbound", "mtls");
+                    self.signals.mtls(Direction::Inbound);
                 }
                 return Some((Stream::server_tls(stream), peer));
             }
@@ -533,7 +349,7 @@ impl<'a> Receiver<'a> {
 
     async fn accept(&self, socket: Socket) -> Result<(ServerTlsStream, String), Reason> {
         let _slot = self
-            .state
+            .slots
             .acquire_slot(self.peer.ip())
             .ok_or(Reason::Limit)?;
         let held = self.certificate.held().ok_or(Reason::NoCertificate)?;

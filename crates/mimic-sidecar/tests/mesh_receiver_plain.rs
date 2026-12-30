@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use common::{Fixture, Logs, capture_logs, closed_port, counted, fixture_configured, until};
 use mimic_core::mesh::tls::TlsMode;
 use mimic_sidecar::listener::Direction;
+use mimic_sidecar::mesh::MeshTlsSignals;
 use mimic_sidecar::mesh::certificate::CertificateState;
-use mimic_sidecar::mesh::receiver::ReceiverState;
 use nix::sys::socket::{getsockopt, sockopt};
 use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -77,11 +77,11 @@ async fn inbound(
             let Some(mode) = mode else {
                 return shared;
             };
-            let receiver = ReceiverState::new();
-            receiver.register(metrics);
+            let signals = MeshTlsSignals::default();
+            signals.register(metrics);
             shared
                 .with_mesh_certificate(CertificateState::new(mode))
-                .with_mesh_receiver(receiver)
+                .with_mesh_tls_signals(signals)
                 .with_mesh_tls(mode)
         },
     )

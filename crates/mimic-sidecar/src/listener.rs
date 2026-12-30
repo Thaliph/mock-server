@@ -225,6 +225,7 @@ pub struct Shared {
     mesh: Option<crate::mesh::MeshState>,
     mesh_certificate: Option<crate::mesh::certificate::CertificateState>,
     mesh_receiver: crate::mesh::receiver::ReceiverState,
+    mesh_tls_signals: crate::mesh::MeshTlsSignals,
     mesh_tls: mimic_core::mesh::tls::TlsMode,
     mesh_plain_ports: Vec<u16>,
     original_dst: OriginalDst,
@@ -289,7 +290,8 @@ impl Shared {
             load: None,
             mesh: None,
             mesh_certificate: None,
-            mesh_receiver: crate::mesh::receiver::ReceiverState::new(),
+            mesh_receiver: Default::default(),
+            mesh_tls_signals: Default::default(),
             mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
             mesh_plain_ports: Vec::new(),
             original_dst,
@@ -455,10 +457,19 @@ impl Shared {
         self.mesh_certificate.as_ref()
     }
 
-    /// Provides the mesh receiver state (metrics, slot limits, log throttling) (§7.13).
-    pub fn with_mesh_receiver(mut self, receiver: crate::mesh::receiver::ReceiverState) -> Shared {
-        self.mesh_receiver = receiver;
+    /// Uses `signals` for the mesh connections instead of unregistered ones. A [`MeshState`] has its
+    /// own, which come first.
+    ///
+    /// [`MeshState`]: crate::mesh::MeshState
+    pub fn with_mesh_tls_signals(mut self, signals: crate::mesh::MeshTlsSignals) -> Shared {
+        self.mesh_tls_signals = signals;
         self
+    }
+
+    pub(crate) fn mesh_tls_signals(&self) -> &crate::mesh::MeshTlsSignals {
+        self.mesh
+            .as_ref()
+            .map_or(&self.mesh_tls_signals, |mesh| mesh.tls_signals())
     }
 
     pub(crate) fn mesh_receiver(&self) -> &crate::mesh::receiver::ReceiverState {

@@ -20,6 +20,7 @@ use mimic_core::mesh::tls::TlsMode;
 use mimic_mesh_tls::{Credentials, MeshKey};
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig, Tap};
 use mimic_sidecar::listener::{Direction, Shared, TunnelMetrics};
+use mimic_sidecar::mesh::MeshTlsSignals;
 use mimic_sidecar::mesh::certificate::CertificateState;
 use rustls::pki_types::ServerName;
 use rustls::time_provider::DefaultTimeProvider;
@@ -668,8 +669,8 @@ async fn spawn_receiver_with_stall(
     let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
     let cert_state = CertificateState::new(mode);
     cert_state.install_for_test(server_creds);
-    let receiver = mimic_sidecar::mesh::receiver::ReceiverState::new();
-    receiver.register(&mut metrics);
+    let signals = MeshTlsSignals::default();
+    signals.register(&mut metrics);
     let shared = Arc::new(
         Shared::new(
             vec![],
@@ -679,7 +680,7 @@ async fn spawn_receiver_with_stall(
         .with_max_connections(2048)
         .with_detect_stall(stall)
         .with_mesh_certificate(cert_state)
-        .with_mesh_receiver(receiver)
+        .with_mesh_tls_signals(signals)
         .with_mesh_tls(mode),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1272,8 +1273,8 @@ async fn spawn_receiver_with_plain_ports(
     let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
     let cert_state = CertificateState::new(mode);
     cert_state.install_for_test(server_creds);
-    let receiver = mimic_sidecar::mesh::receiver::ReceiverState::new();
-    receiver.register(&mut metrics);
+    let signals = MeshTlsSignals::default();
+    signals.register(&mut metrics);
     let mut shared = Shared::new(
         vec![],
         TunnelMetrics::default(),
@@ -1281,7 +1282,7 @@ async fn spawn_receiver_with_plain_ports(
     )
     .with_max_connections(2048)
     .with_mesh_certificate(cert_state)
-    .with_mesh_receiver(receiver)
+    .with_mesh_tls_signals(signals)
     .with_mesh_tls(mode)
     .with_mesh_plain_ports(plain_ports);
     if let Some(tap) = tap {
@@ -2075,8 +2076,8 @@ async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
     let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
     let cert_state = CertificateState::new(TlsMode::Strict);
     cert_state.install_for_test(creds_for(&authority, IDENTITY));
-    let receiver = mimic_sidecar::mesh::receiver::ReceiverState::new();
-    receiver.register(&mut metrics);
+    let signals = MeshTlsSignals::default();
+    signals.register(&mut metrics);
     let shared = Arc::new(
         Shared::new(
             vec![],
@@ -2086,7 +2087,7 @@ async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
         .with_max_connections(128)
         .with_mesh(mesh.clone())
         .with_mesh_certificate(cert_state)
-        .with_mesh_receiver(receiver)
+        .with_mesh_tls_signals(signals)
         .with_mesh_tls(TlsMode::Strict),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

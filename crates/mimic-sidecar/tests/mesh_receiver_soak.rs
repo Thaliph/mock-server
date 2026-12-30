@@ -8,8 +8,8 @@ use std::time::Duration;
 use common::{fixture_configured, metric, until};
 use mimic_core::mesh::tls::TlsMode;
 use mimic_sidecar::listener::{Direction, raise_fd_limit};
+use mimic_sidecar::mesh::MeshTlsSignals;
 use mimic_sidecar::mesh::certificate::CertificateState;
-use mimic_sidecar::mesh::receiver::ReceiverState;
 use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -51,8 +51,8 @@ async fn mtl_17_connections_that_end_in_each_way_leave_nothing() {
         let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst = app.local_addr().unwrap();
         let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
-        let receiver = ReceiverState::new();
-        receiver.register(&mut metrics);
+        let signals = MeshTlsSignals::default();
+        signals.register(&mut metrics);
         let f = fixture_configured(
             Direction::Inbound,
             move |_| Some(dst),
@@ -62,7 +62,7 @@ async fn mtl_17_connections_that_end_in_each_way_leave_nothing() {
                     .with_max_connections(CONNECTIONS)
                     .with_detect_stall(Duration::from_secs(1))
                     .with_mesh_certificate(CertificateState::new(mode))
-                    .with_mesh_receiver(receiver)
+                    .with_mesh_tls_signals(signals)
                     .with_mesh_tls(mode)
             },
         )

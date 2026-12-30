@@ -225,9 +225,9 @@ impl ServiceRetry {
     }
 }
 
-/// At most one warning per second per backend, with the refusals not logged since the last.
+/// At most one warning per second of one kind, with the refusals not logged since the last.
 #[derive(Default)]
-struct Limiter {
+pub(crate) struct Limiter {
     last: Option<Duration>,
     suppressed: u64,
 }
@@ -235,7 +235,7 @@ struct Limiter {
 impl Limiter {
     /// A refusal at `now`: `Some(suppressed)` when a line is due, `None` when it is counted
     /// for the next one.
-    fn refused(&mut self, now: Duration) -> Option<u64> {
+    pub(crate) fn refused(&mut self, now: Duration) -> Option<u64> {
         let due = self
             .last
             .is_none_or(|last| now.saturating_sub(last) >= Duration::from_secs(1));
