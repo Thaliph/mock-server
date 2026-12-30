@@ -945,6 +945,10 @@ impl Reconciler {
         now_ms: u64,
         cleanup: bool,
     ) {
+        debug_assert!(
+            super::results::REASONS.contains(&reason),
+            "a reason that the series of the runs do not know"
+        );
         let (ns, dep, uid) = (&test.namespace, &test.deployment, &test.uid);
         if cleanup {
             // The flag first: a generator that polls before its pod is gone stops.

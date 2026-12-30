@@ -26,12 +26,17 @@ const TOKEN_SECONDS: u64 = 600;
 
 /// The name of a run's Job: `mimic-load-<first 12 hex of the uid>`.
 pub fn job_name(uid: &str) -> String {
+    format!("mimic-load-{}", run_id(uid))
+}
+
+/// The identity of a run (spec §7.8 "Identity"): the first 12 hex digits of its uid.
+pub fn run_id(uid: &str) -> String {
     let hex: String = uid
         .chars()
         .filter(char::is_ascii_hexdigit)
         .take(12)
         .collect();
-    format!("mimic-load-{}", hex.to_ascii_lowercase())
+    hex.to_ascii_lowercase()
 }
 
 pub struct JobInput<'a> {
@@ -147,6 +152,7 @@ pub fn job(input: &JobInput<'_>) -> Value {
                     "app.kubernetes.io/managed-by": "mimic",
                     INJECT_LABEL: INJECT_DISABLED,
                     "mimic.platform.io/load-test": input.name,
+                    "mimic.platform.io/load-run": run_id(input.uid),
                 }},
                 "spec": {
                     "restartPolicy": "Never",

@@ -1487,6 +1487,11 @@ mod object_tests {
             t["metadata"]["labels"]["mimic.platform.io/load-test"],
             "load-1"
         );
+        // LDT-25: the identity of the run, the same as in the name of the Job.
+        assert_eq!(
+            t["metadata"]["labels"]["mimic.platform.io/load-run"],
+            "7c9e66797425"
+        );
         assert_eq!(t["spec"]["restartPolicy"], "Never");
         assert_eq!(t["spec"]["automountServiceAccountToken"], false);
         let c = &t["spec"]["containers"][0];

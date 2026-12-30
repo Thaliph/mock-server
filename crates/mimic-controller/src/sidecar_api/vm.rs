@@ -16,7 +16,7 @@ use super::{ENDPOINT, Peer, REPORT_ENDPOINT, SidecarApi, valid_name};
 /// Maximum length of the base64url-encoded JWT payload read on step 4 (§7.11).
 pub(super) const MAX_JWT_PAYLOAD: usize = 8 * 1024;
 
-/// Router for external sidecars: serves only the three routes of §7.11.
+/// Router for external sidecars: serves only the four routes of §7.11.
 pub fn router(api: Arc<SidecarApi>) -> Router {
     Router::new()
         .route(
@@ -42,6 +42,7 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
                 },
             ),
         )
+        .route(super::missing::ENDPOINT, post(super::missing::route))
         .route(
             super::egress::ENDPOINT,
             any(

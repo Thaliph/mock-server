@@ -79,8 +79,9 @@ are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` 
 **`docker compose up` fails, or a service has no network.** See the table in
 [Restarts](Docker-Compose#restarts).
 
-**The service gets the status `599`.** It is in `mock`, and mimic has no recording of this request. The log of
-`<service>-mimic` has a `mock miss` line with the path. See [Mock mode](Mock-mode).
+**The service gets the status `599`.** It is in `mock`, and mimic has no recording of this request. To see
+the calls without a recording: open `http://localhost:8080/ui/workloads/local/<service>`. See
+[Find the calls to record](Mock-mode#find-the-calls-to-record).
 
 **A database or a socket is closed in `mock`.** See
 [Databases, brokers and WebSockets](Docker-Compose#databases-brokers-and-websockets).
@@ -551,6 +552,10 @@ The status requires a CRD with the status subresource (upgrade the chart).
 **Pushes get `507`; sidecar WARN `report rejected` with `status` 507.** One report had more endpoints
 than `MIMIC_STORE_MAX_PUSH_ENDPOINTS` in a direction (256), or the namespace already has
 `MIMIC_STORE_MAX_DEPLOYMENTS` (50) deployments with data. The report is dropped whole.
+
+**Controller WARN `pull notes limit reached`; `mimic_store_writes_total{result="refused"}` rises.** The `namespace` has more than
+`MIMIC_STORE_MAX_DEPLOYMENTS` (50) injected deployments without a `MimicWorkload`. The controller does not note the last
+pull of the others. This changes no answer and no status. Raise the variable, or create a `MimicWorkload`.
 
 **Controller WARN `store limit reached` / `store evicted`.** A deployment exceeded
 `MIMIC_STORE_MAX_ENDPOINTS` or the sample budget; the busiest endpoints are kept. Check
