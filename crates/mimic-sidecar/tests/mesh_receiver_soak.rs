@@ -5,12 +5,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{fixture_configured, metric, until};
+use common::{fixture_configured, metric, reset, until};
 use mimic_core::mesh::tls::TlsMode;
 use mimic_sidecar::listener::{Direction, raise_fd_limit};
 use mimic_sidecar::mesh::MeshTlsSignals;
 use mimic_sidecar::mesh::certificate::CertificateState;
-use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -28,10 +27,6 @@ enum End {
     HalfClose,
     /// A part of a ClientHello, then the stall.
     Stall,
-}
-
-fn reset(s: TcpStream) {
-    SockRef::from(&s).set_linger(Some(Duration::ZERO)).unwrap();
 }
 
 fn open_files() -> usize {

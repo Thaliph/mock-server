@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{counted, echo_server, fixture, fixture_configured};
+use common::{counted, echo_server, fixture, fixture_configured, reset};
 use mimic_sidecar::connection::configure_socket;
 use mimic_sidecar::listener::{Direction, raise_fd_limit};
 use nix::sys::socket::{getsockopt, sockopt};
@@ -316,13 +316,6 @@ async fn prx_12_a_thousand_simultaneous_connections_are_all_served() {
 }
 
 // ---- PRX-17 / PRX-18 (tunnel part): FIN passes as FIN, reset passes as reset ----
-
-fn reset(s: TcpStream) {
-    socket2::SockRef::from(&s)
-        .set_linger(Some(Duration::ZERO))
-        .unwrap();
-    drop(s);
-}
 
 /// Waits for the failure that shows a reset (or fails the test after `TIMEOUT`).
 async fn expect_reset(s: &mut TcpStream) -> Duration {

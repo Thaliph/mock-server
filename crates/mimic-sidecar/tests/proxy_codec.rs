@@ -11,15 +11,14 @@ use mimic_core::proxy::http1::{Event, Reason};
 use mimic_sidecar::access::Outcome;
 use mimic_sidecar::http1::{Relayed, relay};
 use mimic_sidecar::transport::Stream;
-use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-#[path = "common/prx_corpus.rs"]
-mod prx_corpus;
+mod common;
 
-use prx_corpus::corpus;
+use common::prx_corpus::corpus;
+use common::reset;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -85,11 +84,6 @@ async fn read_to_end(s: &mut TcpStream) -> Vec<u8> {
         .expect("closed in time")
         .unwrap();
     got
-}
-
-fn reset(s: TcpStream) {
-    SockRef::from(&s).set_linger(Some(Duration::ZERO)).unwrap();
-    drop(s);
 }
 
 async fn read_error(s: &mut TcpStream) -> io::ErrorKind {

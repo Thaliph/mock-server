@@ -494,3 +494,10 @@ pub async fn read_all(c: &mut TcpStream) -> io::Result<Vec<u8>> {
         .expect("the end of the connection in time")?;
     Ok(out)
 }
+
+/// Closes `s` with a reset.
+pub fn reset(s: TcpStream) {
+    socket2::SockRef::from(&s)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+}

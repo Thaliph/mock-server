@@ -9,13 +9,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Fixture, Logs, capture_logs, closed_port, counted, fixture_configured, until};
+use common::{Fixture, Logs, capture_logs, closed_port, counted, fixture_configured, reset, until};
 use mimic_core::mesh::tls::TlsMode;
 use mimic_sidecar::listener::Direction;
 use mimic_sidecar::mesh::MeshTlsSignals;
 use mimic_sidecar::mesh::certificate::CertificateState;
 use nix::sys::socket::{getsockopt, sockopt};
-use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
@@ -113,11 +112,6 @@ impl Rig {
         })
         .await;
     }
-}
-
-fn reset(s: TcpStream) {
-    SockRef::from(&s).set_linger(Some(Duration::ZERO)).unwrap();
-    drop(s);
 }
 
 /// The bytes that `s` gets before its end, and how it ends: `None` is a FIN.
