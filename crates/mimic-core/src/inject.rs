@@ -316,6 +316,8 @@ pub struct TlsWiring {
     pub mock_tcp: TcpPolicy,
     /// The start value of `MIMIC_MESH_TLS` for injected pods (spec §7.13 "Modes", MTL-35).
     pub mesh_tls: crate::mesh::tls::TlsMode,
+    /// UTC deadline (Unix epoch seconds) when `mode` is time-bounded `discovery` (spec §7.7, #985).
+    pub discovery_until: Option<u64>,
 }
 
 /// Injection patch of `pod`, owned by `deployment`.
@@ -367,6 +369,12 @@ pub fn patch(
             .push(json!({"name": "MIMIC_TLS_EXCLUDE", "value": literal(&tls.exclude.join(","))}));
     }
     sidecar_env.push(json!({"name": "MIMIC_MODE", "value": literal(&tls.mode)}));
+    if tls.mode == "discovery"
+        && let Some(until) = tls.discovery_until
+    {
+        sidecar_env
+            .push(json!({"name": "MIMIC_DISCOVERY_UNTIL", "value": literal(&until.to_string())}));
+    }
     for (name, value) in &cfg.mesh_env {
         sidecar_env.push(json!({"name": name, "value": literal(value)}));
     }
@@ -1208,6 +1216,7 @@ mod tests {
             mock_passthrough: Vec::new(),
             mock_tcp: TcpPolicy::Relay,
             mesh_tls: crate::mesh::tls::TlsMode::Off,
+            discovery_until: None,
         }
     }
 

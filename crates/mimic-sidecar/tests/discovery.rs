@@ -369,6 +369,16 @@ fn dsc_19_invalid_discovery_values_exit_2_before_listening() {
     }
 }
 
+/// PTH-06: a path that redaction refuses is not in the message of the exit.
+#[test]
+fn pth_06_a_refused_path_is_not_written() {
+    let value = "/ok,/keys/AKIAIOSFODNN7EXAMPLE";
+    let (status, stdout, stderr) = run(BIN, &[], &[("MIMIC_DISCOVERY_PATHS", value)]);
+    assert_eq!(status.code(), Some(2));
+    assert!(stderr.contains("entry 2"));
+    assert!(!format!("{stdout}{stderr}").contains("AKIA"));
+}
+
 #[test]
 fn dsc_19_valid_discovery_values_are_accepted() {
     let mut sidecar = Process::spawn(

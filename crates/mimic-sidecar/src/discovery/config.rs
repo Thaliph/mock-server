@@ -134,7 +134,10 @@ fn paths(env: &Env) -> Result<Vec<String>, ConfigError> {
     let value = env.optional(PATHS_VAR).unwrap_or_default();
     Paths::parse(value)
         .map(|paths| paths.entries().to_vec())
-        .map_err(|reason| ConfigError::invalid(PATHS_VAR, value, reason))
+        .map_err(|reason| ConfigError::Rejected {
+            var: PATHS_VAR.into(),
+            reason,
+        })
 }
 
 fn redact_names(env: &Env) -> Result<Vec<String>, ConfigError> {

@@ -3,6 +3,7 @@
 //! commutative and associative; recording an exchange merges a one-exchange report.
 
 use crate::compact::{Name, SortedMap, SortedSet};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -34,6 +35,14 @@ pub enum Direction {
 impl Direction {
     /// Both directions, in order.
     pub const ALL: [Direction; 2] = [Direction::Inbound, Direction::Outbound];
+
+    /// The `direction` label of discovery and store metrics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+        }
+    }
 }
 
 /// Longest path recorded, in bytes.
@@ -1456,8 +1465,24 @@ impl Report {
     /// Removes every sample, keeping counters, schemas and the shape (the `413` resend of
     /// spec §7.2).
     pub fn drop_samples(&mut self) {
-        self.for_each_stats_mut(|stats| stats.samples = Samples::default());
+        let _ = self.drop_samples_counted();
+    }
+
+    /// Removes every sample and returns how many were removed in each direction (spec §7.2, §9).
+    pub fn drop_samples_counted(&mut self) -> BTreeMap<Direction, u64> {
+        let mut removed = BTreeMap::new();
+        for direction in Direction::ALL {
+            let mut count = 0u64;
+            self.for_each_stats_of_mut(Some(direction), |stats| {
+                count = count.saturating_add(stats.samples.len() as u64);
+                stats.samples = Samples::default();
+            });
+            if count > 0 {
+                removed.insert(direction, count);
+            }
+        }
         self.sync_version();
+        removed
     }
 
     /// Sets `last_seen` to `day` on every endpoint and sample (spec §7.3, stamping).
@@ -1958,32 +1983,55 @@ pub struct Fold<'a> {
     pub merged: bool,
 }
 
+/// Most places that [`Report::folds`] gives: a report can hold many more.
+pub const MAX_FOLDS: usize = 64;
+
 impl Node {
+    /// Whether an endpoint is at this node or below it.
+    fn has_endpoint(&self) -> bool {
+        !self.endpoints.is_empty()
+            || self.param.as_deref().is_some_and(Node::has_endpoint)
+            || self.literals.values().any(Node::has_endpoint)
+    }
+
+    /// Gives the places below this node to `out`, until it answers false. A place with no endpoint
+    /// below it is left out: it is empty after an expiry, or a push wrote it so.
     fn folds(
         &self,
         at: At<'_>,
         max_literals: usize,
         prefix: &mut Vec<Seg>,
-        out: &mut impl FnMut(String, usize, bool),
-    ) {
+        out: &mut impl FnMut(&[Seg], usize, bool) -> bool,
+    ) -> bool {
+        if !self.has_endpoint() {
+            return true;
+        }
         let literals = self.loose(at);
         // Three quarters of the limit: time to declare a path before the merge.
         let near = literals.saturating_mul(4) >= max_literals.saturating_mul(3);
         if !paths::takes_any(at) && (self.absorbing || near) {
             prefix.push(Seg::Param);
-            out(render(prefix), literals, self.absorbing);
+            let more = out(prefix, literals, self.absorbing);
             prefix.pop();
+            if !more {
+                return false;
+            }
         }
         for (literal, child) in &self.literals {
             prefix.push(Seg::Literal(literal.to_string()));
-            child.folds(paths::below(at, literal), max_literals, prefix, out);
+            let more = child.folds(paths::below(at, literal), max_literals, prefix, out);
             prefix.pop();
+            if !more {
+                return false;
+            }
         }
         if let Some(child) = &self.param {
             prefix.push(Seg::Param);
-            child.folds(paths::below_param(at), max_literals, prefix, out);
+            let more = child.folds(paths::below_param(at), max_literals, prefix, out);
             prefix.pop();
+            return more;
         }
+        true
     }
 }
 
@@ -2021,27 +2069,32 @@ impl Report {
     }
 
     /// The places whose literals became one parameter or are near `max_literals`, in the order
-    /// of the endpoints.
-    pub fn folds(&self, max_literals: usize) -> Vec<Fold<'_>> {
+    /// of the endpoints: the first [`MAX_FOLDS`], and whether there are more.
+    pub fn folds(&self, max_literals: usize) -> (Vec<Fold<'_>>, bool) {
         let mut out = Vec::new();
         for (direction, scopes) in &self.scopes {
             for (key, scope) in scopes {
                 let at = self.at(*direction, key);
-                let mut push = |template, literals, merged| {
+                let mut push = |segs: &[Seg], literals, merged| {
+                    if out.len() == MAX_FOLDS {
+                        return false;
+                    }
                     out.push(Fold {
                         direction: *direction,
                         key,
-                        template,
+                        template: render(segs),
                         literals,
                         merged,
                     });
+                    true
                 };
-                scope
-                    .root
-                    .folds(at, max_literals, &mut Vec::new(), &mut push);
+                let root = &scope.root;
+                if !root.folds(at, max_literals, &mut Vec::new(), &mut push) {
+                    return (out, true);
+                }
             }
         }
-        out
+        (out, false)
     }
 }
 

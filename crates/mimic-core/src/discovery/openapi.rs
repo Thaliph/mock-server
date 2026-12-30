@@ -14,7 +14,7 @@ use crate::proxy::authority::{INVALID_AUTHORITY, normalise_authority};
 use super::histogram::{Bound, Histogram};
 use super::openapi_parts as parts;
 use super::redact::MARKER;
-use super::report::{Direction, Endpoint, OutboundMeta, Report, Stats};
+use super::report::{Direction, Endpoint, Fold, OutboundMeta, Report, Stats};
 use super::schema::string_format;
 use super::scope::ScopeKey;
 use super::template::{render_with, split_path};
@@ -132,7 +132,8 @@ pub fn index(report: &Report) -> Value {
     json!({ "documents": documents.into_values().collect::<Vec<_>>() })
 }
 
-/// `{"endpoints": [...], "merges": [...]}`, both in the order of the report's endpoints.
+/// `{"endpoints": [...], "merges": [...], "merges_truncated": bool}`, both lists in the order of
+/// the report's endpoints.
 pub fn endpoint_list(report: &Report, max_literals: usize) -> Value {
     let all = inbound(report).into_iter().chain(outbound(report));
     let endpoints: Vec<Value> = all
@@ -168,14 +169,19 @@ pub fn endpoint_list(report: &Report, max_literals: usize) -> Value {
             row
         })
         .collect();
-    json!({ "endpoints": endpoints, "merges": merges(report, max_literals) })
+    let (folds, truncated) = report.folds(max_literals);
+    json!({
+        "endpoints": endpoints,
+        "merges": merges(folds, max_literals),
+        "merges_truncated": truncated,
+    })
 }
 
 /// `[{"direction", "port" | "authority", "template", "literals", "limit", "merged"}]`: the places
 /// whose literals became one parameter, or are near `max_literals` (spec §7.5, #986).
-fn merges(report: &Report, max_literals: usize) -> Value {
-    let folds = report.folds(max_literals).into_iter();
+fn merges(folds: Vec<Fold<'_>>, max_literals: usize) -> Value {
     folds
+        .into_iter()
         .map(|fold| {
             let mut row = json!({
                 "direction": fold.direction,

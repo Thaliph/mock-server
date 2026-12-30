@@ -17,4 +17,8 @@
    all the callers before the first run when a signature changes. `scripts/check-chart.sh` found that the workloads file
    of Docker Compose (`local.rs`) did not have the new key: a new key of the CRD has three readers (the chart, the
    controller, the workloads file).
-5. **Limit**: values that are in one parameter already cannot be separated again.
+5. **Security audit**: it found, before the push, that the list of merged places had no limit (a small report gave a
+   very large answer), that each change of an object computed the whole union again, and that the exit message of the
+   sidecar held the refused value. The property test could not find the first one: it used only reports that a correct
+   sidecar makes. A list in the read API needs its limit in the criterion from the start.
+6. **Limit**: values that are in one parameter already cannot be separated again.

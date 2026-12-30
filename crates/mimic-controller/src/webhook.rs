@@ -309,18 +309,20 @@ impl Admission {
             .roots
             .get(&seed, namespace, deployment)
             .map_err(|_| Failure { reason: "root" })?;
-        let effective = self.cache.effective(namespace, deployment);
+        let (effective, discovery_until) =
+            self.cache.effective_with_deadline(namespace, deployment);
         Ok(TlsWiring {
             root_pem: root.to_string(),
             exclude: self.cache.exclude(namespace, deployment),
             redact: self.cache.redact_of_pod(namespace, deployment),
-            paths: self.cache.paths(namespace, deployment),
+            paths: self.cache.paths_of_pod(namespace, deployment),
             controller_ca: controller_ca.to_string(),
             mode: effective.mode().to_string(),
             latency_factor: effective.factor_text(),
             mock_passthrough: effective.passthrough,
             mock_tcp: effective.tcp,
             mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
+            discovery_until,
         })
     }
 

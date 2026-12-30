@@ -53,11 +53,13 @@ const CASES: [Case; 5] = [
     },
 ];
 
-/// The endpoint list without `parameters` and `merges`, which #986 added after the files were
+/// The endpoint list without `parameters`, `merges` and `merges_truncated`, which #986 added after the files were
 /// written (tested by PTH-05 and PTH-08): all the rest keeps its bytes.
 fn endpoints(report: &Report) -> Value {
     let mut list = openapi::endpoint_list(report, 32);
-    list.as_object_mut().unwrap().remove("merges").unwrap();
+    for added in ["merges", "merges_truncated"] {
+        list.as_object_mut().unwrap().remove(added).unwrap();
+    }
     for endpoint in list["endpoints"].as_array_mut().unwrap() {
         endpoint.as_object_mut().unwrap().remove("parameters");
     }

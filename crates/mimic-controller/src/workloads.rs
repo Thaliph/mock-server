@@ -7,8 +7,12 @@ use std::time::Duration;
 use futures::StreamExt;
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind};
 use kube::runtime::watcher::{Config, Event};
+use mimic_core::Mode;
 use mimic_core::discovery::paths::{MAX_PATHS, Paths};
-use mimic_core::discovery::redact::MAX_EXTRA_NAMES;
+use mimic_core::discovery::policy::{
+    NAMESPACE_WILDCARD, NamespaceDiscoveryPolicy, evaluate_namespace_discovery, parse_rfc3339_utc,
+};
+use mimic_core::discovery::redact::{MAX_EXTRA_NAMES, Redactor};
 use mimic_core::mock;
 pub use mimic_core::mock::{Effective, MockSettings, TcpPolicy};
 use mimic_core::proxy::tls::MAX_EXCLUDES;
@@ -64,10 +68,17 @@ struct State {
     held: BTreeMap<(String, String), Held>,
     /// `(namespace, MimicWorkload name)` to its mock settings (absent: the defaults).
     mocks: BTreeMap<(String, String), MockSettings>,
+    /// `(namespace, MimicWorkload name)` to `spec.mock.matchHeaders` (#989).
+    match_headers: BTreeMap<(String, String), Vec<String>>,
     /// `(namespace, MimicWorkload name)` to `spec.vm.serviceAccountName` (#586).
     vm_sa: BTreeMap<(String, String), String>,
-    /// `(namespace, MimicWorkload name)` to `spec.discovery.paths` (absent: none).
-    paths: BTreeMap<(String, String), Vec<String>>,
+    /// `(namespace, MimicWorkload name)` to the valid entries of `spec.discovery.paths` and the
+    /// number of the others (absent: none).
+    paths: BTreeMap<(String, String), (Vec<String>, usize)>,
+    /// `(namespace, MimicWorkload name)` for `spec.deployment: "*"` namespace discovery policies (#985).
+    namespace_policies: BTreeMap<(String, String), NamespaceDiscoveryPolicy>,
+    /// `(namespace, MimicWorkload name)` to `spec.discovery.until` (Unix epoch seconds) (#985).
+    discovery_until: BTreeMap<(String, String), u64>,
     synced: bool,
 }
 
@@ -84,19 +95,6 @@ impl Default for WorkloadCache {
             changes: tokio::sync::watch::channel(0).0,
         }
     }
-}
-
-/// The valid declared paths of a deployment, sorted and deduplicated.
-fn paths_in<'a>(state: &'a State, namespace: &str, deployment: &str) -> BTreeSet<&'a String> {
-    let names = |key: &(String, String)| {
-        let item = state.items.get(key);
-        key.0 == namespace && item.is_some_and(|(d, _, _)| d == deployment)
-    };
-    let lists = state.paths.iter().filter(|(key, _)| names(key));
-    lists
-        .flat_map(|(_, paths)| paths)
-        .filter(|path| Paths::valid(path))
-        .collect()
 }
 
 impl WorkloadCache {
@@ -143,8 +141,11 @@ impl WorkloadCache {
         state.mock_statuses.remove(&key);
         state.held.remove(&key);
         state.mocks.remove(&key);
+        state.match_headers.remove(&key);
         state.vm_sa.remove(&key);
         state.paths.remove(&key);
+        state.namespace_policies.remove(&key);
+        state.discovery_until.remove(&key);
         drop(state);
         if existed {
             self.changed();
@@ -175,8 +176,11 @@ impl WorkloadCache {
         state.mock_statuses.clear();
         state.held.clear();
         state.mocks.clear();
+        state.match_headers.clear();
         state.vm_sa.clear();
         state.paths.clear();
+        state.namespace_policies.clear();
+        state.discovery_until.clear();
         state.synced = true;
         drop(state);
         self.changed();
@@ -196,6 +200,26 @@ impl WorkloadCache {
             state.mocks.insert(key.clone(), mock);
         }
         let changed = before.as_ref() != state.mocks.get(&key);
+        drop(state);
+        if changed {
+            self.changed();
+        }
+    }
+
+    /// Records `spec.mock.matchHeaders` of a `MimicWorkload` (#989).
+    pub fn set_match_headers(&self, namespace: &str, name: &str, headers: Vec<String>) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        if !state.items.contains_key(&key) {
+            return;
+        }
+        let before = state.match_headers.get(&key).cloned();
+        if headers.is_empty() {
+            state.match_headers.remove(&key);
+        } else {
+            state.match_headers.insert(key.clone(), headers);
+        }
+        let changed = before.as_ref() != state.match_headers.get(&key);
         drop(state);
         if changed {
             self.changed();
@@ -225,52 +249,119 @@ impl WorkloadCache {
         }
     }
 
-    /// Records `spec.discovery.paths` of a `MimicWorkload` (#986). A change is logged when an entry
-    /// is not valid, or when the deployment has more entries than apply.
-    pub fn set_paths(&self, namespace: &str, name: &str, paths: Vec<String>) {
+    /// Records the valid entries of `spec.discovery.paths` of a `MimicWorkload` (#986). The others
+    /// are counted, and logged when the list changes.
+    pub fn set_paths(&self, namespace: &str, name: &str, mut paths: Vec<String>) {
+        let all = paths.len();
+        paths.retain(|path| Paths::valid(path));
+        let refused = all - paths.len();
         let mut state = self.write();
         let key = (namespace.to_string(), name.to_string());
-        let Some((deployment, _, _)) = state.items.get(&key) else {
-            return;
-        };
-        let deployment = deployment.clone();
-        let refused = paths.iter().filter(|path| !Paths::valid(path)).count();
-        let before = state.paths.get(&key).map(Vec::as_slice).unwrap_or_default();
-        if before == paths {
+        if !state.items.contains_key(&key) {
             return;
         }
-        state.paths.insert(key, paths);
-        let entries = paths_in(&state, namespace, &deployment).len();
+        let held = (paths, refused);
+        if state.paths.get(&key).is_some_and(|before| *before == held) {
+            return;
+        }
+        state.paths.insert(key, held);
         drop(state);
         if refused > 0 {
             tracing::warn!(namespace, name, refused, "discovery path refused");
         }
-        if entries > MAX_PATHS {
-            tracing::warn!(
-                namespace,
-                deployment,
-                entries,
-                kept = MAX_PATHS,
-                "discovery paths truncated"
-            );
-        }
     }
 
     /// `spec.discovery.paths` of every `MimicWorkload` of `namespace` naming `deployment`: the
-    /// sorted, deduplicated union of the valid entries, cut to the first [`MAX_PATHS`]. The
-    /// webhook, the egress pull and the store use this same list, so that a sidecar and the store
-    /// put a path at one place.
-    pub fn paths(&self, namespace: &str, deployment: &str) -> Vec<String> {
+    /// sorted, deduplicated union of the valid entries, not cut.
+    fn all_paths(&self, namespace: &str, deployment: &str) -> Vec<String> {
         let state = self.read();
-        let union = paths_in(&state, namespace, deployment);
-        union.into_iter().take(MAX_PATHS).cloned().collect()
+        let items = state.items.iter();
+        let items = items.filter(|((ns, _), (d, _, _))| ns == namespace && d == deployment);
+        let union: BTreeSet<&String> = items
+            .filter_map(|(key, _)| state.paths.get(key))
+            .flat_map(|(paths, _)| paths)
+            .collect();
+        union.into_iter().cloned().collect()
     }
 
-    /// The `spec.deployment` of each `MimicWorkload` of the namespace.
+    /// The declared paths of a deployment, cut to the first [`MAX_PATHS`]. The webhook, the egress
+    /// pull and the store use this same list, so that a sidecar and the store put a path at one
+    /// place.
+    pub fn paths(&self, namespace: &str, deployment: &str) -> Vec<String> {
+        let mut union = self.all_paths(namespace, deployment);
+        union.truncate(MAX_PATHS);
+        union
+    }
+
+    /// [`WorkloadCache::paths`] for the variable of a pod: a cut list is logged.
+    pub fn paths_of_pod(&self, namespace: &str, deployment: &str) -> Vec<String> {
+        let mut union = self.all_paths(namespace, deployment);
+        if union.len() > MAX_PATHS {
+            tracing::warn!(
+                namespace,
+                deployment,
+                entries = union.len(),
+                kept = MAX_PATHS,
+                "discovery paths truncated"
+            );
+            union.truncate(MAX_PATHS);
+        }
+        union
+    }
+
+    /// Records a namespace discovery policy (`spec.deployment: "*"`) (#985).
+    pub fn set_namespace_policy(
+        &self,
+        namespace: &str,
+        name: &str,
+        policy: NamespaceDiscoveryPolicy,
+    ) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        if !state.items.contains_key(&key) {
+            return;
+        }
+        let before = state.namespace_policies.get(&key).cloned();
+        state.namespace_policies.insert(key.clone(), policy);
+        let changed = before.as_ref() != state.namespace_policies.get(&key);
+        drop(state);
+        if changed {
+            self.changed();
+        }
+    }
+
+    /// Records `spec.discovery.until` (Unix epoch seconds) of a concrete `MimicWorkload` (#985).
+    pub fn set_discovery_until(&self, namespace: &str, name: &str, until: Option<u64>) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        if !state.items.contains_key(&key) {
+            return;
+        }
+        let before = state.discovery_until.get(&key).copied();
+        match until {
+            Some(ts) => {
+                state.discovery_until.insert(key.clone(), ts);
+            }
+            None => {
+                state.discovery_until.remove(&key);
+            }
+        }
+        let changed = before != state.discovery_until.get(&key).copied();
+        drop(state);
+        if changed {
+            self.changed();
+        }
+    }
+
+    /// The `spec.deployment` of each concrete `MimicWorkload` of the namespace (`"*"` excluded).
     pub fn deployments(&self, namespace: &str) -> BTreeSet<String> {
         let state = self.read();
-        let items = state.items.iter().filter(|(key, _)| key.0 == namespace);
-        items.map(|(_, (d, _, _))| d.clone()).collect()
+        state
+            .items
+            .iter()
+            .filter(|(key, (d, _, _))| key.0 == namespace && d != NAMESPACE_WILDCARD)
+            .map(|(_, (d, _, _))| d.clone())
+            .collect()
     }
 
     /// Whether any `MimicWorkload` in `namespace` for `deployment` has `spec.vm`.
@@ -293,18 +384,88 @@ impl WorkloadCache {
 
     /// The effective mode of `deployment` in `namespace` (spec §7): `mock` when any of its
     /// `MimicWorkload`s says so, with the latency factor of the first of them in name order and
-    /// the union of their passthrough lists.
+    /// the union of their passthrough lists. Falls back to namespace discovery policy (`"*"`)
+    /// when no concrete `MimicWorkload` names `deployment` (#985).
     pub fn effective(&self, namespace: &str, deployment: &str) -> Effective {
+        self.effective_with_deadline(namespace, deployment).0
+    }
+
+    /// Effective mode and optional discovery deadline (Unix epoch seconds) at the current wall
+    /// clock time (spec §7, §7.7, #985).
+    pub fn effective_with_deadline(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> (Effective, Option<u64>) {
+        self.effective_at(namespace, deployment, now_secs())
+    }
+
+    /// Effective mode and optional discovery deadline at Unix epoch second `now`.
+    pub fn effective_at(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        now: u64,
+    ) -> (Effective, Option<u64>) {
         let state = self.read();
         let default = MockSettings::default();
         // `items` is sorted by `(namespace, name)`, so the settings come in name order.
-        mock::effective(
-            state
-                .items
-                .iter()
-                .filter(|(key, (d, _, _))| key.0 == namespace && d == deployment)
-                .map(|(key, _)| state.mocks.get(key).unwrap_or(&default)),
-        )
+        let concrete: Vec<_> = state
+            .items
+            .iter()
+            .filter(|(key, (d, _, _))| {
+                key.0 == namespace && d == deployment && d != NAMESPACE_WILDCARD
+            })
+            .collect();
+        if !concrete.is_empty() {
+            let mut eff = mock::effective(
+                concrete
+                    .iter()
+                    .map(|(key, _)| state.mocks.get(*key).unwrap_or(&default)),
+            );
+            if eff.mock || !eff.discovery {
+                return (eff, None);
+            }
+            let mut unbounded = false;
+            let mut earliest: Option<u64> = None;
+            let mut any_active = false;
+            for (key, _) in &concrete {
+                let settings = state.mocks.get(*key).unwrap_or(&default);
+                if !settings.discovery {
+                    continue;
+                }
+                match state.discovery_until.get(*key).copied() {
+                    None => {
+                        unbounded = true;
+                        any_active = true;
+                    }
+                    Some(until) if now < until => {
+                        any_active = true;
+                        earliest = Some(earliest.map_or(until, |c| c.min(until)));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if !any_active {
+                eff.discovery = false;
+                return (eff, None);
+            }
+            return (eff, (!unbounded).then_some(earliest).flatten());
+        }
+        let policies: Vec<_> = state
+            .namespace_policies
+            .iter()
+            .filter(|((ns, _), _)| ns == namespace)
+            .map(|(_, policy)| policy)
+            .collect();
+        let evaluated = evaluate_namespace_discovery(&policies, deployment, now);
+        if evaluated.discovery {
+            let mut eff = mock::effective(std::iter::empty());
+            eff.discovery = true;
+            (eff, evaluated.until)
+        } else {
+            (mock::effective(std::iter::empty()), None)
+        }
     }
 
     /// Records the `status.discovery` the cluster holds for a `MimicWorkload`.
@@ -369,12 +530,13 @@ impl WorkloadCache {
         state.held.insert(key, held);
     }
 
-    /// Every `MimicWorkload` with the status it holds, sorted by namespace then name.
+    /// Every concrete `MimicWorkload` with the status it holds, sorted by namespace then name (`"*"` excluded).
     pub fn targets(&self) -> Vec<Target> {
         let state = self.read();
         state
             .items
             .iter()
+            .filter(|(_, (deployment, _, _))| deployment != NAMESPACE_WILDCARD)
             .map(|(key, (deployment, _, _))| {
                 let held = state.held.get(key).cloned().unwrap_or_default();
                 Target {
@@ -396,8 +558,11 @@ impl WorkloadCache {
         self.read().synced
     }
 
-    /// Whether a `MimicWorkload` of `namespace` has `spec.deployment` equal to `deployment`.
+    /// Whether a concrete `MimicWorkload` of `namespace` has `spec.deployment` equal to `deployment`.
     pub fn has(&self, namespace: &str, deployment: &str) -> bool {
+        if deployment == NAMESPACE_WILDCARD {
+            return false;
+        }
         self.read()
             .items
             .iter()
@@ -452,9 +617,37 @@ impl WorkloadCache {
         union
     }
 
+    /// `spec.mock.matchHeaders` of every `MimicWorkload` of `namespace` naming `deployment`:
+    /// lower-cased, validated, sanitized against built-in secret rules and `spec.discovery.redact`,
+    /// sorted, deduplicated and capped at [`mock::MAX_MATCH_HEADERS`] (#989).
+    pub fn match_headers(&self, namespace: &str, deployment: &str) -> Vec<String> {
+        let redact = self.redact(namespace, deployment);
+        let redactor = Redactor::new(redact.iter().map(String::as_str));
+        let state = self.read();
+        let raw: Vec<String> = state
+            .items
+            .iter()
+            .filter(|((ns, _), (d, _, _))| ns == namespace && d == deployment)
+            .filter_map(|(key, _)| state.match_headers.get(key))
+            .flatten()
+            .cloned()
+            .collect();
+        drop(state);
+        mock::sanitize_match_headers(raw.iter().map(String::as_str), &redactor)
+    }
+
+    /// The [`Redactor`] of `deployment` in `namespace`, combining `spec.discovery.redact` with
+    /// sanitized `spec.mock.matchHeaders` (#989).
+    pub fn redactor(&self, namespace: &str, deployment: &str) -> Redactor {
+        let redact = self.redact(namespace, deployment);
+        let match_headers = self.match_headers(namespace, deployment);
+        Redactor::new(redact.iter().map(String::as_str))
+            .with_allowed_outbound_headers(match_headers.iter().map(String::as_str))
+    }
+
     /// The lists that only the webhook gives to a pod, for an external sidecar (spec §7.7, #887):
-    /// `spec.mock.passthrough`, `spec.tls.exclude` and `spec.discovery.redact`, none of them cut,
-    /// then [`WorkloadCache::paths`].
+    /// `spec.mock.passthrough`, `spec.tls.exclude` and `spec.discovery.redact`, then
+    /// `spec.discovery.paths`, none of them cut.
     pub fn lists(&self, namespace: &str, deployment: &str) -> [Vec<String>; 4] {
         let state = self.read();
         let passthrough: BTreeSet<&String> = state
@@ -470,7 +663,7 @@ impl WorkloadCache {
             passthrough,
             self.union(namespace, deployment, |(_, exclude, _)| exclude),
             self.redact(namespace, deployment),
-            self.paths(namespace, deployment),
+            self.all_paths(namespace, deployment),
         ]
     }
 
@@ -623,10 +816,11 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
     let Some(spec) = object.data.get("spec") else {
         return MockSettings::default();
     };
+    let wildcard = spec.get("deployment").and_then(|d| d.as_str()) == Some(NAMESPACE_WILDCARD);
     let mock = spec.get("mock");
     let mode = spec.get("mode").and_then(|m| m.as_str());
     MockSettings {
-        mock: mode == Some("mock"),
+        mock: !wildcard && mode == Some("mock"),
         discovery: mode == Some("discovery"),
         factor: mock
             .and_then(|m| m.get("latencyFactor"))
@@ -662,6 +856,40 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
     }
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Parses `spec.discovery.until` (UTC RFC 3339) into Unix epoch seconds.
+pub fn discovery_until_of(object: &DynamicObject) -> Option<u64> {
+    object
+        .data
+        .get("spec")?
+        .get("discovery")?
+        .get("until")?
+        .as_str()
+        .and_then(parse_rfc3339_utc)
+}
+
+/// Reads `spec.discovery.excludeDeployments` (bounded to 256 valid DNS-1123 subdomains).
+pub fn exclude_deployments_of(object: &DynamicObject) -> Vec<String> {
+    object
+        .data
+        .get("spec")
+        .and_then(|s| s.get("discovery"))
+        .and_then(|d| d.get("excludeDeployments"))
+        .and_then(|list| list.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .filter(|name| valid_subdomain(name))
+        .take(mimic_core::discovery::policy::MAX_EXCLUDE_DEPLOYMENTS)
+        .map(str::to_string)
+        .collect()
+}
+
 /// `factor` (0 to 100) in hundredths, rounded half up on its shortest decimal form, so that
 /// `1.005` gives 101 whatever its binary value.
 fn hundredths(factor: f64) -> Option<u32> {
@@ -675,20 +903,9 @@ fn hundredths(factor: f64) -> Option<u32> {
     Some(whole.parse::<u32>().ok()? * 100 + digit(0) * 10 + digit(1) + rounded)
 }
 
-/// Puts one object in the cache, with the service account `vm` of its VM instances.
-pub fn apply(cache: &WorkloadCache, object: &DynamicObject, vm: Option<String>) {
-    let Some((ns, name, deployment, exclude, redact)) = entry(object) else {
-        return remove(cache, object);
-    };
-    cache.apply(&ns, &name, &deployment, exclude, redact);
-    cache.set_status(&ns, &name, held_status(object));
-    cache.set_mode_status(&ns, &name, held_mode(object));
-    cache.set_mock_status(&ns, &name, held_mock(object));
-    let (generation, observed, conditions) = held_of(object);
-    cache.set_held(&ns, &name, generation, observed, conditions);
-    cache.set_mock(&ns, &name, mock_of(object));
-    cache.set_vm(&ns, &name, vm);
-    cache.set_paths(&ns, &name, strings_of(object, "discovery", "paths"));
+/// `spec.mock.matchHeaders` of a `MimicWorkload` (#989).
+pub fn match_headers_of(object: &DynamicObject) -> Vec<String> {
+    strings_of(object, "mock", "matchHeaders")
 }
 
 /// The strings of the list `spec.<section>.<field>`.
@@ -703,6 +920,44 @@ fn strings_of(object: &DynamicObject, section: &str, field: &str) -> Vec<String>
         .flatten()
         .filter_map(|entry| entry.as_str().map(str::to_string))
         .collect()
+}
+
+/// Puts one object in the cache, with the service account `vm` of its VM instances.
+pub fn apply(cache: &WorkloadCache, object: &DynamicObject, vm: Option<String>) {
+    let Some((ns, name, deployment, exclude, redact)) = entry(object) else {
+        return remove(cache, object);
+    };
+    cache.apply(&ns, &name, &deployment, exclude, redact);
+    cache.set_status(&ns, &name, held_status(object));
+    cache.set_mode_status(&ns, &name, held_mode(object));
+    cache.set_mock_status(&ns, &name, held_mock(object));
+    let (generation, observed, conditions) = held_of(object);
+    cache.set_held(&ns, &name, generation, observed, conditions);
+    let mock = mock_of(object);
+    let until = discovery_until_of(object);
+    cache.set_mock(&ns, &name, mock.clone());
+    cache.set_match_headers(&ns, &name, match_headers_of(object));
+    cache.set_vm(&ns, &name, vm);
+    cache.set_paths(&ns, &name, strings_of(object, "discovery", "paths"));
+    if deployment == NAMESPACE_WILDCARD {
+        let mode = if mock.discovery {
+            Mode::Discovery
+        } else {
+            Mode::None
+        };
+        cache.set_namespace_policy(
+            &ns,
+            &name,
+            NamespaceDiscoveryPolicy {
+                mode,
+                until,
+                exclude_deployments: exclude_deployments_of(object),
+            },
+        );
+        cache.set_discovery_until(&ns, &name, None);
+    } else {
+        cache.set_discovery_until(&ns, &name, until);
+    }
 }
 
 /// `spec.vm.serviceAccountName` of a `MimicWorkload`, validated as a DNS-1123 subdomain.
@@ -879,6 +1134,8 @@ mod tests {
         set("w1", "api", serde_json::json!(many));
         let paths = cache.paths("shop", "api");
         assert_eq!((paths.len(), paths[0].as_str()), (MAX_PATHS, "/a"));
+        assert_eq!(cache.paths_of_pod("shop", "api"), paths);
+        assert_eq!(cache.lists("shop", "api")[3].len(), 66);
         remove(&cache, &object("w1", "api", serde_json::json!([])));
         set("w2", "api", serde_json::json!([]));
         assert!(cache.paths("shop", "api").is_empty());

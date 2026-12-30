@@ -16,7 +16,7 @@ apply to pods **created afterwards**: run `kubectl rollout restart` after a chan
 
 | Field | Type | Default | Constraints | Meaning |
 |---|---|---|---|---|
-| `spec.deployment` | string | required | DNS-1123 subdomain, max 253, **immutable** | Deployment of the same namespace this resource selects. |
+| `spec.deployment` | string | required | DNS-1123 subdomain (max 253) or `*`, **immutable** | Deployment of the same namespace this resource selects, or `*` for a time-bounded namespace discovery policy (`spec.mode: mock` is forbidden on `*`). |
 | `spec.mode` | `none` \| `discovery` \| `mock` | `none` | enum | `none` proxies and records nothing; `discovery` records; `mock` answers the outbound calls of the Deployment's pods from their recorded egress, and the switch is live. See [Mock mode](Mock-mode). |
 | `spec.mock.latencyFactor` | number | `1` | 0 to 100, rounded to the hundredth | Multiplies the recorded latency of a mocked answer; `0` answers at once. Applied live: each pod gets it with its next egress pull (`Mimic-Latency-Factor`). |
 | `spec.mock.passthrough` | list of string | empty | max 256 entries, the `spec.tls.exclude` grammar | Destinations a mocked pod still reaches for real. Applied to pods created afterwards. On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
@@ -28,6 +28,8 @@ apply to pods **created afterwards**: run `kubectl rollout restart` after a chan
 | `spec.tls.exclude` | list of string | empty | max 256 entries, each max 253 chars | Names never TLS-intercepted: exact host, `*.example.com` (below, not itself) or IP literal. See [TLS interception](TLS-interception). A union above 256 entries is cut to the first 256 in sorted order (WARN `tls exclude truncated`). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
 | `spec.discovery.redact` | list of string | empty | max 64 entries, each 1-64 chars of `A-Za-z0-9_-` | Extra names redacted by name, lower-cased by the webhook. See [Discovery and redaction](Discovery-and-redaction). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
 | `spec.discovery.paths` | list of string | empty | max 64 entries, each max 256 bytes: `/products/{sku}` or `<host>:<port>/users/{id}` | Paths that you know. They come before the automatic templates. See [Paths that you declare](Discovery-and-redaction#paths-that-you-declare). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
+| `spec.discovery.until` | string | none | UTC RFC 3339 timestamp (`...Z`), max 40 chars | Deadline after which `discovery` reverts to `none` even if the controller is disconnected. Required when `spec.deployment` is `*` and `spec.mode` is `discovery`. |
+| `spec.discovery.excludeDeployments` | list of string | empty | max 256 DNS-1123 subdomains | Deployment names excluded from a namespace discovery policy (`spec.deployment: "*"`). Across multiple `*` policies, exclusions always win. |
 
 Status (written by the controller only, through the status subresource):
 
@@ -269,6 +271,7 @@ Set by the webhook; the defaults are what it sets unless noted.
 | `MIMIC_MOCK_MAX_PENDING` | `1024` | Mocked requests pending at once; more get `599` (`overload`). 1-65536. Sized with the 128 Mi sidecar limit. |
 | `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Set by the webhook from `spec.discovery.redact` of all the `MimicWorkload`s of the deployment. At most 1024 names. In the role `external`, the entries of the `MimicWorkload` add to it. |
 | `MIMIC_DISCOVERY_PATHS` | empty | Set by the webhook from `spec.discovery.paths` of all the `MimicWorkload`s of the deployment. At most 64 paths. In the role `external`, the entries of the `MimicWorkload` add to it. |
+| `MIMIC_DISCOVERY_UNTIL` | empty | UTC deadline in positive Unix epoch seconds when discovery is time-bounded, set by the webhook from `spec.discovery.until`. An invalid value exits 2. The sidecar persists it and switches `discovery` to `none` (`source: expiry`) when `now >= until`, even without the controller. |
 
 ### Gateway role
 

@@ -418,6 +418,8 @@ async fn mck_11_access_lines_and_metrics_count_each_request_and_nothing_is_recor
             factor: None,
             tcp: None,
             matching: Some(Ok(mimic_core::mock::MatchPolicy::Lenient)),
+            match_headers: None,
+            discovery_until: None,
         })
         .await;
     let hit = once(rig.addr, &get("/users/3?x=1", AUTHORITY)).await;
@@ -488,6 +490,8 @@ async fn mck_11_discovery_mode_still_forwards() {
             factor: None,
             tcp: None,
             matching: None,
+            match_headers: None,
+            discovery_until: None,
         })
         .await;
     // The destination accepts and closes: the sidecar connected, the mock did not answer.
@@ -590,6 +594,8 @@ async fn flip(rig: &Rig) {
                 factor: None,
                 tcp: None,
                 matching: None,
+                match_headers: None,
+                discovery_until: None,
             })
             .await;
     }

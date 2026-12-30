@@ -8,7 +8,7 @@ use proptest::prelude::*;
 use super::observed::Observation;
 use super::paths::Paths;
 use super::redact::Redactor;
-use super::report::{Direction, Exchange, Limits, Outcome, Report, Via, merge};
+use super::report::{Direction, Exchange, Limits, MAX_FOLDS, Outcome, Report, Via, merge};
 use super::scope::ScopeKey;
 use super::store::{merge_bounded, merge_bounded_json};
 
@@ -264,7 +264,7 @@ fn pth_04_paths_declared_later_apply_to_what_is_stored() {
 #[test]
 fn pth_05_the_places_near_the_limit_and_merged() {
     let folds = |report: &Report, max| -> Vec<(String, usize, bool)> {
-        let folds = report.folds(max).into_iter();
+        let folds = report.folds(max).0.into_iter();
         folds.map(|f| (f.template, f.literals, f.merged)).collect()
     };
     let mut report = recorded(4, &["/a/search"], &["/a/search", "/a/b", "/a/c"]);
@@ -277,6 +277,37 @@ fn pth_05_the_places_near_the_limit_and_merged() {
     // A declared parameter is a decision of the user: it is not in the list.
     report.set_paths(Arc::new(Paths::new(["/a/{x}"])));
     assert_eq!(folds(&report, 4), []);
+}
+
+#[test]
+fn pth_05_the_list_of_places_has_a_limit_and_leaves_out_the_empty_ones() {
+    // A place without an endpoint, as a push can write it: `absorbing` with nothing below.
+    let empty: Vec<String> = (0..500)
+        .map(|i| {
+            format!(r#""e{i}":{{"literals":{{}},"param":null,"absorbing":true,"endpoints":{{}}}}"#)
+        })
+        .collect();
+    let mut value: serde_json::Value =
+        serde_json::from_str(&recorded(1, &[], &["/a/b", "/a/c"]).to_json().unwrap()).unwrap();
+    let root = &mut value["scopes"]["inbound"]["8080"]["root"];
+    let added = serde_json::from_str(&format!("{{{}}}", empty.join(","))).unwrap();
+    let serde_json::Value::Object(added) = added else {
+        unreachable!()
+    };
+    root["literals"].as_object_mut().unwrap().extend(added);
+    let report = Report::parse_checked(&value.to_string(), 256, 64).unwrap();
+    let (folds, truncated) = report.folds(1000);
+    let templates: Vec<_> = folds.iter().map(|f| f.template.as_str()).collect();
+    assert_eq!((templates, truncated), (vec!["/a/{a_id}"], false));
+
+    // More places with an endpoint than the limit.
+    let paths: Vec<String> = (0..70)
+        .flat_map(|i| [format!("/p/k{i}x/a"), format!("/p/k{i}x/b")])
+        .collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let report = recorded(100, &[], &paths);
+    let (folds, truncated) = report.folds(2);
+    assert_eq!((folds.len(), truncated), (MAX_FOLDS, true));
 }
 
 const DECLARED: [&str; 6] = [

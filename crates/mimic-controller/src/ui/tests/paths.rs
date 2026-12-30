@@ -55,6 +55,7 @@ async fn pth_08_the_route_gives_the_causes_and_the_places_near_the_limit() {
         merge("/over/{over_id}", 0, true)
     ]);
     assert_eq!(body["merges"], want);
+    assert_eq!(body["merges_truncated"], false);
 }
 
 /// The behaviour of the page itself is checked in a browser; this test holds its wiring.
