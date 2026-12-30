@@ -993,6 +993,73 @@ fn mtl_40_an_endpoint_that_format_2_held_as_unmarked_stays_unmarked() {
 }
 
 #[test]
+fn mtl_40_a_service_that_names_an_endpoint_of_a_strict_service_is_strict() {
+    let limits = Limits::default();
+    // `shop/db` is strict through one of its pods. `shop/web` shares `10.1.0.3` with it, and the
+    // controller said that it is not strict.
+    let mut v2 = held(
+        FORMAT_2,
+        &[("shop/db", addrs(1, 3)), ("shop/web", addrs(3, 5))],
+        &addrs(1, 2),
+    );
+    v2["services"]["shop/db"]["strict"] = json!(true);
+    let v2 = read(&v2, &limits);
+    let strict = |services: &[(&str, Vec<String>)]| {
+        let v1 = read(&held(1, services, &[]), &limits);
+        let merged = crate::mesh::view::merge_format1_onto_format2(&v1, &v2, &limits);
+        assert_eq!(merged.services.len(), services.len());
+        merged
+            .services
+            .into_iter()
+            .filter_map(|(key, service)| service.strict.then_some(key))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        strict(&[
+            ("pay/db", addrs(1, 3)),
+            ("shop/db", addrs(8, 9)),
+            ("shop/db-ro", addrs(2, 2)),
+            ("shop/other", addrs(4, 9)),
+            ("shop/web", addrs(3, 5)),
+        ]),
+        ["shop/db", "shop/db-ro"],
+        "a new Service over a pod of a strict one, in the same namespace only"
+    );
+    assert_eq!(
+        strict(&[("shop/web", addrs(2, 5))]),
+        ["shop/web"],
+        "a Service that gets a pod of a strict one"
+    );
+}
+
+#[test]
+fn mtl_40_the_strict_services_enter_the_merged_view_first() {
+    let limits = Limits {
+        max_endpoints: 20,
+        ..Limits::default()
+    };
+    let mut v2 = held(
+        FORMAT_2,
+        &[("shop/db", addrs(1, 5)), ("shop/api", addrs(6, 7))],
+        &[],
+    );
+    v2["services"]["shop/db"]["strict"] = json!(true);
+    // `shop/api` grew: with its new pending addresses, there is no room for the two.
+    let v1 = held(
+        1,
+        &[("shop/db", addrs(1, 5)), ("shop/api", addrs(6, 15))],
+        &[],
+    );
+    let merged = crate::mesh::view::merge_format1_onto_format2(
+        &read(&v1, &limits),
+        &read(&v2, &limits),
+        &limits,
+    );
+    assert_eq!(merged.services.keys().collect::<Vec<_>>(), ["shop/db"]);
+    assert!(merged.services["shop/db"].strict);
+}
+
+#[test]
 fn mtl_40_a_merged_view_reads_back_within_the_bounds() {
     let limits = Limits {
         max_endpoints: 20,
