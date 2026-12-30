@@ -257,3 +257,71 @@ fn mck_25_outbound_redactor_preserves_allowlisted_non_secret_headers_only() {
         "https://example.test/path?token=mimic-token"
     );
 }
+
+/// Records one exchange of `x-tenant: <tenant>` for each `(redactor, tenant, body)`.
+fn record_each(entries: &[(&Redactor, &str, &str)]) -> EgressSet {
+    let mut report = Report::new(None);
+    for (redactor, tenant, body) in entries {
+        report.record_at(
+            ScopeKey::Authority(AUTH.into()),
+            &PLAIN,
+            &limits(),
+            redactor,
+            &Exchange {
+                direction: Direction::Outbound,
+                port: 443,
+                method: "GET",
+                path: "/orders",
+                status: 200,
+                head_ms: 5,
+                host: None,
+                grpc: false,
+                grpc_schema: None,
+                observation: Observation {
+                    query: "",
+                    req_headers: &[("x-tenant", tenant)],
+                    req_body: None,
+                    resp_headers: &[("content-type", "application/json")],
+                    resp_body: Some(body.as_bytes()),
+                    resp_trailers: &[],
+                    resp_marks: &[],
+                },
+            },
+        );
+    }
+    EgressSet::project(&report)
+}
+
+#[test]
+fn mck_30_a_sample_with_the_header_value_wins_over_one_recorded_before_the_list() {
+    let allow = vec!["x-tenant".to_string()];
+    let before = Redactor::default();
+    let after = before.with_allowed_outbound_headers(allow.iter().map(String::as_str));
+    // The samples are in the order of their content hash: with 32 old answers, some are first.
+    for old in 0..32 {
+        let body = format!(r#"{{"old":{old}}}"#);
+        let index = Index::build(record_each(&[
+            (&before, "alpha", &body),
+            (&after, "beta", r#"{"tenant":"beta"}"#),
+        ]));
+        let answer = |tenant: &str| {
+            let headers = [("x-tenant", tenant)];
+            let request = make_request(&headers);
+            let hit = index
+                .lookup_with_headers(&after, &request, MatchPolicy::Strict, &allow)
+                .expect("an exact sample");
+            assert_eq!(hit.tier, Tier::Exact, "old answer {old}, tenant {tenant}");
+            String::from_utf8(hit.answer.body.to_vec()).expect("a JSON text")
+        };
+        assert_eq!(
+            answer("beta"),
+            r#"{"tenant":"beta"}"#,
+            "old answer {old}: the sample of beta must answer beta"
+        );
+        assert_eq!(
+            answer("alpha"),
+            body,
+            "old answer {old}: without a sample of alpha, the old sample answers"
+        );
+    }
+}
