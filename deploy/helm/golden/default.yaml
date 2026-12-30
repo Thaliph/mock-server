@@ -12056,7 +12056,7 @@ spec:
               containerPort: 8080
               protocol: TCP
           # SIGTERM comes after this sleep. Meanwhile the Service removes the endpoint of the pod and the webhook
-          # still answers, so a rolling update admits no pod without a sidecar (HA-15).
+          # still answers. HA-15 measures a rolling update; spec §11.1 has the cases where a pod still gets no sidecar.
           # shortcut: fixed at 5 s; a cluster that removes endpoints more slowly needs a value.
           lifecycle:
             preStop:

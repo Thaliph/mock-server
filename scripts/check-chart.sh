@@ -72,7 +72,7 @@ ha_01() { # ha_01 <rendered file> <name>
 ha_01 "$tmp/default.yaml" "the default render"
 
 # HA-15: the kubelet sends SIGTERM to a controller pod 5 s after it starts to stop it, so the pod still answers
-# the webhook while the Service removes its endpoint (a rolling update admits no pod without a sidecar).
+# the webhook while the Service removes its endpoint (HA-15; the cases that stay are in spec §11.1).
 ha_15() { # ha_15 <rendered file> <name>
   local sleep
   sleep=$(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[] | select(.name == "controller") | .lifecycle.preStop.sleep.seconds' "$1") \

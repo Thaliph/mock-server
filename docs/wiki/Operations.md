@@ -278,7 +278,10 @@ starts without a sidecar. See [Pods without a sidecar](#pods-without-a-sidecar).
 A controller pod that stops still answers the webhook. It waits 5 s before `SIGTERM` (`preStop`
 sleep) while the Service removes its endpoint. After `SIGTERM`, each kept-alive connection closes
 with its next answer. With two or more replicas, a rolling update thus gives no pod without a
-sidecar, except in the cases of [Pods without a sidecar](#pods-without-a-sidecar).
+sidecar, except in the cases of [Pods without a sidecar](#pods-without-a-sidecar). The same is true for a node drain,
+also when you drain the two nodes of the controller at the same time (measured on a cluster of 4 nodes). It is not true
+when the cluster needs more than 5 s to remove an endpoint, for example with a stopped or overloaded `kube-proxy` on
+the node of the API server: look for pods without a sidecar after the update.
 
 ## Pods without a sidecar
 
