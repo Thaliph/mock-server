@@ -690,7 +690,7 @@ impl<F: FnMut(Event)> Relay<F> {
                 .await
                 .map_err(|e| (Side::Upstream, e))?;
             // After the write: a request that did not reach the app is not a delivery.
-            if let Some(delivered) = &self.delivered {
+            if let Some(delivered) = self.delivered.as_ref().filter(|_| heads > 0) {
                 delivered.inc_by(heads as u64);
             }
             self.flush();
