@@ -40,6 +40,7 @@ use crate::tls_ca::{SeedSlot, VM_INTERMEDIATE_LIFETIME, derive_root};
 use crate::workloads::WorkloadCache;
 
 mod admission;
+mod breakdown;
 mod certificate;
 #[cfg(test)]
 mod certificate_tests;
@@ -415,6 +416,7 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
             ),
         )
         .route(missing::ENDPOINT, post(missing::route))
+        .route(breakdown::ENDPOINT, post(breakdown::route))
         .route(
             "/v1/workloads/{deployment}/egress",
             // `any`, not `get`: axum would answer HEAD too and list it in `Allow`.

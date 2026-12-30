@@ -26,7 +26,8 @@ use mimic_core::Mode;
 use mimic_core::discovery::redact::{self, Redactor};
 use mimic_core::discovery::scope::authority_key;
 use mimic_core::mock::{
-    self, Miss, MissingCall, MissingCalls, MissingTable, Random, SharedBody, TcpPolicy,
+    self, MatchBreakdownTable, Miss, MissingCall, MissingCalls, MissingTable, PodMatchBreakdown,
+    Random, SharedBody, TcpPolicy, Tier, breakdown_key,
 };
 use mimic_core::proxy::authority::{normalise_authority, target_authority};
 use mimic_core::proxy::http1::CAPTURE_BODY_LIMIT;
@@ -115,6 +116,8 @@ struct Inner {
     miss_log: Mutex<MissLog>,
     /// The calls that the recording does not have, for the controller (spec §8 "Missing calls").
     missing: Mutex<MissingTable>,
+    /// Per-endpoint match tier breakdown for the controller (`MCK-27`, #988).
+    breakdown: Mutex<MatchBreakdownTable>,
     /// Milliseconds a mocked connection may stay silent in the middle of a request.
     stall_ms: AtomicU64,
     /// `MIMIC_MOCK_PASSTHROUGH`.
@@ -154,6 +157,7 @@ impl Mock {
             connections: Family::default(),
             miss_log: Mutex::default(),
             missing: Mutex::default(),
+            breakdown: Mutex::default(),
             stall_ms: AtomicU64::new(30_000),
             passthrough: OnceLock::new(),
         }))
@@ -303,6 +307,26 @@ impl Mock {
     /// The missing calls, and the revision of the list.
     pub(crate) fn missing_calls(&self) -> (u64, MissingCalls) {
         self.missing().snapshot()
+    }
+
+    /// Epoch-scoped match tier breakdown table (`MCK-27`, #988).
+    fn breakdown(&self) -> MutexGuard<'_, MatchBreakdownTable> {
+        let mut table = self
+            .0
+            .breakdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mode = self.0.snapshot.mode();
+        let epoch = mode.epoch();
+        if mode.mode() == Mode::Mock {
+            table.enter(epoch);
+        }
+        table
+    }
+
+    /// The match tier breakdown snapshot and its revision (`MCK-27`, #988).
+    pub(crate) fn match_breakdown(&self) -> (u64, PodMatchBreakdown) {
+        self.breakdown().snapshot()
     }
 
     /// One miss: counted, and logged once per signature and mode period.
@@ -596,6 +620,31 @@ impl Flight {
         );
         if let Some(call) = call {
             self.conn.mock.missing().record(call, unix_now());
+        }
+    }
+
+    fn record_breakdown(
+        &self,
+        target: Option<&str>,
+        headers: &HeaderMap,
+        outcome: Result<Tier, ()>,
+    ) {
+        let ctx = &self.conn.ctx;
+        let content_types = headers
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .filter_map(|value| value.to_str().ok());
+        let auth = authority_key(target, default_port(ctx.tls), ctx.sni.as_deref(), ctx.dst);
+        let key = breakdown_key(
+            &auth,
+            &self.method,
+            &self.path,
+            mock::is_grpc(self.conn.clock.is_none(), content_types),
+        );
+        let mut table = self.conn.mock.breakdown();
+        match outcome {
+            Ok(tier) => table.record_tier(&key, tier),
+            Err(()) => table.record_miss(&key),
         }
     }
 
@@ -1115,6 +1164,7 @@ impl Conn {
         // The cap comes first: an overloaded sidecar reads nothing more of the request.
         let Some(slot) = self.mock.admit() else {
             flight.miss(Miss::Overload);
+            flight.record_breakdown(target, &parts.headers, Err(()));
             let response = Miss::Overload.response();
             // An HTTP/1 connection is closed (the unread body cannot be skipped); an h2
             // stream is reset by `h2` with `NO_ERROR` once this answer ends, its body being
@@ -1135,6 +1185,7 @@ impl Conn {
         if let Some(reason) = refused {
             flight.miss(reason);
             flight.missing(reason, target, &parts.headers);
+            flight.record_breakdown(target, &parts.headers, Err(()));
             let response = reason.response();
             let out = http_response(&response, false);
             flight.answer(&response, "miss", Some(reason), 0);
@@ -1145,6 +1196,7 @@ impl Conn {
         let Decision {
             response,
             label,
+            tier,
             miss,
             delay,
             offsets,
@@ -1154,6 +1206,9 @@ impl Conn {
         if let Some(reason) = miss {
             flight.miss(reason);
             flight.missing(reason, target, &parts.headers);
+            flight.record_breakdown(target, &parts.headers, Err(()));
+        } else if let Some(tier) = tier {
+            flight.record_breakdown(target, &parts.headers, Ok(tier));
         }
         // From here the answer is all that is held: the body and the index are let go before
         // the wait (spec §8 "Bounds").
@@ -1189,6 +1244,7 @@ impl Conn {
 struct Decision {
     response: mock::Response,
     label: &'static str,
+    tier: Option<Tier>,
     miss: Option<Miss>,
     delay: u64,
     offsets: Vec<u64>,
@@ -1233,6 +1289,7 @@ impl Conn {
         let without_a_set = |reason: Miss| Decision {
             response: reason.response(),
             label: "miss",
+            tier: None,
             miss: Some(reason),
             delay: 0,
             offsets: Vec::new(),
@@ -1254,6 +1311,7 @@ impl Conn {
                 Decision {
                     response,
                     label: hit.tier.as_str(),
+                    tier: Some(hit.tier),
                     miss: None,
                     delay,
                     offsets: mock::offsets(&delays, factor),
@@ -1263,6 +1321,7 @@ impl Conn {
             Err(reason) => Decision {
                 response: reason.response(),
                 label: "miss",
+                tier: None,
                 miss: Some(reason),
                 delay: 0,
                 offsets: Vec::new(),

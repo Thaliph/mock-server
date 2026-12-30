@@ -3,7 +3,7 @@
 //! the sockets and the timers, and hands the draw its random numbers.
 
 mod applied;
-mod breakdown;
+pub mod breakdown;
 mod convergence;
 mod coverage;
 mod effective;
@@ -36,8 +36,10 @@ use crate::discovery::histogram::Histogram;
 
 pub use applied::{Applied, Condition, ConditionStatus, ModeAppliedInput, mode_applied};
 pub use breakdown::{
-    MAX_PERMILLE, MatchBreakdownReport, MatchSharesPermille, MatchThresholdError, MatchThresholds,
-    MatchTierCounts, ThresholdViolation, evaluate_match_breakdown,
+    MAX_BREAKDOWN_BYTES, MAX_BREAKDOWN_ENDPOINTS, MAX_BREAKDOWN_KEY_BYTES, MAX_PERMILLE,
+    MatchBreakdownReport, MatchBreakdownTable, MatchSharesPermille, MatchThresholdError,
+    MatchThresholds, MatchTierCounts, OTHER_ENDPOINT, PodMatchBreakdown, ThresholdViolation,
+    evaluate_match_breakdown, merge_pod_breakdowns,
 };
 pub use convergence::{
     Convergence, MAX_PULL_UID_BYTES, MAX_SETS, RelayedStatus, SetsStatus, VM_PULL_PREFIX,
@@ -55,7 +57,7 @@ pub use latency::{
 pub use matching::{MatchPolicy, parse_match_header};
 pub use missing::{
     MAX_MISSING, MAX_MISSING_BYTES, Merged, Missing, MissingCall, MissingCalls, MissingTable,
-    merge as merge_missing,
+    breakdown_key, merge as merge_missing,
 };
 pub use relayed::{Destination, MAX_RELAYED, MAX_RELAYED_BYTES, Relayed, relayed_header};
 pub use signature::{Signature, is_grpc, signature};

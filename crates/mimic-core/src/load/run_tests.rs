@@ -933,6 +933,8 @@ fn params() -> Params {
         timeout_ms: 10_000,
         max_refusal_percent: None,
         max_error_percent: None,
+        max_approximate_percent: None,
+        max_fallback_percent: None,
         max_consecutive_refusals: None,
     }
 }
@@ -1057,6 +1059,8 @@ mod validation_tests {
             max_refusal_percent: None,
             max_error_percent: None,
             max_consecutive_refusals: None,
+            max_approximate_percent: None,
+            max_fallback_percent: None,
         };
         assert_eq!(validate(&edge, &limits()), Ok(()));
         assert_eq!(

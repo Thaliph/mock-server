@@ -63,11 +63,15 @@ async fn mck_27_get_match_breakdown_merges_pods_and_checks_thresholds() {
 
     // Invalid or out-of-range query param returns 400.
     assert_eq!(
-        get(&store, &format!("{path}?maxApproximatePermille=1001")).await.status,
+        get(&store, &format!("{path}?maxApproximatePermille=1001"))
+            .await
+            .status,
         400
     );
     assert_eq!(
-        get(&store, &format!("{path}?maxFallbackPermille=abc")).await.status,
+        get(&store, &format!("{path}?maxFallbackPermille=abc"))
+            .await
+            .status,
         400
     );
 }

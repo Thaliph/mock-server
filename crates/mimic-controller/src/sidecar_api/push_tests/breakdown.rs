@@ -24,12 +24,7 @@ fn payload(exact: u64, endpoint: u64, fallback: u64, miss: u64) -> Vec<u8> {
     .to_json()
 }
 
-async fn post_breakdown(
-    s: &Setup,
-    deployment: &str,
-    token: Option<&str>,
-    body: Vec<u8>,
-) -> Answer {
+async fn post_breakdown(s: &Setup, deployment: &str, token: Option<&str>, body: Vec<u8>) -> Answer {
     let mut req = Request::builder()
         .method(Method::POST)
         .uri(format!("/v1/workloads/{deployment}/match-breakdown"))
@@ -72,7 +67,10 @@ async fn mck_27_post_match_breakdown_stores_per_pod_and_enforces_bounds_and_auth
         .unwrap();
     assert_eq!(stored.len(), 1);
     let parsed = PodMatchBreakdown::parse(stored.values().next().unwrap().as_bytes()).unwrap();
-    assert_eq!(parsed.by_endpoint["GET users.test:80/users/{users_id}"].exact, 4);
+    assert_eq!(
+        parsed.by_endpoint["GET users.test:80/users/{users_id}"].exact,
+        4
+    );
 
     // Oversized body fails 413.
     let big = post_breakdown(&s, "pay", Some(&own), vec![b' '; MAX_BREAKDOWN_BYTES + 1]).await;

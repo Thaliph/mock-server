@@ -9,6 +9,12 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Match tier breakdown API and lenient load-test thresholds (`MCK-27`, #988).** Sidecars now record per-endpoint
+  mock match tiers (`exact`, `endpoint`, `fallback`, `miss`) under redacted bounded keys and push snapshots to
+  `POST /v1/workloads/{deployment}/match-breakdown`. The controller stores per-pod `:match_breakdown`, exposes read-only
+  `GET /v1/workloads/{namespace}/{deployment}/match-breakdown` (optional `maxApproximatePermille`,
+  `maxFallbackPermille`, `maxMissPermille` query parameters), and evaluates optional immutable
+  `MimicLoadTest` `spec.thresholds.{maxApproximatePercent,maxFallbackPercent}` on `Completed` runs.
 - **Time-bounded namespace discovery policy (`DSC-26`, #985).** Added support for `MimicWorkload` with
   `spec.deployment: "*"`, `spec.discovery.until` (UTC RFC 3339 deadline required for namespace-level `discovery`),
   and `spec.discovery.excludeDeployments`. `spec.mode: mock` is forbidden on `"*"`, concrete `MimicWorkload`s and

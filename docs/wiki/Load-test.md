@@ -266,10 +266,13 @@ spec:
   thresholds:
     maxRefusalPercent: 1
     maxErrorPercent: 1
+    maxApproximatePercent: 20
+    maxFallbackPercent: 5
 ```
 
-A completed run that exceeds a configured threshold ends `Failed` with reason `ThresholdExceeded` and a message that
-names the field and counts only.
+`maxApproximatePercent` limits the combined `endpoint + fallback` match share and `maxFallbackPercent` limits the
+`fallback` share against the deployment's merged `:match_breakdown`. A completed run that exceeds a configured
+threshold ends `Failed` with reason `ThresholdExceeded` and a message that names the field and counts only.
 
 On the generator's `/metrics`, `mimic_load_requests_total{result}` has the same three reasons as values of
 `result`, and a refusal is not observed in `mimic_load_request_duration_seconds`. No log line is written per

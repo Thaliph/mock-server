@@ -195,6 +195,8 @@ pub struct TestSpec {
     pub secret_name: Option<String>,
     pub max_refusal_percent: Option<u64>,
     pub max_error_percent: Option<u64>,
+    pub max_approximate_percent: Option<u64>,
+    pub max_fallback_percent: Option<u64>,
     pub isolation: IsolationSpec,
     pub isolation_mode_raw: Option<String>,
     pub allowed_passthrough_raw: Vec<String>,
@@ -267,6 +269,8 @@ struct RawIsolation {
 struct RawThresholds {
     max_refusal_percent: Option<u64>,
     max_error_percent: Option<u64>,
+    max_approximate_percent: Option<u64>,
+    max_fallback_percent: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -296,10 +300,16 @@ pub fn parse(object: &Object) -> Option<Test> {
         Some(c) => (Some(c.secret_name), c.fields),
         None => (None, Vec::new()),
     };
-    let (max_refusal_percent, max_error_percent) = match spec.thresholds {
-        Some(t) => (t.max_refusal_percent, t.max_error_percent),
-        None => (None, None),
-    };
+    let (max_refusal_percent, max_error_percent, max_approximate_percent, max_fallback_percent) =
+        match spec.thresholds {
+            Some(t) => (
+                t.max_refusal_percent,
+                t.max_error_percent,
+                t.max_approximate_percent,
+                t.max_fallback_percent,
+            ),
+            None => (None, None, None, None),
+        };
     let (isolation, isolation_mode_raw, allowed_passthrough_raw) = match spec.isolation {
         Some(iso) => {
             let mode_raw = iso.mode.clone();
@@ -359,6 +369,8 @@ pub fn parse(object: &Object) -> Option<Test> {
             secret_name,
             max_refusal_percent,
             max_error_percent,
+            max_approximate_percent,
+            max_fallback_percent,
             isolation,
             isolation_mode_raw,
             allowed_passthrough_raw,

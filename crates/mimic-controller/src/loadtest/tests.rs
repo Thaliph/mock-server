@@ -373,6 +373,8 @@ impl Fx {
                 secret_name: None,
                 max_refusal_percent: None,
                 max_error_percent: None,
+                max_approximate_percent: None,
+                max_fallback_percent: None,
                 isolation: mimic_core::load::isolation::IsolationSpec::default(),
                 isolation_mode_raw: None,
                 allowed_passthrough_raw: Vec::new(),
@@ -1938,8 +1940,8 @@ async fn ldt_24_controller_defaults_omitted_rate_to_capped_open_model_and_valida
 
 #[tokio::test]
 async fn mck_27_loadtest_lenient_match_thresholds_fail_when_exceeded_and_pass_within_limit() {
-    use std::collections::BTreeMap;
     use mimic_core::mock::breakdown::{MatchTierCounts, PodMatchBreakdown};
+    use std::collections::BTreeMap;
 
     let make_breakdown = || {
         let mut by_endpoint = BTreeMap::new();
@@ -1960,7 +1962,7 @@ async fn mck_27_loadtest_lenient_match_thresholds_fail_when_exceeded_and_pass_wi
     let make_stats = || {
         let mut s = Stats::default();
         for _ in 0..6 {
-            s.ok(Class::C2xx, 10.0);
+            s.response(200, 1_500);
         }
         s
     };
@@ -1969,7 +1971,8 @@ async fn mck_27_loadtest_lenient_match_thresholds_fail_when_exceeded_and_pass_wi
     let f = fx(None, |c| c.status_interval = Duration::from_secs(1)).await;
     let ns = running_fixture_ns();
     f.deployment(&ns, "pay", true).await;
-    f.store
+    f.rec
+        .store
         .write_match_breakdown(&ns, "pay", "pay-0", &make_breakdown())
         .await
         .unwrap();
@@ -1999,7 +2002,8 @@ async fn mck_27_loadtest_lenient_match_thresholds_fail_when_exceeded_and_pass_wi
     let f2 = fx(None, |c| c.status_interval = Duration::from_secs(1)).await;
     let ns2 = running_fixture_ns();
     f2.deployment(&ns2, "pay", true).await;
-    f2.store
+    f2.rec
+        .store
         .write_match_breakdown(&ns2, "pay", "pay-0", &make_breakdown())
         .await
         .unwrap();
@@ -2029,4 +2033,3 @@ async fn mck_27_loadtest_lenient_match_thresholds_fail_when_exceeded_and_pass_wi
     f3.pass(t2 + 1_000).await;
     assert_eq!(f3.phase(&bad), ("Failed".into(), "Invalid".into()));
 }
-
