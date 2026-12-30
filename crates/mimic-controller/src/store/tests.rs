@@ -146,6 +146,7 @@ fn ctl_05_key_names_are_byte_exact() {
     assert_eq!(k.seq, "mimic:v1:{shop/pay.v2}:seq");
     assert_eq!(k.sessions, "mimic:v1:{shop/pay.v2}:sessions");
     assert_eq!(k.ns_index, "mimic:v1:ns:shop");
+    assert_eq!(k.missing_index, "mimic:v1:ns:shop:missing");
     assert_eq!(k.workloads, "mimic:v1:workloads");
 }
 

@@ -102,6 +102,7 @@ curl -s http://localhost:8080/v1/workloads/demo/front/endpoints |
 | `/v1/workloads` | Each service that has data |
 | `/v1/workloads/<namespace>/<name>/endpoints` | What the service exposes (`inbound`) and calls (`outbound`) |
 | `/v1/workloads/<namespace>/<name>/openapi` | The list of the OpenAPI 3.1 documents. Add `/<id>` to read one. |
+| `/v1/workloads/<namespace>/<name>/missing` | The calls that got `599` in `mock`: [Find the calls to record](Mock-mode#find-the-calls-to-record) |
 | `/v1/map` | The services and the calls between them |
 | `/ui/` | The same data in a web page |
 
@@ -150,6 +151,30 @@ answer names the old trace.
 **What is tested.** Automatic tests check each header above through the sidecar and the gateway, also after a retry, a
 header change of a route and a mirrored copy. Another test runs three applications with the OpenTelemetry SDK for Python
 on Kubernetes, and checks one complete trace.
+
+### Validate OTLP passthrough before mock or load runs
+
+Use the read-only controller endpoint to check whether an outbound OTLP collector export bypasses mocking. The endpoint
+runs no network call and follows the same `MIMIC_MOCK_PASSTHROUGH` rules as the sidecar:
+
+| Protocol (`protocol=`) | Default port | What `spec.mock.passthrough` must contain |
+|---|---|---|
+| `http` | `4318` | Collector hostname, `*.suffix` wildcard, or IP address (no scheme, no `:port`) |
+| `https` | `4318` | Collector hostname or `*.suffix` wildcard when SNI (`host=`) is sent, or IP when no SNI is sent |
+| `grpc-tls` | `4317` | Collector hostname or `*.suffix` wildcard when SNI (`host=`) is sent, or IP when no SNI is sent |
+| `grpc` (cleartext `h2c`) | `4317` | Collector ClusterIP only (no hostname, no `:port`) |
+
+When you run a strict `MimicLoadTest` (`spec.isolation.mode: strict`), add the same matching entry to
+`spec.isolation.allowedPassthrough`.
+
+```bash
+kubectl -n mimic-system port-forward deploy/mimic-controller 8080:8080
+curl -s "http://localhost:8080/v1/workloads/demo/front/otlp-preflight?protocol=grpc&ip=10.96.0.42&strict=true&allowed=10.96.0.42"
+```
+
+The endpoint returns `400` on invalid parameters, `403` on an unauthorized namespace when `MIMIC_UI_AUTHZ_POLICY` is set,
+and `200` JSON with `status` (`allowed`, `not_applicable`, `intercepted`, `invalid_target`, or
+`blocked_by_strict_isolation`), `matched_entry`, `required_entry`, `invalid_passthrough_entries`, `reason`, and `hints`.
 
 ### With Dynatrace
 

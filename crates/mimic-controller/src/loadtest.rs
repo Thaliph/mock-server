@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use mimic_core::load::isolation::{IsolationMode, IsolationSpec};
 use mimic_core::load::plan::{CredentialField, plan_limit};
+use mimic_core::load::schedule::LoadModel;
 use mimic_core::load::validate::Limits;
 use mimic_runtime::config::{ConfigError, Env, parse_duration};
 use prometheus_client::metrics::counter::Counter;
@@ -179,6 +180,9 @@ impl Config {
 pub struct TestSpec {
     pub concurrency: u64,
     pub rate: Option<u64>,
+    pub model: LoadModel,
+    pub model_raw: Option<String>,
+    pub max_consecutive_refusals: Option<u64>,
     pub duration_ms: u64,
     pub ramp_up_ms: u64,
     pub timeout_ms: u64,
@@ -229,6 +233,8 @@ struct RawSpec {
     duration: String,
     concurrency: Option<u64>,
     rate: Option<u64>,
+    model: Option<String>,
+    max_consecutive_refusals: Option<u64>,
     ramp_up: Option<String>,
     timeout: Option<String>,
     endpoints: Option<RawEndpoints>,
@@ -301,6 +307,12 @@ pub fn parse(object: &Object) -> Option<Test> {
         }
         None => (IsolationSpec::default(), None, Vec::new()),
     };
+    let model_raw = spec.model.clone();
+    let model = spec
+        .model
+        .as_deref()
+        .and_then(LoadModel::parse)
+        .unwrap_or_default();
     Some(Test {
         namespace: object.metadata.namespace.clone()?,
         name: object.metadata.name.clone()?,
@@ -310,6 +322,9 @@ pub fn parse(object: &Object) -> Option<Test> {
         spec: TestSpec {
             concurrency: spec.concurrency.unwrap_or(10),
             rate: spec.rate,
+            model,
+            model_raw,
+            max_consecutive_refusals: spec.max_consecutive_refusals,
             duration_ms: millis(&spec.duration)?,
             ramp_up_ms: match spec.ramp_up {
                 Some(text) => millis(&text)?,

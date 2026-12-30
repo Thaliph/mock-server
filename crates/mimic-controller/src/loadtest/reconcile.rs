@@ -12,7 +12,7 @@ use mimic_core::load::isolation::{
 };
 use mimic_core::load::job::{JobInput, PolicyInput, job, job_name, network_policy};
 use mimic_core::load::plan::{self, Plan};
-use mimic_core::load::schedule::pods;
+use mimic_core::load::schedule::{LoadModel, effective_rate, pods};
 use mimic_core::load::summary::{PodResults, Summary, summary};
 use mimic_core::load::ticket::{self, Payload};
 use mimic_core::load::validate::{Params, validate};
@@ -127,6 +127,16 @@ impl Reconciler {
         self.metrics.active.set(running);
     }
 
+    fn resolved_rate(&self, test: &Test) -> Option<u64> {
+        effective_rate(
+            test.spec.model,
+            test.spec.rate,
+            test.spec.concurrency,
+            self.config.limits.max_rate,
+            self.config.limits.pod_concurrency,
+        )
+    }
+
     fn run_info(&self, test: &Test) -> RunInfo {
         RunInfo {
             namespace: test.namespace.clone(),
@@ -134,12 +144,13 @@ impl Reconciler {
             uid: test.uid.clone(),
             deployment: test.deployment.clone(),
             concurrency: test.spec.concurrency,
-            rate: test.spec.rate,
+            rate: self.resolved_rate(test),
             duration_ms: test.spec.duration_ms,
             ramp_up_ms: test.spec.ramp_up_ms,
             timeout_ms: test.spec.timeout_ms,
             start_timeout_ms: ms(self.config.start_timeout),
             pod_concurrency: self.config.limits.pod_concurrency,
+            max_consecutive_refusals: test.spec.max_consecutive_refusals,
             stop: test.stop,
         }
     }
@@ -262,7 +273,18 @@ impl Reconciler {
                 )
                 .await;
         }
+        if test
+            .spec
+            .model_raw
+            .as_deref()
+            .is_some_and(|m| LoadModel::parse(m).is_none())
+        {
+            return self
+                .fail(test, "Invalid", "spec.model must be open or closed", now_ms)
+                .await;
+        }
         let params = Params {
+            model: test.spec.model,
             concurrency: test.spec.concurrency,
             rate: test.spec.rate,
             duration_ms: test.spec.duration_ms,
@@ -270,6 +292,7 @@ impl Reconciler {
             timeout_ms: test.spec.timeout_ms,
             max_refusal_percent: test.spec.max_refusal_percent,
             max_error_percent: test.spec.max_error_percent,
+            max_consecutive_refusals: test.spec.max_consecutive_refusals,
         };
         if let Err(invalid) = validate(&params, &cfg.limits) {
             return self.fail(test, "Invalid", &invalid.message, now_ms).await;
@@ -486,10 +509,13 @@ impl Reconciler {
         };
         let ticket = ticket::issue(&payload, |input| root.sign(input));
         let workers = pods(test.spec.concurrency, cfg.limits.pod_concurrency);
+        let resolved_rate = self.resolved_rate(test);
         let spec_json = json!({
             "name": test.name, "deployment": dep, "concurrency": test.spec.concurrency,
-            "rate": test.spec.rate, "durationMs": test.spec.duration_ms,
+            "model": test.spec.model.as_str(),
+            "rate": resolved_rate, "durationMs": test.spec.duration_ms,
             "rampUpMs": test.spec.ramp_up_ms, "timeoutMs": test.spec.timeout_ms,
+            "maxConsecutiveRefusals": test.spec.max_consecutive_refusals,
         })
         .to_string();
         let admitted = self
@@ -613,7 +639,8 @@ impl Reconciler {
                         deployment = test.deployment,
                         uid = test.uid,
                         concurrency = test.spec.concurrency,
-                        rate = test.spec.rate.unwrap_or(0),
+                        model = test.spec.model.as_str(),
+                        rate = self.resolved_rate(test).unwrap_or(0),
                         duration_ms = test.spec.duration_ms,
                         targets,
                         "load test started"

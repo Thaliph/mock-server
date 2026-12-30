@@ -9,6 +9,18 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **OTLP collector passthrough preflight check (#984).** Added `mimic_core::mock::otlp::check_otlp_passthrough` and
+  read-only `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` to verify `spec.mock.passthrough` (HTTP, HTTPS,
+  cleartext gRPC ClusterIP, gRPC+TLS SNI, malformed entries) and optional strict load isolation `allowedPassthrough`
+  before mock or load runs.
+- **Per-parent Gateway API `HTTPRoute` diagnostic view (#1004).** Added `mimic_core::gateway::diagnose::diagnose_routes`
+  and read-only `GET /v1/gateway/routes` (`?namespace=<ns>`) to report `accepted`, `resolved_refs`, `programmed`,
+  listener `allowedRoutes`/hostname checks, backend status (`RefNotPermitted`, `BackendNotFound`, `invalid_kind`), and
+  observed traffic separately from GAMMA mesh `Service` parents.
+- **Capped open-model load-test default and closed-loop refusal backoff (#992).** `MimicLoadTest` adds immutable
+  `spec.model` (`open` | `closed`, default `open`) and `spec.maxConsecutiveRefusals`. Omitting `spec.rate` in `open`
+  mode derives `min(MIMIC_LOAD_MAX_RATE, max(pods, concurrency * 10))` with `missed` tracking. Setting `spec.model: closed`
+  enables exponential refusal backoff (`10 ms` to `1000 ms`, reset on non-refused answers) and optional per-worker stop.
 - **Map namespace and time-window filtering with freshness indicators (#973).** `GET /v1/map` and `/ui/map` now accept
   `?namespace=<ns>` (enforced against `MIMIC_UI_AUTHZ_POLICY` when enabled) and `?window=cumulative|5m|15m|1h|24h`,
   backed by bounded 1-minute outbound call buckets in Valkey (`:map_buckets`, 25 h field TTL), and return `window`,
@@ -16,6 +28,10 @@ All notable changes to mimic are documented in this file. The format follows
 - **Pre-run weighted traffic coverage for load tests (#990).** `plan::plan` and `MimicLoadTest.status.coverage` now
   report `totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, and
   `skippedByReason` alongside `status.skipped` before the Job starts and preserve it on terminal status.
+- **Calls that the recording does not have (#1027).** A service in `mock` answers `599` to a call that it did not record.
+  The controller now keeps the list of these calls, and `GET /v1/workloads/<ns>/<dep>/missing` gives it: the authority, the
+  method, the path without its identifiers, the reason, the number of calls and the time of the last one. The page of the
+  service in the UI shows the list too.
 - **Optional Grafana `cluster` filter variable (#983).** All six shipped dashboards now expose a multi-value
   `Cluster` variable (`allValue: ".*"`) and scope selectors with `cluster=~"$cluster"`. Single-cluster Prometheus
   instances without a `cluster` label continue to match all series, while multi-cluster instances keep identically
@@ -101,6 +117,9 @@ All notable changes to mimic are documented in this file. The format follows
 - **Status of `HTTPRoute`, `Gateway` and `GatewayClass` (#1038).** When the two replicas of the controller did not have the
   same view of the cluster for some time, each one replaced the status of the other without end. A replica now writes the
   same status again after 30 seconds at the earliest. A status that another tool changes comes back in this time too.
+- **Limit of the notes of the pulls.** The controller notes when each pod last pulled its recordings. In a namespace, it now
+  does this for the deployments that a `MimicWorkload` names, and for `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments at
+  most. You can raise this variable. The answers to the pods do not change.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`
   and `invalid`, as in the sidecars. **Check your alerts** if they use the old values.
@@ -137,6 +156,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Security
 
+- **Zeroized mesh key generation (#934).** `MeshKey::generate` now draws scalar bytes into `zeroize::Zeroizing` and
+  encodes temporary PKCS#8 DER bytes with `p256::SecretKey` and `SecretDocument` (`ZeroizeOnDrop`) instead of leaving an
+  unzeroized `ring::pkcs8::Document` buffer on the stack.
 - **Images of the monitoring (#1022).** Prometheus 3.17.0, Grafana 13.3.3 and Redis exporter 1.100.0. CI now scans the images of
   other projects that the chart installs, each week and when a pin changes. `images/trivyignore.yaml` lists the CVEs that remain,
   with a reason and an end date for each one.

@@ -9,7 +9,10 @@ use super::gate::{Gate, Target, gate, targets};
 use super::histogram::Histogram;
 use super::job::{JobInput, PolicyInput, job, job_name, network_policy};
 use super::plan::{Endpoint, Plan};
-use super::schedule::{Pacer, Share, planned_rate, pods, sends_due, split, workers};
+use super::schedule::{
+    ClosedBackoff, LoadModel, Pacer, Share, effective_rate, planned_rate, pods, sends_due, split,
+    workers,
+};
 use super::summary::{Class, ErrorKind, PodResults, Stats, summary};
 use super::validate::{Limits, Params, validate};
 use crate::Mode;
@@ -922,6 +925,7 @@ fn limits() -> Limits {
 
 fn params() -> Params {
     Params {
+        model: LoadModel::Open,
         concurrency: 10,
         rate: Some(200),
         duration_ms: 300_000,
@@ -929,6 +933,7 @@ fn params() -> Params {
         timeout_ms: 10_000,
         max_refusal_percent: None,
         max_error_percent: None,
+        max_consecutive_refusals: None,
     }
 }
 
@@ -1043,6 +1048,7 @@ mod validation_tests {
         );
         // The edges are valid; the closed model has no rate.
         let edge = Params {
+            model: LoadModel::Open,
             concurrency: 256,
             rate: Some(2000),
             duration_ms: 30 * 60_000,
@@ -1050,11 +1056,13 @@ mod validation_tests {
             timeout_ms: 100,
             max_refusal_percent: None,
             max_error_percent: None,
+            max_consecutive_refusals: None,
         };
         assert_eq!(validate(&edge, &limits()), Ok(()));
         assert_eq!(
             validate(
                 &Params {
+                    model: LoadModel::Closed,
                     rate: None,
                     ..params()
                 },
@@ -1208,7 +1216,11 @@ mod gate_tests {
         assert!(s.iter().all(|s| s.rate.is_some_and(|r| r >= 1)));
         assert_eq!(s.iter().filter_map(|s| s.rate).sum::<u64>(), 2);
         // Closed model has no such rule.
-        let closed = Params { rate: None, ..p(1) };
+        let closed = Params {
+            model: LoadModel::Closed,
+            rate: None,
+            ..p(1)
+        };
         assert_eq!(validate(&closed, &limits()), Ok(()));
     }
 
@@ -1772,5 +1784,126 @@ mod object_tests {
             n,
             network_policy(&policy(&[8080], &controller, &dns, &from))
         );
+    }
+}
+
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn ldt_24_effective_rate_defaults_to_capped_open_model() {
+        assert_eq!(LoadModel::default(), LoadModel::Open);
+        assert_eq!(LoadModel::parse("open"), Some(LoadModel::Open));
+        assert_eq!(LoadModel::parse("closed"), Some(LoadModel::Closed));
+        assert_eq!(LoadModel::parse("burst"), None);
+        assert_eq!(
+            effective_rate(LoadModel::Open, None, 10, 2000, 128),
+            Some(100),
+            "default open-model rate should be concurrency * 10"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Open, None, 256, 2000, 128),
+            Some(2000),
+            "default open-model rate must be capped at max_rate"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Open, None, 1, 2000, 128),
+            Some(10),
+            "default open-model rate for concurrency 1 should be 10"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Open, None, 256, 2000, 1),
+            Some(2000),
+            "default open-model rate is capped at max_rate and stays at least pod count"
+        );
+        assert!(
+            effective_rate(LoadModel::Open, None, 256, 2000, 1).is_some_and(|r| r >= pods(256, 1)),
+            "default open-model rate must be at least the pod count"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Open, Some(42), 10, 2000, 128),
+            Some(42),
+            "explicit open-model rate must be preserved"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Closed, None, 10, 2000, 128),
+            None,
+            "closed model must have no planned rate"
+        );
+    }
+
+    #[test]
+    fn ldt_24_validate_rejects_closed_with_rate_and_zero_refusal_cap() {
+        let base = params();
+        let closed_with_rate = Params {
+            model: LoadModel::Closed,
+            rate: Some(10),
+            ..base
+        };
+        assert_eq!(
+            validate(&closed_with_rate, &limits())
+                .err()
+                .map(|e| e.field),
+            Some("spec.rate"),
+            "closed model must reject explicit spec.rate"
+        );
+        let zero_cap = Params {
+            model: LoadModel::Closed,
+            rate: None,
+            max_consecutive_refusals: Some(0),
+            ..base
+        };
+        assert_eq!(
+            validate(&zero_cap, &limits()).err().map(|e| e.field),
+            Some("spec.maxConsecutiveRefusals"),
+            "maxConsecutiveRefusals 0 must be rejected"
+        );
+        let pods_over_cap = Params {
+            model: LoadModel::Open,
+            concurrency: 256,
+            rate: None,
+            ..base
+        };
+        let tight = Limits {
+            max_rate: 1,
+            pod_concurrency: 128,
+            ..limits()
+        };
+        assert_eq!(
+            validate(&pods_over_cap, &tight).err().map(|e| e.field),
+            Some("spec.rate"),
+            "default open-model rate must fail when pod count exceeds max_rate"
+        );
+        let closed_ok = Params {
+            model: LoadModel::Closed,
+            rate: None,
+            max_consecutive_refusals: Some(5),
+            ..base
+        };
+        assert_eq!(
+            validate(&closed_ok, &limits()),
+            Ok(()),
+            "valid closed-model params with positive maxConsecutiveRefusals must pass"
+        );
+    }
+
+    #[test]
+    fn ldt_24_closed_backoff_scales_exponentially_caps_resets_and_stops() {
+        let mut bounded = ClosedBackoff::new(Some(3));
+        assert_eq!(bounded.record_refusal(), 10);
+        assert!(!bounded.exceeded());
+        assert_eq!(bounded.record_refusal(), 20);
+        assert!(!bounded.exceeded());
+        assert_eq!(bounded.record_refusal(), 40);
+        assert!(bounded.exceeded());
+        bounded.record_ok();
+        assert_eq!(bounded.consecutive(), 0);
+        assert!(!bounded.exceeded());
+        assert_eq!(bounded.record_refusal(), 10);
+
+        let mut unbounded = ClosedBackoff::new(None);
+        let delays: Vec<u64> = (0..9).map(|_| unbounded.record_refusal()).collect();
+        assert_eq!(delays, vec![10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
+        assert!(!unbounded.exceeded());
     }
 }
