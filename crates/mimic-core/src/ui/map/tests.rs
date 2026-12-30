@@ -1225,6 +1225,7 @@ fn exp_27_json_includes_window_data_source_namespace_and_freshness() {
         latest_push_at: Some("2026-12-29T09:59:30Z".to_string()),
         age_seconds: Some(30),
         mesh_synced: true,
+        retention: MapRetention::default(),
     };
     let parsed: serde_json::Value = serde_json::from_str(&map.to_json()).expect("valid JSON");
     assert_eq!(parsed["window"], "5m");

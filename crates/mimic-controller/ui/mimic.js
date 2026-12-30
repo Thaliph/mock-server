@@ -92,14 +92,199 @@
     return workloadPath(ns, dep) + "/resources/" + enc(kind) + "/" + enc(name);
   }
 
+  // Saved UI filter state and reduced-motion preference (EXP-28).
+  var FILTER_STORAGE_KEY = "mimic.ui.filters.v1";
+  var MOTION_STORAGE_KEY = "mimic.ui.reducedMotion";
+  var ALLOWED_WINDOWS = ["cumulative", "5m", "15m", "1h", "24h"];
+
+  function readFilters() {
+    try {
+      var raw = window.localStorage.getItem(FILTER_STORAGE_KEY);
+      var parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function writeFilters(patch) {
+    try {
+      var current = readFilters();
+      Object.keys(patch || {}).forEach(function (k) {
+        current[k] = patch[k];
+      });
+      window.localStorage.setItem(FILTER_STORAGE_KEY, JSON.stringify(current));
+    } catch (e) {
+      return;
+    }
+  }
+
+  function clearFilters() {
+    try {
+      window.localStorage.removeItem(FILTER_STORAGE_KEY);
+    } catch (e) {
+      return;
+    }
+  }
+
+  function readReducedMotion() {
+    try {
+      return window.localStorage.getItem(MOTION_STORAGE_KEY) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function applyReducedMotion(enabled) {
+    if (enabled) {
+      document.body.classList.add("reduced-motion");
+    } else {
+      document.body.classList.remove("reduced-motion");
+    }
+  }
+
+  function toggleReducedMotion(btn) {
+    var next = !document.body.classList.contains("reduced-motion");
+    applyReducedMotion(next);
+    try {
+      window.localStorage.setItem(MOTION_STORAGE_KEY, next ? "1" : "0");
+    } catch (e) {
+      // Ignore storage errors in restricted browsing contexts.
+    }
+    if (btn) {
+      btn.setAttribute("aria-pressed", next ? "true" : "false");
+      btn.textContent = next ? "Reduced motion: on" : "Reduced motion: off";
+    }
+  }
+
+  function motionButton() {
+    var active = document.body.classList.contains("reduced-motion");
+    var btn = el("button", active ? "Reduced motion: on" : "Reduced motion: off", {
+      type: "button",
+      id: "toggle-reduced-motion",
+      "aria-pressed": active ? "true" : "false"
+    });
+    btn.addEventListener("click", function () {
+      toggleReducedMotion(btn);
+    });
+    return btn;
+  }
+
+  // Non-color status badge: pairs a text tag with CSS styling so state is clear without color.
+  function statusBadge(kind, label) {
+    var tag = "[INFO]";
+    var cls = "badge badge-info";
+    if (kind === "err") {
+      tag = "[ERR]";
+      cls = "badge badge-err";
+    } else if (kind === "warn") {
+      tag = "[WARN]";
+      cls = "badge badge-warn";
+    } else if (kind === "mock") {
+      tag = "[MOCK]";
+      cls = "badge badge-mock";
+    } else if (kind === "ok") {
+      tag = "[OK]";
+      cls = "badge badge-ok";
+    } else if (kind === "run") {
+      tag = "[RUN]";
+      cls = "badge badge-info";
+    }
+    return el("span", tag + " " + label, { class: cls });
+  }
+
+  function modeBadge(mode) {
+    if (!mode) {
+      return "";
+    }
+    if (mode === "mock") {
+      return statusBadge("mock", "mock");
+    }
+    if (mode === "discovery") {
+      return statusBadge("ok", "discovery");
+    }
+    return statusBadge("info", mode);
+  }
+
+  function phaseBadge(phase) {
+    if (!phase) {
+      return "";
+    }
+    if (phase === "Failed" || phase === "Error") {
+      return statusBadge("err", phase);
+    }
+    if (phase === "Succeeded" || phase === "Completed") {
+      return statusBadge("ok", phase);
+    }
+    if (phase === "Running" || phase === "Pending") {
+      return statusBadge("run", phase);
+    }
+    return statusBadge("warn", phase);
+  }
+
+  function syncMapTabHref() {
+    var saved = readFilters();
+    var mapTab = document.querySelector("#tabs a[href^='/ui/map']");
+    if (!mapTab) {
+      return;
+    }
+    var qs = [];
+    if (saved.mapNamespace) {
+      qs.push("namespace=" + enc(saved.mapNamespace));
+    }
+    if (saved.mapWindow && saved.mapWindow !== "cumulative" &&
+        ALLOWED_WINDOWS.indexOf(saved.mapWindow) >= 0) {
+      qs.push("window=" + enc(saved.mapWindow));
+    }
+    mapTab.setAttribute("href", "/ui/map" + (qs.length === 0 ? "" : "?" + qs.join("&")));
+  }
+
+  function kbdHelpBox() {
+    var box = el("div", null, {
+      id: "kbd-help",
+      class: "kbd-help",
+      role: "dialog",
+      "aria-label": "Keyboard shortcuts",
+      hidden: "hidden"
+    });
+    add(box, [
+      el("strong", "Keyboard shortcuts: "),
+      document.createTextNode("1 Map, 2 Workloads, 3 Endpoints, 4 Load tests, " +
+        "/ focus filter, ? toggle this help, Escape close help or clear active text filter.")
+    ]);
+    return box;
+  }
+
+  function copyLinkButton(statusNode) {
+    var btn = el("button", "Copy filter link", {
+      type: "button",
+      id: "copy-filter-link"
+    });
+    btn.addEventListener("click", function () {
+      var href = window.location.href;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(href).then(function () {
+          statusNode.textContent = "Filter link copied.";
+        }).catch(function () {
+          statusNode.textContent = "Share address: " + href;
+        });
+      } else {
+        statusNode.textContent = "Share address: " + href;
+      }
+    });
+    return btn;
+  }
+
   // Marks the tab of the current page; the tabs themselves are static HTML.
   function markTab(path) {
     var tabs = document.querySelectorAll("#tabs a");
     Array.prototype.forEach.call(tabs, function (tab) {
-      if (tab.getAttribute("href") === path) {
+      var href = tab.getAttribute("href") || "";
+      if (href === path || (path === "/ui/map" && href.indexOf("/ui/map") === 0)) {
         tab.setAttribute("aria-current", "page");
       }
     });
+    syncMapTabHref();
   }
 
   // The Map tab: the SVG the controller rendered is parsed and copied element by element, from
@@ -108,7 +293,8 @@
   var SVG_ELEMENTS = ["svg", "defs", "marker", "path", "g", "a", "rect", "text"];
   var SVG_ATTRIBUTES = ["class", "x", "y", "width", "height", "viewBox", "d", "fill", "stroke",
     "stroke-width", "stroke-dasharray", "marker-end", "id", "markerWidth", "markerHeight", "refX",
-    "refY", "orient", "href", "role", "aria-label", "text-anchor", "font-size", "font-family", "rx"];
+    "refY", "orient", "href", "role", "aria-label", "text-anchor", "font-size", "font-family", "rx",
+    "tabindex"];
 
   // Written in two parts: no URL appears in this file (UI-09).
   var SVG_NAMESPACE = "http:" + "//www.w3.org/2000/svg";
@@ -146,6 +332,9 @@
       }
       node.setAttribute(attr.name, attr.value);
     });
+    if (source.localName === "a") {
+      node.setAttribute("tabindex", "0");
+    }
     Array.prototype.forEach.call(source.childNodes, function (child) {
       if (child.nodeType === 3) {
         node.appendChild(document.createTextNode(child.nodeValue));
@@ -159,10 +348,10 @@
 
   function mapPage() {
     var params = new URLSearchParams(window.location.search);
-    var wantedNs = params.get("namespace") || "";
-    var allowedWindows = ["cumulative", "5m", "15m", "1h", "24h"];
-    var wantedWindow = allowedWindows.indexOf(params.get("window") || "") >= 0 ?
-      params.get("window") : "cumulative";
+    var saved = readFilters();
+    var wantedNs = params.has("namespace") ? (params.get("namespace") || "") : (saved.mapNamespace || "");
+    var rawWin = params.has("window") ? (params.get("window") || "") : (saved.mapWindow || "");
+    var wantedWindow = ALLOWED_WINDOWS.indexOf(rawWin) >= 0 ? rawWin : "cumulative";
 
     api("/v1/workloads").then(function (data) {
       var nsSet = {};
@@ -182,13 +371,21 @@
       nsSelect.value = wantedNs;
 
       var winSelect = el("select", null, { id: "map-window" });
-      add(winSelect, allowedWindows.map(function (w) {
+      add(winSelect, ALLOWED_WINDOWS.map(function (w) {
         return el("option", w === "cumulative" ? "Cumulative (all stored)" : "Last " + w,
           { value: w });
       }));
       winSelect.value = wantedWindow;
 
       var metaLine = el("p", null, { id: "map-freshness" });
+      var retentionLine = el("p", null, {
+        id: "map-retention",
+        class: "retention-notice",
+        role: "status",
+        "aria-live": "polite"
+      });
+      var resetBtn = el("button", "Reset filters", { type: "button", id: "reset-filters" });
+      var helpBox = kbdHelpBox();
       var holder = el("div", null, { class: "map" });
 
       function filterLabel(text, control) {
@@ -223,6 +420,8 @@
         if (winSelect.value !== "cumulative") {
           qs.push("window=" + enc(winSelect.value));
         }
+        writeFilters({ mapNamespace: nsSelect.value, mapWindow: winSelect.value });
+        syncMapTabHref();
         var url = window.location.pathname + (qs.length === 0 ? "" : "?" + qs.join("&"));
         window.history.replaceState(null, "", url);
       }
@@ -244,6 +443,7 @@
         ]).then(function (results) {
           var meta = results[0] || {};
           var fresh = meta.freshness || {};
+          var ret = meta.retention || {};
           var parts = [
             "Window: " + (meta.window || winSelect.value),
             "Source: " + (meta.data_source || "unknown")
@@ -258,6 +458,22 @@
           }
           parts.push("Mesh synced: " + (fresh.mesh_synced ? "yes" : "no"));
           metaLine.textContent = parts.join(" | ");
+
+          clearNode(retentionLine);
+          if (ret.out_of_retention) {
+            retentionLine.className = "retention-notice out-of-retention";
+            retentionLine.appendChild(statusBadge("warn", "Outside retention"));
+            retentionLine.appendChild(document.createTextNode(" " +
+              (ret.boundary_reason || "Requested window exceeds available retention.")));
+          } else {
+            retentionLine.className = "retention-notice";
+            var winHours = ret.windowed_hours || 24;
+            retentionLine.appendChild(statusBadge("ok", "Within retention"));
+            retentionLine.appendChild(document.createTextNode(
+              " Windowed buckets keep " + winHours + "h" +
+              (ret.report_retention_seconds ?
+                "; cumulative reports keep " + ret.report_retention_seconds + "s." : ".")));
+          }
 
           var doc = new DOMParser().parseFromString(results[1], "image/svg+xml");
           var root = doc.documentElement;
@@ -282,16 +498,34 @@
         });
       });
 
+      resetBtn.addEventListener("click", function () {
+        nsSelect.value = "";
+        winSelect.value = "cumulative";
+        clearFilters();
+        syncMapTabHref();
+        window.history.replaceState(null, "", window.location.pathname);
+        loadMap().catch(failed);
+      });
+
+      syncUrl();
+
       show([
         el("h1", "Map"),
         el("p", "Deployments, Services and external hosts, with the calls the sidecars recorded " +
-          "between them: totals, and the share of 5xx and gRPC errors. A dashed red arrow is a call to a " +
-          "Service of another namespace that is not declared."),
+          "between them: totals, and the share of 5xx and gRPC errors. A dashed line marked " +
+          "'not declared' is a call to a Service of another namespace that is not declared."),
         add(el("p", null, { class: "filters" }), [
           filterLabel("Namespace", nsSelect),
           filterLabel("Window", winSelect)
         ]),
+        add(el("div", null, { class: "controls-bar" }), [
+          resetBtn,
+          copyLinkButton(retentionLine),
+          motionButton()
+        ]),
+        helpBox,
         metaLine,
+        retentionLine,
         holder
       ]);
       return loadMap();
@@ -319,28 +553,33 @@
       });
       var ids = Object.keys(rows).sort();
       if (ids.length === 0) {
-        show([el("h1", "Workloads"), el("p", "No data")]);
+        show([el("h1", "Workloads"), kbdHelpBox(), el("p", "No data")]);
         return;
       }
       return Promise.all(ids.map(function (id) {
         var r = rows[id];
         return r.stored ? api(apiPath(r.ns, r.dep)) : Promise.resolve(null);
       })).then(function (details) {
-        show([el("h1", "Workloads"), table(
-          ["Namespace", "Deployment", "Mode", "Pods", "Endpoints", "Exchanges", "Last push",
-            "Resources"],
-          ids.map(function (id, i) {
-            var r = rows[id];
-            var stored = r.stored || {};
-            var pods = details[i] ? Object.keys(details[i].pods || {}).length : "";
-            var links = add(el("ul", null, { class: "plain" }), r.resources.map(function (res) {
-              return add(el("li"), [link(res.kind + " " + res.name,
-                resourcePath(r.ns, r.dep, res.kind, res.name))]);
-            }));
-            return [r.ns, link(r.dep, workloadPath(r.ns, r.dep)), r.mode || "", pods,
-              stored.endpoints, stored.exchanges, stored.last_push, links];
-          })
-        )]);
+        show([
+          el("h1", "Workloads"),
+          add(el("div", null, { class: "controls-bar" }), [motionButton()]),
+          kbdHelpBox(),
+          table(
+            ["Namespace", "Deployment", "Mode", "Pods", "Endpoints", "Exchanges", "Last push",
+              "Resources"],
+            ids.map(function (id, i) {
+              var r = rows[id];
+              var stored = r.stored || {};
+              var pods = details[i] ? Object.keys(details[i].pods || {}).length : "";
+              var links = add(el("ul", null, { class: "plain" }), r.resources.map(function (res) {
+                return add(el("li"), [link(res.kind + " " + res.name,
+                  resourcePath(r.ns, r.dep, res.kind, res.name))]);
+              }));
+              return [r.ns, link(r.dep, workloadPath(r.ns, r.dep)), modeBadge(r.mode), pods,
+                stored.endpoints, stored.exchanges, stored.last_push, links];
+            })
+          )
+        ]);
       });
     }).catch(failed);
   }
@@ -642,6 +881,8 @@
           label("Deployment", picker), label("Method", method), label("Template", template),
           label("Authority", authority), label("Status", status)
         ]),
+        add(el("div", null, { class: "controls-bar" }), [motionButton()]),
+        kbdHelpBox(),
         result
       ]);
       if (ids.length === 0) {
@@ -664,6 +905,7 @@
       if (!enabled) {
         show([
           el("h1", "Load tests"),
+          kbdHelpBox(),
           el("p", "Load testing is disabled in this install: set loadTest.enabled=true in the " +
             "chart to run MimicLoadTest objects and list their runs here.")
         ]);
@@ -687,17 +929,22 @@
               var total = r.total || {};
               var latency = total.latencyMicros || {};
               rows.push([link(id, workloadPath(ns, dep)), link(r.name || r.uid,
-                runPath(ns, dep, r.uid)), r.run, r.phase, r.reason, total.requests, total.rps,
-                latency.p99, r.start, r.end]);
+                runPath(ns, dep, r.uid)), r.run, phaseBadge(r.phase), r.reason, total.requests,
+                total.rps, latency.p99, r.start, r.end]);
             });
           });
           if (rows.length === 0) {
-            show([el("h1", "Load tests"), el("p", "No load test runs")]);
+            show([el("h1", "Load tests"), kbdHelpBox(), el("p", "No load test runs")]);
             return;
           }
-          show([el("h1", "Load tests"), table(
-            ["Deployment", "Name", "Run", "Phase", "Reason", "Requests", "RPS", "p99 µs", "Start",
-              "End"], rows)]);
+          show([
+            el("h1", "Load tests"),
+            add(el("div", null, { class: "controls-bar" }), [motionButton()]),
+            kbdHelpBox(),
+            table(
+              ["Deployment", "Name", "Run", "Phase", "Reason", "Requests", "RPS", "p99 µs", "Start",
+                "End"], rows)
+          ]);
         });
       });
     }).catch(failed);
@@ -708,7 +955,7 @@
     api(apiPath(ns, dep, "/loadtests/" + enc(uid))).then(function (run) {
       var back = add(el("p"), [link("Back to Load tests", "/ui/loadtests")]);
       if (run === null) {
-        show([el("h1", "Load test " + uid), back, el("p", "No such run")]);
+        show([el("h1", "Load test " + uid), back, kbdHelpBox(), el("p", "No such run")]);
         return;
       }
       var summary = run.summary || {};
@@ -718,8 +965,9 @@
       show([
         el("h1", "Load test " + (run.name || uid)),
         back,
+        kbdHelpBox(),
         table(["Deployment", "Run", "Phase", "Reason", "Start", "End"],
-          [[ns + "/" + dep, run.run, run.phase, run.reason, run.start, run.end]]),
+          [[ns + "/" + dep, run.run, phaseBadge(run.phase), run.reason, run.start, run.end]]),
         el("h2", "Total"),
         table(["Requests", "Missed", "RPS", "Statuses", "p50 µs", "p90 µs", "p99 µs",
           "max µs"], [[total.requests, total.missed, total.rps, pairs(total.statuses),
@@ -738,6 +986,64 @@
         }))
       ]);
     }).catch(failed);
+  }
+
+  function installShortcuts() {
+    document.addEventListener("keydown", function (event) {
+      if (event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+      var target = event.target;
+      var tag = target && target.tagName ? target.tagName.toLowerCase() : "";
+      var typing = tag === "input" || tag === "textarea" || tag === "select" ||
+        (target && target.isContentEditable);
+      if (event.key === "Escape") {
+        var help = document.getElementById("kbd-help");
+        if (help && !help.hasAttribute("hidden")) {
+          help.setAttribute("hidden", "hidden");
+          event.preventDefault();
+          return;
+        }
+        if (tag === "input" && target.type === "text" && target.value !== "") {
+          target.value = "";
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+          event.preventDefault();
+        }
+        return;
+      }
+      if (typing) {
+        return;
+      }
+      if (event.key === "?") {
+        var box = document.getElementById("kbd-help");
+        if (box) {
+          if (box.hasAttribute("hidden")) {
+            box.removeAttribute("hidden");
+          } else {
+            box.setAttribute("hidden", "hidden");
+          }
+          event.preventDefault();
+        }
+        return;
+      }
+      if (event.key === "/") {
+        var field = document.querySelector("#filter-template, #map-namespace, #filter-deployment");
+        if (field && typeof field.focus === "function") {
+          field.focus();
+          event.preventDefault();
+        }
+        return;
+      }
+      var tabMap = { "1": 0, "2": 1, "3": 2, "4": 3 };
+      if (Object.prototype.hasOwnProperty.call(tabMap, event.key)) {
+        var tabs = document.querySelectorAll("#tabs a");
+        var dest = tabs[tabMap[event.key]];
+        if (dest && dest.getAttribute("href")) {
+          window.location.href = dest.getAttribute("href");
+          event.preventDefault();
+        }
+      }
+    });
   }
 
   function route() {
@@ -772,6 +1078,8 @@
   }
 
   try {
+    applyReducedMotion(readReducedMotion());
+    installShortcuts();
     route();
   } catch (error) {
     failed(error);

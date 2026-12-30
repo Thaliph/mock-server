@@ -1597,6 +1597,11 @@ impl Store {
         &self.config.limits
     }
 
+    /// The configured report retention TTL in seconds (`MIMIC_STORE_TTL`).
+    pub fn retention_seconds(&self) -> u64 {
+        self.config.ttl.as_secs()
+    }
+
     /// Merges the push into the deployment's report. Answered after the write that holds it.
     #[cfg(test)]
     pub async fn push(

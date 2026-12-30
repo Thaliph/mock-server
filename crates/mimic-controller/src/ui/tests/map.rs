@@ -811,7 +811,8 @@ async fn exp_27_map_namespace_filter_and_window_exclude_old_calls() {
 
 #[tokio::test]
 async fn exp_28_ui_saved_filters_retention_keyboard_and_non_color_cues() {
-    let app = with_store().await;
+    let s = store(&valkey_url());
+    let (app, _) = app_with(&s, None);
     let body = json_of(&fetch(&app, "/v1/map?window=5m").await);
     assert_eq!(body["retention"]["windowed_hours"], 24);
     assert!(body["retention"]["report_retention_seconds"].is_number());
@@ -824,9 +825,8 @@ async fn exp_28_ui_saved_filters_retention_keyboard_and_non_color_cues() {
     let js = mimic_js();
     let css =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/mimic.css")).unwrap();
-    let html =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/pages/page.html"))
-            .unwrap();
+    let html = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/pages/page.html"))
+        .unwrap();
 
     for needle in [
         "mimic.ui.filters.v1",

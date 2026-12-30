@@ -9,6 +9,12 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **UI saved filters, retention-window indicators, keyboard navigation, and non-color cues (`EXP-28`, #1007).**
+  `GET /v1/map` now includes `retention` (`windowed_hours`, `report_retention_seconds`, `out_of_retention`,
+  `boundary_reason`). The UI persists filter state under `mimic.ui.filters.v1` (URL wins) across tab navigation, adds
+  Reset, Copy link, and Reduced motion controls, displays a live retention boundary notice (`#map-retention`), adds a
+  skip link, keyboard shortcuts (`1`–`4`, `/`, `?`, `Escape`), focusable SVG links, `prefers-reduced-motion: reduce`,
+  and non-color status badges (`[ERR]`, `[WARN]`, `[MOCK]`, `[OK]`, `[RUN]`).
 - **Per-stage discovery sample retention and truncation metrics (#987).** Sidecars now count `413`-stripped samples
   per direction in `mimic_discovery_samples_total{direction,result="stripped"}`, and the controller store now exposes
   `mimic_store_samples_total{direction,result}` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`,
