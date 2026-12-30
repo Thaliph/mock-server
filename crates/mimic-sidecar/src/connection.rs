@@ -1863,12 +1863,14 @@ async fn first_bytes(
 
 #[cfg(test)]
 mod settings_tests {
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
     use std::time::{Duration, Instant};
 
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{Early, First, could_be_h2_settings, first_bytes};
+    use super::{Early, First, could_be_h2_settings, first_bytes, peek_more};
 
     /// A connected pair: `(the end the code reads, the other end)`.
     async fn pair() -> (TcpStream, TcpStream) {
@@ -1921,6 +1923,28 @@ mod settings_tests {
             } => assert!(to_upstream.is_empty() && to_client.is_empty()),
             _ => panic!("expected an opaque tunnel ended by the shutdown"),
         }
+    }
+
+    #[tokio::test]
+    async fn grp_72_a_part_of_the_settings_header_costs_few_looks() {
+        // The destination wrote one byte of the header, then no more.
+        let (upstream, mut server) = pair().await;
+        server.write_all(&[0]).await.unwrap();
+        let mut head = [0u8; 9];
+        assert_eq!(
+            peek_more(&upstream, &mut head, 0).await.unwrap(),
+            (1, false)
+        );
+        // Each pause of the wait ends with one poll.
+        let mut looks = 0;
+        let mut wait = pin!(peek_more(&upstream, &mut head, 1));
+        let counted = poll_fn(|cx| {
+            looks += 1;
+            wait.as_mut().poll(cx)
+        });
+        let ended = tokio::time::timeout(Duration::from_secs(2), counted).await;
+        assert!(ended.is_err(), "no more bytes came");
+        assert!(looks <= 15, "{looks} looks in 2 s");
     }
 
     #[test]
