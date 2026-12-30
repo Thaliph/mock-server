@@ -237,20 +237,21 @@ fn fx_on(client: redis::Client, edit: impl FnOnce(&mut Config)) -> Fx {
     let cert = Arc::new(CertSlot::new());
     cert.set_ca_pem(b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n");
     let cluster = Arc::new(FakeCluster::default());
+    let tests = Arc::new(Tests::default());
     let mut config = config();
     edit(&mut config);
     let rec = Reconciler {
         config,
         store,
         workloads: Arc::new(WorkloadCache::synced_with(&[])),
-        tests: Arc::new(Tests::default()),
+        tests: tests.clone(),
         runs: Arc::new(RunIndex::default()),
         slices: Arc::new(SliceCache::default()),
         cluster: cluster.clone(),
         mirrors: None,
         seed,
         cert,
-        metrics: LoadMetrics::register(metrics.registry_mut()),
+        metrics: LoadMetrics::register(metrics.registry_mut(), tests),
         state: Mutex::new(BTreeMap::new()),
     };
     Fx {

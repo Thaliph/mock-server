@@ -237,6 +237,9 @@ fn exp_15_the_load_tests_tab_reads_the_routes_and_has_its_texts() {
         "enc(",
         "encodeURIComponent",
         "latencyMicros",
+        "\"Name\", \"Run\", \"Phase\"",
+        "\"Deployment\", \"Run\", \"Phase\"",
+        "\"Deployment\", \"Name\", \"Run\"",
     ] {
         assert!(js.contains(needle), "mimic.js lacks {needle}");
     }

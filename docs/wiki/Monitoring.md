@@ -450,6 +450,11 @@ The `mimic-mock-load` dashboard has, in its *Load (sidecar)* row, the panel "Adm
 refusals there, next to "Load requests received by result" (`mimic_load_inbound_total`, where they are
 `refused_admission`). A pod without a contract shows no admission data.
 
+Its generator panels separate the runs by `load_test` and `run` (the [identity of the run](Load-test#results)). In the row
+*Load (controller)*, the panels "Final requests of each run", "Final rate and end state of each run" and "Final latency
+p50, p99 of each run" show the final results, also for a run that is shorter than the scrape interval.
+The namespace of a run is in `run_namespace` there, because `namespace` is the namespace of the controller.
+
 ### Connect your own Prometheus and Grafana
 
 Use your own Prometheus and Grafana instead of the bundled stack for long retention or production use.

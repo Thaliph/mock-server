@@ -191,7 +191,7 @@ answers `400`. To list the runs, then print the per-endpoint summary of one (her
 [Load test](Load-test) page, on the deployment `front`):
 
 ```bash
-curl -s localhost:8080/v1/workloads/demo/front/loadtests | jq -c '.loadtests[] | {uid, name, phase, reason}'
+curl -s localhost:8080/v1/workloads/demo/front/loadtests | jq -c '.loadtests[] | {uid, run, name, phase, reason}'
 uid=$(kubectl -n demo get mimicloadtest front-1 -o jsonpath='{.metadata.uid}')
 curl -s localhost:8080/v1/workloads/demo/front/loadtests/$uid |
   jq -r '.summary.endpoints[] | [.method, .template, .requests, .rps, .latencyMicros.p99] | @tsv'
@@ -204,7 +204,7 @@ curl -s localhost:8080/v1/workloads/demo/front/loadtests/$uid |
 
 Every row (`summary.total` and each entry of `summary.endpoints`) holds `requests`, `missed`, `statuses` (by
 class: `2xx`, `3xx`, `4xx`, `5xx`), `errors` (by kind), `rps` and `latencyMicros` (`p50`, `p90`, `p99`, `max`,
-in microseconds). An endpoint row also has `method`, `port` and `template`. Times are UTC (RFC 3339). The
+in microseconds). `run` is the first 12 hex digits of the uid: the metrics and the dashboard name the run with it. An endpoint row also has `method`, `port` and `template`. Times are UTC (RFC 3339). The
 same numbers are in `kubectl get mimicloadtest front-1 -o jsonpath='{.status.results}'` while the object
 exists; the read API keeps them after it is deleted.
 

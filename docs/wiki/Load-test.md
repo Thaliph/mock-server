@@ -273,7 +273,18 @@ names the field and counts only.
 
 On the generator's `/metrics`, `mimic_load_requests_total{result}` has the same three reasons as values of
 `result`, and a refusal is not observed in `mimic_load_request_duration_seconds`. No log line is written per
-refusal. They are also in Valkey (the last 20 runs per deployment, shown in the UI and served by the read API), in the
+refusal.
+
+**Each run has its own identity.** The run id is the first 12 hex digits of the uid of the `MimicLoadTest`. The page, the
+read API (`run`), the metrics (label `run`) and the name of the Job (`mimic-load-<run id>`) all use it. Two runs with the
+same name, one after the other, thus stay apart in the dashboard.
+
+**A short run is not lost.** A run of 10 seconds can end before Prometheus reads the generator. The controller gives the
+final results of the last runs for 10 minutes as `mimic_load_run_requests`, `mimic_load_run_rps` and
+`mimic_load_run_latency_seconds`. The dashboard shows them in the panels "Final …". Keep the `MimicLoadTest` for some
+minutes: when you delete it, its series stop.
+
+The results are also in Valkey (the last 20 runs per deployment, shown in the UI and served by the read API), in the
 generator's `/metrics`, and in the [Mock mode and load tests dashboard](Monitoring#dashboards). Latencies are bucket bounds, at most 4.4 %
 high, and measured by the client, so they include the network and the generator.
 

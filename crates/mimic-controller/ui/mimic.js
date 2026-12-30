@@ -461,12 +461,12 @@
         ),
         el("h2", "Load tests"),
         table(
-          ["Name", "Phase", "Reason", "Start", "End", "Requests", "Missed", "Statuses", "Errors",
+          ["Name", "Run", "Phase", "Reason", "Start", "End", "Requests", "Missed", "Statuses", "Errors",
             "RPS", "p99 \u00b5s"],
           runs.map(function (r) {
             var total = r.total || {};
             var latency = total.latencyMicros || {};
-            return [r.name, r.phase, r.reason, r.start, r.end, total.requests, total.missed,
+            return [r.name, r.run, r.phase, r.reason, r.start, r.end, total.requests, total.missed,
               pairs(total.statuses), pairs(total.errors), total.rps, latency.p99];
           })
         )
@@ -687,7 +687,7 @@
               var total = r.total || {};
               var latency = total.latencyMicros || {};
               rows.push([link(id, workloadPath(ns, dep)), link(r.name || r.uid,
-                runPath(ns, dep, r.uid)), r.phase, r.reason, total.requests, total.rps,
+                runPath(ns, dep, r.uid)), r.run, r.phase, r.reason, total.requests, total.rps,
                 latency.p99, r.start, r.end]);
             });
           });
@@ -696,7 +696,7 @@
             return;
           }
           show([el("h1", "Load tests"), table(
-            ["Deployment", "Name", "Phase", "Reason", "Requests", "RPS", "p99 µs", "Start",
+            ["Deployment", "Name", "Run", "Phase", "Reason", "Requests", "RPS", "p99 µs", "Start",
               "End"], rows)]);
         });
       });
@@ -718,8 +718,8 @@
       show([
         el("h1", "Load test " + (run.name || uid)),
         back,
-        table(["Deployment", "Phase", "Reason", "Start", "End"],
-          [[ns + "/" + dep, run.phase, run.reason, run.start, run.end]]),
+        table(["Deployment", "Run", "Phase", "Reason", "Start", "End"],
+          [[ns + "/" + dep, run.run, run.phase, run.reason, run.start, run.end]]),
         el("h2", "Total"),
         table(["Requests", "Missed", "RPS", "Statuses", "p50 µs", "p90 µs", "p99 µs",
           "max µs"], [[total.requests, total.missed, total.rps, pairs(total.statuses),
