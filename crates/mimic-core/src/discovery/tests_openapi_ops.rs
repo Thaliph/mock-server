@@ -725,7 +725,7 @@ proptest! {
             let d = document(&r, "ns", "dep", 1, entry["id"].as_str().unwrap()).unwrap();
             prop_assert!(!d.to_string().contains(&canary));
         }
-        prop_assert!(!super::openapi::endpoint_list(&r).to_string().contains(&canary));
+        prop_assert!(!super::openapi::endpoint_list(&r, 32).to_string().contains(&canary));
     }
 }
 
@@ -813,7 +813,7 @@ fn ui_02_counts_saturate() {
     let d = document(&r, "ns", "dep", 1, "inbound-80").expect("document");
     assert_eq!(d["paths"]["/p"]["get"]["x-mimic-exchanges"], u64::MAX);
     assert_eq!(
-        super::openapi::endpoint_list(&r)["endpoints"][0]["exchanges"],
+        super::openapi::endpoint_list(&r, 32)["endpoints"][0]["exchanges"],
         u64::MAX
     );
 }

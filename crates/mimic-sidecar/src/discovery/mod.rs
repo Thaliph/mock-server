@@ -24,6 +24,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use mimic_core::discovery::paths::Paths;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Limits, Report};
 use mimic_runtime::metrics::Metrics;
@@ -85,7 +86,7 @@ impl Discovery {
         let (queue, records) = sync_channel(config.queue);
         let tap = Tap::new(queue, budget.clone(), metrics.clone());
         let reflection = Arc::new(OnceLock::new());
-        let recorder = recorder::Recorder::new(
+        let mut recorder = recorder::Recorder::new(
             report.clone(),
             egress.clone(),
             config.limits(),
@@ -94,6 +95,7 @@ impl Discovery {
             handoff.clone(),
             reflection.clone(),
         );
+        recorder.paths = Arc::new(Paths::new(config.paths.iter().map(String::as_str)));
         let mode = recorder.mode.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::Builder::new()

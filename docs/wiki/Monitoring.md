@@ -334,6 +334,30 @@ have different label sets:
 A series that rises outside a planned test is a `MimicConfig` with `faults` left behind. Injected aborts are also in
 `mimic_mesh_requests_total{reason="fault-injected"}`.
 
+### Did the other app get my request?
+
+Three counters answer three questions. Read each one on the sidecar in the table.
+
+| Question | Metric | Sidecar |
+|---|---|---|
+| Did the caller try? | `mimic_mesh_attempts_total{backend,result}`: each try, also `connect_failed` | caller |
+| Did the request go to the app? | `mimic_inbound_delivered_total{protocol,mesh_tls}`: the sidecar wrote it to the connection of the app | called pod |
+| How did the call end? | `mimic_mesh_requests_total{status_class,reason}`: one for each request, after all its tries | caller |
+
+- Attempts go up and deliveries do not: the requests stop before the app. Look at `result` of the attempts, then at
+  `mimic_mesh_inbound_refusals_total` and `mimic_admission_requests_total` of the called pod.
+- Deliveries go up and the status is `5xx` or `none`: the app got the requests, and its answer is the problem.
+- Deliveries can be more than the calls of one caller: other callers and clients without a sidecar count too. The
+  probes that mimic rewrites do not count. The metric has no label for the caller. The access lines of the called pod have it
+  (`peer`) when the call used the mutual TLS of the mesh.
+- A delivery says that the sidecar wrote the request. It does not say that the app processed it. For HTTP/2, a request
+  that waits because the app limits its streams counts already. If the app then closes the connection, it did not get
+  this request: compare with the statuses.
+- What the sidecar does not read as HTTP has no delivery: `tcp` and `tls` connections, the bytes after an upgrade, and
+  an HTTP/1 request with both `Content-Length` and `Transfer-Encoding`.
+
+The dashboard `mimic-diagnostic` shows the attempts and the deliveries side by side, for the selected deployment.
+
 A retry rate to watch: `rate(mimic_mesh_retries_total[5m])` by `reason`; `mimic_mesh_retries_skipped_total`
 with `reason="exhausted"` rising means requests ran out of tries; `mimic_mesh_retry_budget_exhausted_total`
 rising means the budget refused retries (a Service failing for most of its requests).

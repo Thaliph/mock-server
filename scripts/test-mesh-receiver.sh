@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 suites=(accept_errors connection_limits discovery discovery_encoding discovery_grpc discovery_grpc_stream
-  discovery_h2 discovery_tunnels load_marker mesh_admission mesh_admission_http1 mesh_refuse mesh_strip
+  discovery_h2 discovery_tunnels inbound_delivered load_marker mesh_admission mesh_admission_http1 mesh_refuse mesh_strip
   proxy_h2 proxy_http1 proxy_observability proxy_shutdown proxy_tcp trace_fields tunnel)
 
 MIMIC_TEST_MESH_RECEIVER=${1:-off} cargo test --workspace --locked --no-fail-fast "${suites[@]/#/--test=}" -- \

@@ -305,10 +305,21 @@ impl io::Write for Sink {
     }
 }
 
-/// A test that runs a recorder, or any other thread that logs, must capture too: a callsite
-/// first hit while no dispatcher exists can stay disabled for the tests that follow, and their
-/// events are lost.
+/// A dispatcher that lives as long as the process and writes nowhere (#1043). While `tracing`
+/// knows one dispatcher at most, a callsite takes its state from the thread that uses it first.
+/// A thread without a capture then disables it for all the tests. With this second dispatcher,
+/// `tracing` asks all the dispatchers, thus a parallel test without a capture cannot take the
+/// lines of another test.
+fn keep_callsites() {
+    static KEPT: std::sync::OnceLock<(tracing::Dispatch, mimic_runtime::logging::LogHandle)> =
+        std::sync::OnceLock::new();
+    KEPT.get_or_init(|| mimic_runtime::logging::build("info", io::sink()));
+}
+
+/// The lines of this thread from now on, until the value is dropped. A test that does not read
+/// the lines does not need it.
 pub fn capture_logs() -> Logs {
+    keep_callsites();
     let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (dispatch, handle) = mimic_runtime::logging::build("info", Sink(buf.clone()));
     Logs {

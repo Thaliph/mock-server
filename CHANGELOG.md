@@ -9,6 +9,15 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Paths that you declare (#986).** `spec.discovery.paths` of a `MimicWorkload` holds the paths that you know, such as
+  `/products/{sku}`, for the calls that the service gets and, with `<host>:<port>` before the path, for the calls that it
+  makes. They come before the automatic templates: short values become one endpoint, and a fixed route such as
+  `/products/product-search-1` keeps its own. The read API now tells why a segment is a parameter. The read API and the
+  page of the deployment show the places that are near the limit before their paths merge.
+- **Count of the requests that reached the app (#977).** The new metric `mimic_inbound_delivered_total{protocol,mesh_tls}`
+  counts an inbound HTTP request when the sidecar has written it to the app. A failed connection or a refused request does
+  not count. So the tries of the caller, the deliveries and the final status are three separate counts. The dashboard
+  `mimic-diagnostic` shows them, and the wiki page Monitoring says how to read them.
 - **Opt-in allowlisted business header matching in mock mode (#989).** `MimicWorkload` adds `spec.mock.matchHeaders`
   (up to 16 non-secret ASCII header names, delivered in `Mimic-Mock-Match-Headers` without pod restart). Allowlisted
   headers are kept in outbound request samples and compared as `request.header/<lower-name>` while built-in secret

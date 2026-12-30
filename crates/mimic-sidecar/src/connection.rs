@@ -1329,6 +1329,8 @@ impl<'a> Conn<'a> {
                         .map(|mesh| Inbound::new(mesh, RefusalLog::new(self.ctx(), tap.cloned()))),
                     self.shared.detect_stall(),
                     Some(proxy.overhead_histogram(direction)),
+                    (direction == Direction::Inbound)
+                        .then(|| proxy.delivered(false, self.mesh_tls).clone()),
                     |event| tracker.event(event),
                     self.shared.stopped(),
                     abort.as_mut(),
