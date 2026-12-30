@@ -877,7 +877,8 @@ async fn msh_88_the_not_modified_on_the_timeout_is_not_delayed() {
 
 #[tokio::test]
 async fn msh_20_mesh_view_logs_info_only_when_etag_changes() {
-    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let lines = crate::mesh::tests::Lines::default();
+    let _guard = lines.capture();
     let s = setup();
     let secret = token("shop", "cart");
 
@@ -915,15 +916,13 @@ async fn msh_20_mesh_view_logs_info_only_when_etag_changes() {
     assert_eq!(second_pod.status, 200);
     assert_eq!(second_pod.etag(), updated.etag());
 
-    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    assert!(!raw.contains(&secret), "no bearer token secret in logs");
-    let info_etags: Vec<String> = raw
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| {
-            v["level"] == "INFO" && v["message"] == "mesh view changed" && v["namespace"] == "shop"
-        })
-        .map(|v| v["etag"].as_str().unwrap().to_string())
+    assert_eq!(lines.count(&secret), 0, "no bearer token secret in logs");
+    let info_etags: Vec<String> = lines
+        .with("mesh view changed")
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["level"] == "INFO" && v["fields"]["namespace"] == "shop")
+        .map(|v| v["fields"]["etag"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(info_etags, vec![first.etag(), updated.etag()]);
 }

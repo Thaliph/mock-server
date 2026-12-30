@@ -485,8 +485,9 @@ async fn msh_26_deployments_with_the_same_inputs_share_one_view_and_one_build() 
 async fn msh_26_the_cache_is_bounded_least_recently_used_first_and_an_evicted_view_is_rebuilt() {
     let probe = hub(MeshConfig::default());
     namespaces(&probe, 1, 20);
-    let one = body_of(&probe, "ns0", "a", Mode::None).await.1.len() as u64;
-    // Room for two views of that size, not three.
+    body_of(&probe, "ns0", "a", Mode::None).await;
+    let one = probe.metrics().cache_bytes.get() as u64;
+    // Room for two views of that size with their gzip copies, not three.
     let hub = hub(config_with(one * 2 + one / 2));
     namespaces(&hub, 3, 20);
     let builds = |h: &Hub| {
@@ -542,8 +543,10 @@ impl Lines {
             .collect()
     }
 
-    /// Captures the lines of this thread in `self`, as JSON.
+    /// Captures the lines of this thread in `self`, as JSON, and those of the builds that it asks for.
     pub(crate) fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        // With the global subscriber first, the other tests turn no callsite off.
+        drop(crate::webhook::tests::capture_logs());
         tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .json()
@@ -692,45 +695,36 @@ async fn msh_27_a_relist_replaces_what_the_watch_held_and_a_delete_removes_its_k
 
 #[tokio::test]
 async fn msh_26_the_gzip_copy_of_a_cached_view_is_counted_in_the_cache() {
-    let hub = hub(MeshConfig::default());
-    namespaces(&hub, 1, 20);
-    let Answer::View(entry) = hub
-        .answer("ns0", "pod", "a", &|| Mode::None, &[], &|| {})
-        .await
-    else {
-        panic!("no view");
-    };
-    let plain = hub.metrics().cache_bytes.get() as usize;
-    assert_eq!(plain, entry.json.len());
-    hub.compress(&entry);
-    hub.compress(&entry);
-    assert_eq!(
-        hub.metrics().cache_bytes.get() as usize,
-        entry.json.len() + entry.gzip().len(),
-        "counted once"
-    );
-    // Over the budget with its copy: the view is served and dropped from the cache.
-    let small = super::hub::Hub::new(
-        config_with(entry.json.len() as u64 + 1),
-        MeshMetrics::default(),
-    );
-    namespaces(&small, 1, 20);
-    let Answer::View(entry) = small
-        .answer("ns0", "pod", "a", &|| Mode::None, &[], &|| {})
-        .await
-    else {
-        panic!("no view");
-    };
-    small.compress(&entry);
-    assert_eq!(small.metrics().cache_bytes.get(), 0);
+    async fn view(hub: &Arc<Hub>) -> Arc<super::Entry> {
+        namespaces(hub, 1, 20);
+        let answer = hub
+            .answer("ns0", "pod", "a", &|| Mode::None, &[], &|| {})
+            .await;
+        match answer {
+            Answer::View(entry) => entry,
+            _ => panic!("no view"),
+        }
+    }
+    let first = hub(MeshConfig::default());
+    let entry = view(&first).await;
+    let size = entry.json.len() + entry.gzip.len();
+    assert!(entry.gzip.len() > 20 && entry.gzip.len() < entry.json.len());
+    assert_eq!(first.metrics().cache_bytes.get() as usize, size);
+    // The bound holds the two copies, to the byte.
+    for (bytes, cached) in [(size, size), (size - 1, 0)] {
+        let hub = hub(config_with(bytes as u64));
+        view(&hub).await;
+        assert_eq!(hub.metrics().cache_bytes.get() as usize, cached);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn msh_26_concurrent_gzip_replacement_and_eviction_keep_the_cache_count_exact() {
+async fn msh_26_concurrent_replacement_and_eviction_keep_the_cache_count_exact() {
     let probe = hub(MeshConfig::default());
     namespaces(&probe, 1, 20);
-    let one = body_of(&probe, "ns0", "a", Mode::None).await.1.len() as u64;
-    // Room for about two views with their copies, four namespaces competing.
+    body_of(&probe, "ns0", "a", Mode::None).await;
+    let one = probe.metrics().cache_bytes.get() as u64;
+    // Room for two views, four namespaces competing.
     let hub = hub(config_with(one * 2));
     namespaces(&hub, 4, 20);
     let tasks: Vec<_> = (0..4)
@@ -743,12 +737,8 @@ async fn msh_26_concurrent_gzip_replacement_and_eviction_keep_the_cache_count_ex
                         hub.publish_now();
                     }
                     let ns = format!("ns{}", (i + round) % 4);
-                    if let Answer::View(entry) = hub
-                        .answer(&ns, "pod", "a", &|| Mode::None, &[], &|| {})
-                        .await
-                    {
-                        hub.compress(&entry);
-                    }
+                    hub.answer(&ns, "pod", "a", &|| Mode::None, &[], &|| {})
+                        .await;
                     assert!(hub.cache_consistent(), "the cache count drifted");
                 }
             })

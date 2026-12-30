@@ -182,11 +182,11 @@ async fn gw_48_gateway_view_shared_lru_cache_eviction_and_gzip_accounting() {
     put_service(&probe, svc("ns0", "api", "10.96.0.1"));
     probe.set_gateways(vec![parent_gateway("ns0", "web", true, 80)]);
     probe.publish_now();
-    let sample = probe
+    probe
         .gateway_view(&probe.published(), "ns0", "web")
         .await
         .expect("gateway view built");
-    let one = sample.json.len() as u64;
+    let one = probe.metrics().cache_bytes.get() as u64;
     assert_eq!(builds_ok(&probe), 1);
 
     let budget = one * 2 + one / 2;
@@ -209,7 +209,7 @@ async fn gw_48_gateway_view_shared_lru_cache_eviction_and_gzip_accounting() {
     hub.publish_now();
 
     let published = hub.published();
-    let e0 = hub.gateway_view(&published, "ns0", "web").await.unwrap();
+    let _ = hub.gateway_view(&published, "ns0", "web").await.unwrap();
     let _ = hub.gateway_view(&published, "ns1", "web").await.unwrap();
     assert_eq!(builds_ok(&hub), 2);
     // Touch ns0 so ns1 becomes least recently used, then admit ns2.
@@ -223,17 +223,12 @@ async fn gw_48_gateway_view_shared_lru_cache_eviction_and_gzip_accounting() {
     let _ = hub.gateway_view(&published, "ns1", "web").await.unwrap();
     assert_eq!(builds_ok(&hub), 4, "ns1 was evicted and rebuilt");
 
-    // Gzip copy is counted once under the same cache budget and stays consistent with mesh views.
-    let before = hub.metrics().cache_bytes.get() as usize;
-    hub.compress(&e0);
-    hub.compress(&e0);
-    assert!(hub.cache_consistent());
+    // The two kinds of views share one budget.
     let _ = hub
         .answer("ns0", "pod-0", "api", &|| Mode::None, &[], &|| {})
         .await;
     assert!(hub.cache_consistent());
     assert!(hub.metrics().cache_bytes.get() as u64 <= budget);
-    assert!(before > 0);
 
     // Over-budget gateway view is served but not cached.
     let tiny = Hub::new(

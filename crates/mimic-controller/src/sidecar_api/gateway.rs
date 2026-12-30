@@ -72,6 +72,6 @@ impl SidecarApi {
         let answer = hub
             .answer_gateway_format(&identity.namespace, pod, gateway, format, &held, &start)
             .await;
-        answer_outcome(answer, headers, hub, caller)
+        answer_outcome(answer, headers, caller)
     }
 }
