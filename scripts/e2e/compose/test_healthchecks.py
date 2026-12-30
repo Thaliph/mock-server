@@ -4,7 +4,7 @@ import pathlib
 import re
 import unittest
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 COMPOSE_FILES = [
     REPO_ROOT / "examples" / "docker-compose" / "compose.mimic.yaml",
     REPO_ROOT / "examples" / "docker-compose" / "compose.yaml",
@@ -69,9 +69,11 @@ class ComposeHealthchecksTest(unittest.TestCase):
                 retries = int(block["retries"])
 
                 self.assertLessEqual(start_interval, 2, f"{label} start_interval too slow: {start_interval}s")
-                self.assertGreaterEqual(start_period, 10, f"{label} start_period too short: {start_period}s")
+                self.assertGreaterEqual(start_period, 20, f"{label} start_period too short: {start_period}s")
                 self.assertGreaterEqual(interval, 15, f"{label} steady-state interval too short: {interval}s")
-                self.assertGreaterEqual(retries, 3, f"{label} retries too low: {retries}")
+                self.assertGreaterEqual(retries, 2, f"{label} retries too low: {retries}")
+                fail_fast_s = start_period + interval * retries
+                self.assertLessEqual(fail_fast_s, 90, f"{label} fail-fast budget too slow: {fail_fast_s}s")
 
     def test_dcp_12_mimic_healthchecks_keep_fail_closed_probes(self) -> None:
         mimic_path = REPO_ROOT / "examples" / "docker-compose" / "compose.mimic.yaml"

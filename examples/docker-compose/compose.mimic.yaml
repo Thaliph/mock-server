@@ -19,10 +19,10 @@ x-mimic-holder: &mimic-holder
     MIMIC_EXCLUDE_INBOUND_PORTS: "15100"  # the metrics of the sidecar: a read is not an API of the service
   healthcheck:
     test: [CMD, /usr/sbin/nft, list, table, inet, mimic]
-    interval: 30s
-    start_period: 30s
+    interval: 20s
+    start_period: 25s
     start_interval: 2s
-    retries: 30
+    retries: 2
 x-mimic-sidecar: &mimic-sidecar
   <<: *mimic
   image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:1.0.0-beta.1.rc.1}
@@ -30,10 +30,10 @@ x-mimic-sidecar: &mimic-sidecar
   user: "1337:65532"
   healthcheck:
     test: [CMD, /usr/local/bin/mimic-sidecar, --ready]
-    interval: 30s
-    start_period: 30s
+    interval: 20s
+    start_period: 25s
     start_interval: 2s
-    retries: 30
+    retries: 2
 x-mimic-sidecar-env: &mimic-sidecar-env
   MIMIC_ROLE: external
   MIMIC_POD_NAMESPACE: local
@@ -53,10 +53,10 @@ services:
     volumes: ["mimic-valkey:/data"]
     healthcheck:
       test: [CMD, valkey-cli, ping]
-      interval: 30s
-      start_period: 30s
+      interval: 20s
+      start_period: 25s
       start_interval: 2s
-      retries: 30
+      retries: 2
 
   mimic-controller:
     <<: *mimic
@@ -77,10 +77,10 @@ services:
       mimic-valkey: {condition: service_healthy}
     healthcheck:
       test: [CMD, /usr/local/bin/mimic-controller, --ready]
-      interval: 30s
-      start_period: 30s
+      interval: 20s
+      start_period: 25s
       start_interval: 2s
-      retries: 30
+      retries: 2
 
   # ---- front: start ----
   front-mimic-pod:
