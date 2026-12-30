@@ -478,6 +478,54 @@ async fn mtl_16_a_failed_handshake_is_a_reset_on_the_two_sides() {
 }
 
 #[tokio::test]
+async fn mtl_16_a_refused_certificate_gets_an_alert_then_a_reset() {
+    let _logs = capture_logs();
+    let (authority, other) = (Authority::new(), Authority::new());
+    // The caller trusts the receiver. The receiver does not know the root of the caller.
+    let key = MeshKey::generate().unwrap();
+    let cert = other.sign(&leaf(CART, 24 * 3600), key.public_key());
+    let roots = format!("{}\n{}", authority.pem, other.pem);
+    let caller = Credentials::accept(&key, &cert, &roots, now_secs()).unwrap();
+    for mode in [TlsMode::Off, TlsMode::Permissive, TlsMode::Strict] {
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = creds_for(&authority, IDENTITY);
+        let (inbound, _shared) =
+            spawn_receiver(app.local_addr().unwrap(), mode, server, None).await;
+        let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
+        let config = Arc::new(caller.caller(expected, clock()).unwrap());
+        let name = ServerName::try_from("mimic.invalid").unwrap();
+        let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+        let mut tcp = TcpStream::connect(inbound).await.unwrap();
+        let mut alert = None;
+        let end = loop {
+            let mut out = Vec::new();
+            while tls.wants_write() {
+                tls.write_tls(&mut out).unwrap();
+            }
+            tcp.write_all(&out).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let read = tokio::time::timeout(Duration::from_secs(3), tcp.read(&mut buf)).await;
+            match read.expect("an end in time") {
+                Ok(0) => break None,
+                Ok(n) => {
+                    let mut bytes = &buf[..n];
+                    while !bytes.is_empty() {
+                        tls.read_tls(&mut bytes).unwrap();
+                        if let Err(e) = tls.process_new_packets() {
+                            alert = Some(e);
+                        }
+                    }
+                }
+                Err(e) => break Some(e.kind()),
+            }
+        };
+        let refused = rustls::Error::AlertReceived(rustls::AlertDescription::CertificateUnknown);
+        assert_eq!(alert, Some(refused), "{mode:?}");
+        assert_eq!(end, Some(std::io::ErrorKind::ConnectionReset), "{mode:?}");
+    }
+}
+
+#[tokio::test]
 async fn mtl_17_a_server_first_app_answers_a_plain_client() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     for mode in [TlsMode::Off, TlsMode::Permissive] {
