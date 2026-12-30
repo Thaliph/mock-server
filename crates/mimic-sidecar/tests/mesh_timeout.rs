@@ -839,6 +839,7 @@ async fn rte_68_mock_mode_is_not_cut_by_a_route_timeout() {
             factor: None,
             tcp: None,
             matching: None,
+            discovery_until: None,
         })
         .await;
     let began = Instant::now();

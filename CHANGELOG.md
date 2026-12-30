@@ -14,6 +14,13 @@ All notable changes to mimic are documented in this file. The format follows
   `cause`, `hint`, `cap_net_admin`, and sanitized `error` diagnostics without changing rules), pure classifiers in
   `mimic_core::redirect`, and `examples/docker-compose/preflight.sh` to validate Linux runtime, Compose v2,
   `CAP_NET_ADMIN`, and kernel `nf_tables` support before starting Compose containers.
+- **Time-bounded namespace discovery policy (`DSC-26`, #985).** Added support for `MimicWorkload` with
+  `spec.deployment: "*"`, `spec.discovery.until` (UTC RFC 3339 deadline required for namespace-level `discovery`),
+  and `spec.discovery.excludeDeployments`. `spec.mode: mock` is forbidden on `"*"`, concrete `MimicWorkload`s and
+  exclusions always override the default, and the earliest non-expired deadline wins across multiple `"*"` policies.
+  The controller sends `Mimic-Discovery-Until` on `200`, `304`, and authorized `500`/`503`/`507` egress responses; the
+  webhook sets `MIMIC_DISCOVERY_UNTIL` for injected pods; and the sidecar persists the deadline and switches `discovery`
+  to `none` (`source: expiry`) when `now >= until`, even when the controller is disconnected.
 - **Per-caller circuit breaker saturation and outlier recovery metrics (#1005).** Sidecars now expose
   `mimic_mesh_breaker_max_requests{service}`, `mimic_mesh_breaker_active_slots{service}`,
   `mimic_mesh_breaker_streaming_slots{service}`, `mimic_mesh_breaker_refusals_total{backend,cause}`, and
