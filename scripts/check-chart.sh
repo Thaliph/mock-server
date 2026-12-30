@@ -303,6 +303,8 @@ targets=$(printf '%s\n' "$sidecar" | yq -r '.spec.podMetricsEndpoints[0].relabel
   || fail "mon_01: the load PodMonitor does not scrape the port named mimic-admin"
 [[ $(printf '%s\n' "$load" | yq -r '.spec.podMetricsEndpoints[0].relabelings[] | select(.targetLabel == "load_test") | .sourceLabels[0]') == __meta_kubernetes_pod_label_mimic_platform_io_load_test ]] \
   || fail "mon_01: the load_test target label is not the pod label mimic.platform.io/load-test"
+[[ $(printf '%s\n' "$load" | yq -r '.spec.podMetricsEndpoints[0].relabelings[] | select(.targetLabel == "run") | .sourceLabels[0]') == __meta_kubernetes_pod_label_mimic_platform_io_load_run ]] \
+  || fail "ldt_25: the run target label is not the pod label mimic.platform.io/load-run"
 [[ $(printf '%s\n' "$load" | yq -r '.spec.podMetricsEndpoints[0].relabelings[] | select(.targetLabel == "job") | .replacement') == mimic-load ]] \
   || fail "mon_01: the load job is not mimic-load"
 
