@@ -152,6 +152,30 @@ answer names the old trace.
 header change of a route and a mirrored copy. Another test runs three applications with the OpenTelemetry SDK for Python
 on Kubernetes, and checks one complete trace.
 
+### Validate OTLP passthrough before mock or load runs
+
+Use the read-only controller endpoint to check whether an outbound OTLP collector export bypasses mocking. The endpoint
+runs no network call and follows the same `MIMIC_MOCK_PASSTHROUGH` rules as the sidecar:
+
+| Protocol (`protocol=`) | Default port | What `spec.mock.passthrough` must contain |
+|---|---|---|
+| `http` | `4318` | Collector hostname, `*.suffix` wildcard, or IP address (no scheme, no `:port`) |
+| `https` | `4318` | Collector hostname or `*.suffix` wildcard when SNI (`host=`) is sent, or IP when no SNI is sent |
+| `grpc-tls` | `4317` | Collector hostname or `*.suffix` wildcard when SNI (`host=`) is sent, or IP when no SNI is sent |
+| `grpc` (cleartext `h2c`) | `4317` | Collector ClusterIP only (no hostname, no `:port`) |
+
+When you run a strict `MimicLoadTest` (`spec.isolation.mode: strict`), add the same matching entry to
+`spec.isolation.allowedPassthrough`.
+
+```bash
+kubectl -n mimic-system port-forward deploy/mimic-controller 8080:8080
+curl -s "http://localhost:8080/v1/workloads/demo/front/otlp-preflight?protocol=grpc&ip=10.96.0.42&strict=true&allowed=10.96.0.42"
+```
+
+The endpoint returns `400` on invalid parameters, `403` on an unauthorized namespace when `MIMIC_UI_AUTHZ_POLICY` is set,
+and `200` JSON with `status` (`allowed`, `not_applicable`, `intercepted`, `invalid_target`, or
+`blocked_by_strict_isolation`), `matched_entry`, `required_entry`, `invalid_passthrough_entries`, `reason`, and `hints`.
+
 ### With Dynatrace
 
 > **Not tested with a real Dynatrace.** This needs a Dynatrace tenant, and we have none. The `x-dynatrace` header is
