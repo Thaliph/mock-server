@@ -24,6 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::discovery::Tap;
 use crate::exchange::{self, Ctx, RefusedRequest, ReqBody, Tracker};
+use crate::listener::Direction;
 use crate::load::{Body, Marker, Passed, mark_answer, refused, screen};
 use crate::mesh::{MeshState, Slot};
 use crate::mock::{self, Mock};
@@ -377,6 +378,11 @@ async fn forward(
     spent += resumed.elapsed();
     let sent = async {
         sender.ready().await?;
+        // The app's connection takes the request: a connection that failed to open or that
+        // ended is not a delivery (spec §9).
+        if state.ctx.direction == Direction::Inbound {
+            state.ctx.proxy.delivered(true, state.ctx.mesh_tls).inc();
+        }
         sender.send_request(req).await
     }
     .await;

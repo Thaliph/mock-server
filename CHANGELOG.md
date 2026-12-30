@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Count of the requests that reached the app (#977).** The new metric `mimic_inbound_delivered_total{protocol,mesh_tls}`
+  counts an inbound HTTP request when the sidecar has written it to the app. A failed connection or a refused request does
+  not count. So the tries of the caller, the deliveries and the final status are three separate counts. The dashboard
+  `mimic-diagnostic` shows them, and the wiki page Monitoring says how to read them.
 - **Identity of a load test run (#991).** Each run has a run id, the first 12 hex digits of its uid. The generator metrics
   (label `run`), the dashboard, the page and the read API use it, so two runs with one name stay apart. The controller also
   gives the final results of the last runs as metrics, so a run that is shorter than the scrape interval is in the dashboard.

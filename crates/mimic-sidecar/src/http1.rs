@@ -25,6 +25,7 @@ use mimic_core::proxy::http1::{
     Codec, Event, HEAD_LIMIT, HeadState, HeldRequest, HeldScan, READ_AHEAD, RequestBody,
     Side as FrameSide, Version,
 };
+use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::histogram::Histogram;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -199,6 +200,8 @@ struct Relay<F> {
     answer: Mutex<Option<Vec<u8>>>,
     /// `answer` was set (a permit is stored).
     inject: Notify,
+    /// Inbound connections: counts the request heads written to the app (spec §9).
+    delivered: Option<Counter>,
 }
 
 /// What the bytes held of a request head say.
@@ -663,7 +666,15 @@ impl<F: FnMut(Event)> Relay<F> {
                     judged = true;
                 }
             }
-            let used = self.with_deferred(|codec| codec.client_bytes_limited(&held));
+            let mut heads = 0;
+            let used = self.with_deferred(|codec| {
+                let (used, events) = codec.client_bytes_limited(&held);
+                heads = events
+                    .iter()
+                    .filter(|event| matches!(event, Event::Request(_)))
+                    .count();
+                (used, events)
+            });
             if used == 0 {
                 // The destination is gone: what is held has nowhere to go (an upgrade or
                 // read-ahead gate would never open). The relay ends, both sockets close.
@@ -678,6 +689,10 @@ impl<F: FnMut(Event)> Relay<F> {
             send(upstream, &held[..used])
                 .await
                 .map_err(|e| (Side::Upstream, e))?;
+            // After the write: a request that did not reach the app is not a delivery.
+            if let Some(delivered) = &self.delivered {
+                delivered.inc_by(heads as u64);
+            }
             self.flush();
             held.drain(..used);
             judged = false;
@@ -1138,6 +1153,7 @@ pub async fn relay(
         None,
         DETECT_STALL,
         None,
+        None,
         on_event,
         stop,
         abort_signal,
@@ -1157,7 +1173,8 @@ pub async fn relay(
 /// refused, and its slot is kept until its response is written to its last byte. A refused one
 /// is answered once the earlier answers are written (spec §4.1 "Admission contract"): on the
 /// kept connection when its head allows it, else it ends the relay (the caller answers it).
-/// Each refusal writes its access line.
+/// Each refusal writes its access line. `delivered` counts each request head written whole to
+/// the destination.
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_with(
     client: &mut Stream,
@@ -1169,6 +1186,7 @@ pub async fn relay_with(
     inbound: Option<Inbound>,
     stall: Duration,
     overhead: Option<Histogram>,
+    delivered: Option<Counter>,
     on_event: impl FnMut(Event) + Send,
     stop: impl Future<Output = ()> + Send,
     abort_signal: impl Future<Output = ()> + Send,
@@ -1217,6 +1235,7 @@ pub async fn relay_with(
         pinned: Mutex::new(Vec::new()),
         answer: Mutex::new(None),
         inject: Notify::new(),
+        delivered,
     };
     let mut mock_closed = false;
     let mut handed = false;

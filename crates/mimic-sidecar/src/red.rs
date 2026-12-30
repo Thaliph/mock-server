@@ -62,6 +62,15 @@ struct BytesLabels {
     flow: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct DeliveredLabels {
+    protocol: &'static str,
+    mesh_tls: &'static str,
+}
+
+/// The rows of [`ProxyMetrics::delivered`]: the protocols of an HTTP request.
+const DELIVERED_PROTOCOLS: [&str; 2] = ["http1", "h2"];
+
 type Durations = Family<DurationLabels, Histogram, fn() -> Histogram>;
 
 fn new_histogram() -> Histogram {
@@ -79,6 +88,10 @@ pub struct ProxyMetrics {
     durations: Durations,
     connections: Family<ConnectionLabels, Counter>,
     bytes: Family<BytesLabels, Counter>,
+    /// `mimic_inbound_delivered_total`, by protocol then by mutual TLS of the mesh. All four
+    /// series exist from the start, so a 0 is a value and not a missing metric.
+    delivered: [[Counter; 2]; 2],
+    delivered_family: Family<DeliveredLabels, Counter>,
     /// `mimic_proxy_overhead_seconds`, one histogram per direction (inbound, outbound, gateway),
     /// held here so that an observation looks nothing up and allocates nothing.
     overhead: [Histogram; 3],
@@ -106,7 +119,17 @@ impl ProxyMetrics {
                     })
                     .clone()
             });
+        let delivered_family = Family::<DeliveredLabels, Counter>::default();
+        let delivered = DELIVERED_PROTOCOLS.map(|protocol| {
+            ["false", "true"].map(|mesh_tls| {
+                delivered_family
+                    .get_or_create(&DeliveredLabels { protocol, mesh_tls })
+                    .clone()
+            })
+        });
         ProxyMetrics {
+            delivered,
+            delivered_family,
             overhead,
             overhead_family,
             requests: Family::default(),
@@ -146,6 +169,11 @@ impl ProxyMetrics {
             "proxy_bytes",
             "Bytes relayed (body bytes for HTTP)",
             self.bytes.clone(),
+        );
+        registry.register(
+            "inbound_delivered",
+            "Inbound HTTP requests whose head was written to the app",
+            self.delivered_family.clone(),
         );
         registry.register_with_unit(
             "proxy_overhead",
@@ -202,6 +230,12 @@ impl ProxyMetrics {
     /// The histogram of `direction`, for a relay that observes it without the whole registry.
     pub(crate) fn overhead_histogram(&self, direction: Direction) -> Histogram {
         self.overhead[direction.index()].clone()
+    }
+
+    /// The counter of the inbound requests written to the app (spec §9 "Attempt, delivery and
+    /// status"), for `protocol` `h2` or HTTP/1.
+    pub(crate) fn delivered(&self, h2: bool, mesh_tls: bool) -> &Counter {
+        &self.delivered[usize::from(h2)][usize::from(mesh_tls)]
     }
 
     /// One HTTP request that never got a response head (`status_class="none"`) and that is
