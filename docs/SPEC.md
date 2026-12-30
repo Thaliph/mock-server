@@ -1980,8 +1980,8 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   for the same input key. The request has no `ETag`, or the `ETag` of a view that is older still. The hub remembers the last
   publication of 8192 `ETag`s for that. An `ETag` that it does not know counts as the view of the publication at the first request
   that has it. The next pull has the `ETag` of the older view and gets the newest one, so a `strict` that is
-  new comes with it. The build waits with the publication of its request, so there is at most one publication in memory for each
-  input key that waits. The copy of the objects that the views read also has a thread of
+  new comes with it. **Limit:** a build that waits, and each request that waits, keeps the publication of its start in memory. With
+  late builds and many changes, the controller then holds many copies of the objects. The copy of the objects that the views read also has a thread of
   its own. A view of an older publication never replaces a newer one in the
   cache. A view that holds more than a bound of §7.9 is served truncated,
   counted (`mimic_mesh_view_truncated_total`, by the number of Services left out) and logged once per build
