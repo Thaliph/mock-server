@@ -29,7 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// With this variable (`off`, `permissive`), each inbound listener of these helpers has the receiver
 /// of the mesh in that mode, as the sidecar of an injected pod, and [`side`] is the inbound side. CI
-/// runs the suites of the connection layer a second time so (MTL-17).
+/// runs the suites of the connection layer again in the two modes (MTL-17).
 const RECEIVER_VAR: &str = "MIMIC_TEST_MESH_RECEIVER";
 
 fn receiver_mode() -> Option<TlsMode> {
