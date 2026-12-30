@@ -23,12 +23,17 @@ fn item(name: &str, spec: Value) -> Value {
 fn full_spec() -> Value {
     json!({
         "deployment": "front",
-        "discovery": {"redact": ["x-tenant-key", "Pin_2"]},
+        "discovery": {
+            "excludeDeployments": ["billing"],
+            "redact": ["x-tenant-key", "Pin_2"],
+            "until": "2030-01-01T00:00:00Z",
+        },
         "mock": {
             "asset": "0123456789abcdef".repeat(4),
             "assetImport": true,
             "latencyFactor": 0.5,
             "match": "lenient",
+            "matchHeaders": ["X-Tenant", "x-api-version"],
             "passthrough": ["*.example.com", "10.0.0.1"],
             "tcp": "refuse",
         },

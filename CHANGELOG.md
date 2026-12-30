@@ -13,6 +13,26 @@ All notable changes to mimic are documented in this file. The format follows
   counts an inbound HTTP request when the sidecar has written it to the app. A failed connection or a refused request does
   not count. So the tries of the caller, the deliveries and the final status are three separate counts. The dashboard
   `mimic-diagnostic` shows them, and the wiki page Monitoring says how to read them.
+- **Opt-in allowlisted business header matching in mock mode (#989).** `MimicWorkload` adds `spec.mock.matchHeaders`
+  (up to 16 non-secret ASCII header names, delivered in `Mimic-Mock-Match-Headers` without pod restart). Allowlisted
+  headers are kept in outbound request samples and compared as `request.header/<lower-name>` while built-in secret
+  names, `spec.discovery.redact` names, value detectors and URL redaction remain enforced.
+- **Per-stage discovery sample retention and truncation metrics (#987).** Sidecars now count `413`-stripped samples
+  per direction in `mimic_discovery_samples_total{direction,result="stripped"}`, and the controller store now exposes
+  `mimic_store_samples_total{direction,result}` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`,
+  `dropped_authority_limit`, `evicted`) backed by `Bounded.samples` in `mimic-core`.
+- **Time-bounded namespace discovery policy (`DSC-26`, #985).** Added support for `MimicWorkload` with
+  `spec.deployment: "*"`, `spec.discovery.until` (UTC RFC 3339 deadline required for namespace-level `discovery`),
+  and `spec.discovery.excludeDeployments`. `spec.mode: mock` is forbidden on `"*"`, concrete `MimicWorkload`s and
+  exclusions always override the default, and the earliest non-expired deadline wins across multiple `"*"` policies.
+  The controller sends `Mimic-Discovery-Until` on `200`, `304`, and authorized `500`/`503`/`507` egress responses; the
+  webhook sets `MIMIC_DISCOVERY_UNTIL` for injected pods; and the sidecar persists the deadline and switches `discovery`
+  to `none` (`source: expiry`) when `now >= until`, even when the controller is disconnected.
+- **Per-caller circuit breaker saturation and outlier recovery metrics (#1005).** Sidecars now expose
+  `mimic_mesh_breaker_max_requests{service}`, `mimic_mesh_breaker_active_slots{service}`,
+  `mimic_mesh_breaker_streaming_slots{service}`, `mimic_mesh_breaker_refusals_total{backend,cause}`, and
+  `mimic_mesh_outlier_restorations_total{backend,cause}` so local caller saturation, long-lived streaming slots,
+  `breaker-open` refusal causes, and outlier recoveries remain visible per caller pod with 5-minute view-leave eviction.
 - **Identity of a load test run (#991).** Each run has a run id, the first 12 hex digits of its uid. The generator metrics
   (label `run`), the dashboard, the page and the read API use it, so two runs with one name stay apart. The controller also
   gives the final results of the last runs as metrics, so a run that is shorter than the scrape interval is in the dashboard.

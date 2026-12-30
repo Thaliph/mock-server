@@ -5,7 +5,10 @@ use serde_json::{Map, Value};
 
 use crate::Mode;
 use crate::asset::subdomain;
-use crate::mock::{MatchPolicy, TcpPolicy, valid_asset_digest};
+use crate::discovery::policy::{MAX_EXCLUDE_DEPLOYMENTS, NAMESPACE_WILDCARD, parse_rfc3339_utc};
+use crate::mock::{
+    MAX_MATCH_HEADERS, MatchPolicy, TcpPolicy, is_valid_match_header_name, valid_asset_digest,
+};
 use crate::proxy::tls::{MAX_EXCLUDES, valid_host};
 
 #[cfg(test)]
@@ -63,11 +66,19 @@ type Key = (&'static str, &'static str, fn(&Value) -> bool);
 /// The schema of `spec` in the `MimicWorkload` CRD (`deploy/helm/mimic/templates/crd.yaml`), without
 /// `vm`. `local/spec_keys.txt` lists the same paths, and `scripts/check-chart.sh` compares it with
 /// the CRD. A change of a pattern, a range or an enumeration of the CRD must also change this table.
-const KEYS: [Key; 13] = [
-    ("spec", "deployment", |v| text(v, subdomain)),
+const KEYS: [Key; 16] = [
+    ("spec", "deployment", |v| {
+        text(v, |s| s == NAMESPACE_WILDCARD || subdomain(s))
+    }),
     ("spec", "discovery", Value::is_object),
+    ("spec.discovery", "excludeDeployments", |v| {
+        list(v, MAX_EXCLUDE_DEPLOYMENTS, subdomain)
+    }),
     ("spec.discovery", "redact", |v| {
         list(v, MAX_REDACT, redact_name)
+    }),
+    ("spec.discovery", "until", |v| {
+        text(v, |s| s.len() <= 40 && parse_rfc3339_utc(s).is_some())
     }),
     ("spec", "mock", Value::is_object),
     ("spec.mock", "asset", |v| text(v, valid_asset_digest)),
@@ -77,6 +88,9 @@ const KEYS: [Key; 13] = [
     }),
     ("spec.mock", "match", |v| {
         text(v, |s| s.parse::<MatchPolicy>().is_ok())
+    }),
+    ("spec.mock", "matchHeaders", |v| {
+        list(v, MAX_MATCH_HEADERS, is_valid_match_header_name)
     }),
     ("spec.mock", "passthrough", |v| list(v, MAX_EXCLUDES, host)),
     ("spec.mock", "tcp", |v| {
@@ -152,6 +166,16 @@ fn item(object: &Map<String, Value>) -> Result<Item, String> {
     check_keys(spec.as_object().ok_or("spec")?, "spec")?;
     if spec.get("deployment").is_none() {
         return Err("spec.deployment".to_string());
+    }
+    if spec.get("deployment").and_then(Value::as_str) == Some(NAMESPACE_WILDCARD) {
+        let mode = spec.get("mode").and_then(Value::as_str);
+        if mode == Some("mock") {
+            return Err("spec.mode".to_string());
+        }
+        if mode == Some("discovery") && spec.get("discovery").and_then(|d| d.get("until")).is_none()
+        {
+            return Err("spec.discovery.until".to_string());
+        }
     }
     Ok(Item {
         name: name.to_string(),

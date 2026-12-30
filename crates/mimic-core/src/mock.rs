@@ -3,6 +3,7 @@
 //! the sockets and the timers, and hands the draw its random numbers.
 
 mod applied;
+mod breakdown;
 mod convergence;
 mod coverage;
 mod effective;
@@ -22,6 +23,8 @@ mod tests_applied;
 #[cfg(test)]
 mod tests_convergence;
 #[cfg(test)]
+mod tests_match_headers;
+#[cfg(test)]
 mod tests_missing;
 #[cfg(test)]
 mod tests_otlp;
@@ -34,6 +37,10 @@ use std::sync::Arc;
 use crate::discovery::histogram::Histogram;
 
 pub use applied::{Applied, Condition, ConditionStatus, ModeAppliedInput, mode_applied};
+pub use breakdown::{
+    MAX_PERMILLE, MatchBreakdownReport, MatchSharesPermille, MatchThresholdError, MatchThresholds,
+    MatchTierCounts, ThresholdViolation, evaluate_match_breakdown,
+};
 pub use convergence::{
     Convergence, MAX_PULL_UID_BYTES, MAX_SETS, RelayedStatus, SetsStatus, VM_PULL_PREFIX,
     convergence, parse_pull, relayed_status, sets_status,
@@ -47,13 +54,17 @@ pub use latency::{
     MAX_DELAY_MS, MAX_FACTOR, Random, draw, factor_number, format_factor, offsets, parse_factor,
     parse_factor_header, parse_mode_header, scale,
 };
-pub use matching::{MatchPolicy, parse_match_header};
+pub use matching::{
+    MAX_MATCH_HEADER_BYTES, MAX_MATCH_HEADERS, MatchPolicy, format_match_headers_header,
+    is_valid_match_header_name, parse_match_header, parse_match_headers_header,
+    sanitize_match_headers,
+};
 pub use missing::{
     MAX_MISSING, MAX_MISSING_BYTES, Merged, Missing, MissingCall, MissingCalls, MissingTable,
     merge as merge_missing,
 };
 pub use relayed::{Destination, MAX_RELAYED, MAX_RELAYED_BYTES, Relayed, relayed_header};
-pub use signature::{Signature, is_grpc, signature};
+pub use signature::{Signature, is_grpc, signature, signature_with_headers};
 pub use tcp::{Opaque, OpaqueAction, TcpPolicy, opaque, parse_tcp_header};
 
 /// A request as a mocked connection reads it. Bodies are already content-decoded and cut to

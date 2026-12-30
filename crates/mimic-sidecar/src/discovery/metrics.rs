@@ -178,6 +178,14 @@ impl DiscoveryMetrics {
             .inc();
     }
 
+    pub(super) fn samples_by(&self, direction: &'static str, result: &'static str, n: u64) {
+        if n > 0 {
+            self.samples
+                .get_or_create(&SampleLabels { direction, result })
+                .inc_by(n);
+        }
+    }
+
     pub(super) fn redaction(&self, location: &'static str, rule: &'static str, n: u64) {
         self.redactions
             .get_or_create(&RedactionLabels { location, rule })

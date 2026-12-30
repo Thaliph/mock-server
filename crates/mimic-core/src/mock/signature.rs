@@ -82,6 +82,14 @@ impl Fields {
         }
     }
 
+    /// `request.header/<lower-name>`, values in order (#989).
+    pub(super) fn headers<'a>(&mut self, pairs: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        for (key, value) in pairs {
+            let name = format!("request.header/{key}");
+            self.add(name.clone(), name, value.to_string());
+        }
+    }
+
     /// `request.body/<media>/<key>` of a form.
     pub(super) fn form<'a>(
         &mut self,
@@ -227,7 +235,21 @@ pub fn is_grpc<'a>(h2: bool, mut content_types: impl Iterator<Item = &'a str>) -
 /// The signature of a request. `redactor` holds the names of `MIMIC_DISCOVERY_REDACT_NAMES`;
 /// the outbound request view of spec §6.1 is added here.
 pub fn signature(redactor: &Redactor, req: &Request<'_>) -> Signature {
-    let redactor = redactor.outbound_request();
+    signature_with_headers(redactor, req, &[])
+}
+
+/// The signature of a request including any explicitly allowlisted non-secret business headers
+/// from `spec.mock.matchHeaders` (#989).
+pub fn signature_with_headers(
+    redactor: &Redactor,
+    req: &Request<'_>,
+    match_headers: &[String],
+) -> Signature {
+    let allowed =
+        super::matching::sanitize_match_headers(match_headers.iter().map(String::as_str), redactor);
+    let redactor = redactor
+        .with_allowed_outbound_headers(allowed.iter().map(String::as_str))
+        .outbound_request();
     let default_port = if req.tls { 443 } else { 80 };
     let authority = authority_key(req.target, default_port, req.sni, req.dst);
     let path = redact::path(req.path);
@@ -242,6 +264,15 @@ pub fn signature(redactor: &Redactor, req: &Request<'_>) -> Signature {
     let mut fields = Fields::default();
     let query = query_pairs(&redactor, req.query);
     fields.query(query.iter().map(|p| (p.key.as_str(), p.value.as_str())));
+    if !allowed.is_empty() {
+        for (name, value) in req.headers {
+            let lower = name.to_ascii_lowercase();
+            if allowed.binary_search(&lower).is_ok() {
+                let redacted = redactor.header(&lower, value);
+                fields.headers([(lower.as_str(), redacted.as_str())]);
+            }
+        }
+    }
     let mut media = None;
     if let Some(parsed) = req
         .body

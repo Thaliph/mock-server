@@ -414,7 +414,9 @@ retried and asks nothing of the retry budget.
 Logs: INFO `endpoint ejected` (`service`, `backend`, `endpoint`, `reason`, `ejection_seconds`, `ejections`) and
 `endpoint restored` (`cause`: `elapsed` or `max_percent`), one line each, written at most 1 s late; WARN
 `breaker open` at most once per second per Service (`cause`, `in_flight`, `max_requests`, `suppressed`).
-Metrics: `mimic_mesh_ejections_total` and `mimic_mesh_ejected_endpoints` ([Observability](#observability)); a
+Metrics: `mimic_mesh_ejections_total`, `mimic_mesh_ejected_endpoints`, `mimic_mesh_outlier_restorations_total`,
+`mimic_mesh_breaker_max_requests`, `mimic_mesh_breaker_active_slots`, `mimic_mesh_breaker_streaming_slots`, and
+`mimic_mesh_breaker_refusals_total` ([Observability](#observability)); a
 `breaker-open` answer is counted in `mimic_mesh_requests_total{reason="breaker-open"}` and its access line has
 `reason`. See [Troubleshooting](Troubleshooting#mesh).
 
@@ -1016,6 +1018,11 @@ Sidecar metrics (only with `MIMIC_MESH=on`; `service` is `<namespace>/<name>`, `
 | `mimic_mesh_unscoped_connections_total` | none |
 | `mimic_mesh_ejections_total` (one per ejection, [Outlier detection](#outlier-detection)) | `backend`, `reason` (`consecutive_failures`, `consecutive_5xx`) |
 | `mimic_mesh_ejected_endpoints` (gauge, ejected now) | `backend` |
+| `mimic_mesh_breaker_max_requests` (gauge, configured `circuitBreaker.maxRequests`) | `service` |
+| `mimic_mesh_breaker_active_slots` (gauge, slots currently held by this caller pod) | `service` |
+| `mimic_mesh_breaker_streaming_slots` (gauge, slots held past the response head while streaming) | `service` |
+| `mimic_mesh_breaker_refusals_total` (counter, `breaker-open` refusals) | `backend`, `cause` (`max_requests`, `all_ejected`) |
+| `mimic_mesh_outlier_restorations_total` (counter, outlier restorations) | `backend`, `cause` (`elapsed`, `max_percent`) |
 | `mimic_mesh_faults_total` (one per injected fault, [Fault injection](#fault-injection)) | `service` (the Service whose policy injected it), `kind` (`delay`, `abort`) |
 | `mimic_mesh_view_pulls_total` | `result` (`ok`, `not_modified`, `older`, `invalid`, `error`) |
 | `mimic_mesh_view_age_seconds`, `mimic_mesh_view_services`, `mimic_mesh_view_endpoints` | none |

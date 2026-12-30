@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Limits, Report};
 use mimic_core::discovery::status::Meta as StatusMeta;
-use mimic_core::discovery::store::{Kind, Refusal, drop_expired, merge_bounded_json};
+use mimic_core::discovery::store::{Kind, Refusal, SampleResult, drop_expired, merge_bounded_json};
 use mimic_core::mock::{MissingCalls, valid_asset_digest};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -710,6 +710,7 @@ pub struct StoreMetrics {
     sessions: Family<Labels, Counter>,
     refused: Family<Labels, Counter>,
     evicted: Family<Labels, Counter>,
+    samples: Family<Labels, Counter>,
     expired: Family<Labels, Counter>,
 }
 
@@ -734,6 +735,7 @@ impl StoreMetrics {
             sessions: Family::default(),
             refused: Family::default(),
             evicted: Family::default(),
+            samples: Family::default(),
             expired: Family::default(),
         };
         registry.register(
@@ -768,6 +770,11 @@ impl StoreMetrics {
             "store_evicted",
             "Stored endpoints and samples displaced by the bounded merge",
             metrics.evicted.clone(),
+        );
+        registry.register(
+            "store_samples",
+            "Discovery samples processed by the bounded merge, by direction and result",
+            metrics.samples.clone(),
         );
         registry.register(
             "store_expired",
@@ -1208,9 +1215,9 @@ impl Store {
         self.workloads.get().is_some_and(|w| w.is_synced())
     }
 
-    /// The `spec.discovery.redact` names of the deployment (§7), and a deterministic SHA-256
-    /// hex digest of them and of the built-in rules (the version of this build).
-    pub(crate) fn rules(&self, namespace: &str, deployment: &str) -> (String, Vec<String>) {
+    /// Returns the rule digest (incorporating `spec.mock.matchHeaders` when non-empty) and the
+    /// deployment's [`Redactor`] (#989).
+    pub(crate) fn redactor_rules(&self, namespace: &str, deployment: &str) -> (String, Redactor) {
         let mut names = self
             .workloads
             .get()
@@ -1218,6 +1225,11 @@ impl Store {
             .unwrap_or_default();
         names.sort();
         names.dedup();
+        let match_headers = self
+            .workloads
+            .get()
+            .map(|w| w.match_headers(namespace, deployment))
+            .unwrap_or_default();
         let mut input = Vec::new();
         let pkg = env!("CARGO_PKG_VERSION").as_bytes();
         input.extend_from_slice(&(pkg.len() as u64).to_le_bytes());
@@ -1227,7 +1239,17 @@ impl Store {
             input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             input.extend_from_slice(bytes);
         }
-        (sha256_hex(&input), names)
+        if !match_headers.is_empty() {
+            input.extend_from_slice(b"matchHeaders");
+            for header in &match_headers {
+                let bytes = header.as_bytes();
+                input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                input.extend_from_slice(bytes);
+            }
+        }
+        let redactor = Redactor::new(names.iter().map(String::as_str))
+            .with_allowed_outbound_headers(match_headers.iter().map(String::as_str));
+        (sha256_hex(&input), redactor)
     }
 
     /// Reads raw `:asset:<digest>` bytes from Valkey without hashing on the async executor (#611).
@@ -2711,6 +2733,7 @@ impl Store {
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut refused: BTreeMap<Refusal, u64> = BTreeMap::new();
         let mut evicted: BTreeMap<Kind, u64> = BTreeMap::new();
+        let mut samples: BTreeMap<(Direction, SampleResult), u64> = BTreeMap::new();
         for pending in batch.iter() {
             let push = &pending.push;
             let field = push.seq.as_ref().map(|s| s.field(&push.pod));
@@ -2734,6 +2757,10 @@ impl Store {
                     }
                     for (kind, n) in merged.evicted {
                         *evicted.entry(kind).or_default() += n;
+                    }
+                    for (key, n) in merged.samples {
+                        let entry = samples.entry(key).or_default();
+                        *entry = entry.saturating_add(n);
                     }
                     Outcome::Applied
                 }
@@ -2783,10 +2810,10 @@ impl Store {
 
         // Once per rule digest stored in `:meta` (spec §7.3, MRT-05/MRT-06): if any replica wrote
         // with older or absent rules, re-redact in this write and store the updated digest.
-        let (rules_digest, names) = self.rules(namespace, deployment);
+        let (rules_digest, redactor) = self.redactor_rules(namespace, deployment);
         if stored_redaction_digest.as_deref() != Some(rules_digest.as_str()) {
             report = tokio::task::spawn_blocking(move || {
-                report.re_redact(&Redactor::new(names.iter().map(String::as_str)));
+                report.re_redact(&redactor);
                 report
             })
             .await
@@ -3013,6 +3040,15 @@ impl Store {
             self.metrics
                 .expired
                 .get_or_create(&label("kind", kind.as_str()))
+                .inc_by(*n);
+        }
+        for ((direction, result), n) in &samples {
+            self.metrics
+                .samples
+                .get_or_create(&vec![
+                    ("direction".to_string(), direction.as_str().to_string()),
+                    ("result".to_string(), result.as_str().to_string()),
+                ])
                 .inc_by(*n);
         }
         Ok(Attempt::Done(outcomes))

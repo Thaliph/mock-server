@@ -1209,7 +1209,10 @@ logic in `mimic-core` (`discovery` module).
     `accept-language`, `cache-control`, `content-encoding`, `content-language`, `content-type`,
     `expect`, `if-match`, `if-modified-since`, `if-none-match`, `if-range`,
     `if-unmodified-since`, `pragma`, `range`, `user-agent`, `grpc-accept-encoding`,
-    `grpc-encoding` and `grpc-timeout` (still through the value detectors); `authorization`,
+    `grpc-encoding` and `grpc-timeout` (still through the value detectors), plus any non-secret
+    header explicitly listed in `spec.mock.matchHeaders` (#989; secret names and
+    `spec.discovery.redact` names are always rejected, and values still pass through all value
+    detectors and URL redaction); `authorization`,
     `proxy-authorization` and `cookie` keep their §6 rules (scheme, cookie names); every other
     header value becomes `mimic-secret` (rule `outbound_header`, its field marked `redacted`),
     unless a §6 name rule types it (`X-Api-Key` gives `mimic-api-key`), so
@@ -1548,6 +1551,16 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   the latency factor is the
   `spec.mock.latencyFactor` of the first `mock` one in name order; `spec.mock.passthrough` is
   the sorted, deduplicated union over all of them (cut to its first 256, as `spec.tls.exclude`).
+  (#985) A `MimicWorkload` with `spec.deployment: "*"` defines a time-bounded *namespace discovery
+  policy* for Deployments in the same namespace that have no concrete `MimicWorkload`. `spec.mode:
+  mock` is forbidden on `spec.deployment: "*"` (rejected by the CRD and ignored by the controller
+  and core). `spec.mode: discovery` on `spec.deployment: "*"` requires `spec.discovery.until` (a
+  UTC RFC 3339 timestamp). `spec.discovery.excludeDeployments` (up to 256 DNS-1123 Deployment
+  names) excludes named Deployments from the namespace default, and an exclusion wins across
+  multiple `"*"` policies. Any concrete `MimicWorkload` naming a Deployment overrides the
+  namespace default for that Deployment (whether its mode is `none`, `discovery`, or `mock`). A
+  concrete `MimicWorkload` in `discovery` may also set `spec.discovery.until`. When `now >= until`,
+  the effective mode reverts to `none`.
   (#608) The effective TCP policy is `refuse` when at least one of them has `spec.mock.tcp:
   refuse`, whatever its `spec.mode`. Else it is `relay`. `refuse` wins for the same reason as
   mock.
@@ -3228,6 +3241,21 @@ held, measured and summarised, never used to answer a request.
     the sidecar holds the policy before a view (§7.9) switches it to mock. The policy is not
     part of the `ETag` nor of the cached projection. No other answer carries the header, except the
     refusals of #900 above.
+  - (#989) every `200`, `304` and authorized `500`, `503` or `507` refusal (#900) also carries
+    `Mimic-Mock-Match-Headers`: a comma-separated, lower-case, sorted, deduplicated list of the
+    allowlisted non-secret business header names for mock matching (at most 16 names, each 1–64
+    ASCII `[a-z0-9-]`), or an empty value when none are configured. When several `MimicWorkload`s
+    name one Deployment, the effective list is the union, sanitized against built-in secret rules
+    and the Deployment's `spec.discovery.redact`, and cut to 16 entries. The header is not part of
+    the `ETag` nor of the cached projection. Refusals `400`, `401`, `403`, `405` and `429` carry no
+    `Mimic-Mock-Match-Headers`.
+  - (#985) every `200`, `304` and authorized `500`, `503` or `507` refusal (#900) also carries
+    `Mimic-Discovery-Until`: decimal Unix epoch seconds (`u64 > 0`) when the effective `discovery`
+    mode is time-bounded, or an empty value when unbounded or not in `discovery`. Refusals `400`,
+    `401`, `403`, `405` and `429` carry no `Mimic-Discovery-Until`. When the webhook injects a pod
+    in time-bounded `discovery`, it sets `MIMIC_DISCOVERY_UNTIL` to the same epoch seconds. The
+    sidecar persists the deadline in its state file and switches `discovery` to `none`
+    (`source: expiry`) as soon as `now >= until`, even if the controller is disconnected.
   - (#887) every `200` and `304` of the VM listener (§7.11) and of the local listener (§7.12) also
     carries the *workload lists*. These are the three lists that the webhook gives to a pod in
     variables:
@@ -4814,6 +4842,11 @@ no insignificant whitespace):
   | `mimic_mesh_ejections_total` | counter (M4, #451), one per ejection ("Outlier detection"); a series is created by its first count | `backend`, `reason` (`consecutive_failures`, `consecutive_5xx`) |
   | `mimic_mesh_faults_total` | counter (M4, #452), one per injected fault ("Fault injection"); a series is created by its first count | `service` (the Service whose policy injected it, `<namespace>/<name>`), `kind` (`delay`, `abort`) |
   | `mimic_mesh_ejected_endpoints` | gauge (M4, #451), endpoints of the Service port ejected now, updated by the 1 s sweep and at each ejection; 0 for every Service port of the view | `backend` |
+  | `mimic_mesh_breaker_max_requests` | gauge (M4, #1005), configured `circuitBreaker.maxRequests` for this caller pod and Service; created when the Service enters the view and updated on policy change | `service` (`<namespace>/<name>`) |
+  | `mimic_mesh_breaker_active_slots` | gauge (M4, #1005), circuit breaker slots currently held by this caller pod for the Service; 0 when the Service enters the view | `service` |
+  | `mimic_mesh_breaker_streaming_slots` | gauge (M4, #1005), active circuit breaker slots currently held past the response head while streaming an open response body; 0 when the Service enters the view | `service` |
+  | `mimic_mesh_breaker_refusals_total` | counter (M4, #1005), requests refused with `breaker-open` by this caller pod; a series is created by its first count | `backend`, `cause` (`max_requests`, `all_ejected`) |
+  | `mimic_mesh_outlier_restorations_total` | counter (M4, #1005), endpoints restored from outlier ejection by this caller pod; a series is created by its first count | `backend`, `cause` (`elapsed`, `max_percent`) |
 
   At most `MIMIC_METRICS_MAX_ENDPOINTS` distinct endpoints have a label of their own, the next ones
   are `other`; the series of an endpoint that left the view are removed 5 minutes after it left
@@ -4822,8 +4855,8 @@ no insignificant whitespace):
   left the view (`mimic_mesh_requests_total`, `mimic_mesh_request_duration_seconds`,
   `mimic_mesh_fallbacks_total`, `mimic_mesh_reconnects_total`, and from M2
   `mimic_mesh_attempts_total`, `mimic_mesh_retries_total`, `mimic_mesh_retries_skipped_total`, and
-  from #446 `mimic_mesh_retry_budget_exhausted_total`, from #450 `mimic_mesh_mirrored_total`, from #451 `mimic_mesh_ejections_total` and `mimic_mesh_ejected_endpoints`; from #452 the
-  series of a Service that left the view in `mimic_mesh_faults_total`). From #448 at most 256 distinct routes
+  from #446 `mimic_mesh_retry_budget_exhausted_total`, from #450 `mimic_mesh_mirrored_total`, from #451 `mimic_mesh_ejections_total` and `mimic_mesh_ejected_endpoints`; from #1005 `mimic_mesh_breaker_refusals_total` and `mimic_mesh_outlier_restorations_total`; from #452 the
+  series of a Service that left the view in `mimic_mesh_faults_total`, and from #1005 `mimic_mesh_breaker_max_requests`, `mimic_mesh_breaker_active_slots` and `mimic_mesh_breaker_streaming_slots`). From #448 at most 256 distinct routes
   have a `route` label of their own, in the order the sidecar first counts them, the next ones
   are `other`; the series of a route that left the view are removed 5 minutes after it left, as
   above, and its slot is free again. A route adds at most one `backend` value per distinct
@@ -8045,7 +8078,11 @@ random numbers it hands to the draw.
 - **Request signature** (pure). Authority: the scope key of §6.1 (target authority, else SNI,
   else destination `ip:port`). Path: the concrete path redacted as samples are (§6 value
   detectors). Query pairs and body: redacted with the outbound request view (§6.1), as the
-  recorder would have redacted them. Header values are never compared.
+  recorder would have redacted them. By default, header values are never compared. When
+  `spec.mock.matchHeaders` (#989) lists non-secret business headers (delivered in
+  `Mimic-Mock-Match-Headers`, §7.7), only those headers are included after rejecting any built-in
+  secret name or `spec.discovery.redact` name and applying the outbound redactor (value detectors
+  and URL redaction).
 - **Endpoint lookup.** Among the endpoints of the request's authority (none: miss
   `authority`) with the request's method (exact, `HEAD` is not `GET`): a gRPC request
   (`content-type: application/grpc*` on HTTP/2) takes the `grpc` endpoint whose template equals
@@ -8054,7 +8091,9 @@ random numbers it hands to the draw.
   specific first (at the first position where two templates differ, a literal beats a
   parameter). None: miss `endpoint`.
 - **Fields** of a request or of a sample's request: `path/<n>` (the segment at each parameter
-  position of the template), `query/<key>` (its values in order), and the leaves of a parsed
+  position of the template), `query/<key>` (its values in order), `request.header/<lower-name>`
+  for each allowlisted header in `spec.mock.matchHeaders` (#989; values in order, omitted when
+  empty or redacted), and the leaves of a parsed
   body `request.body/<media><pointer>` (JSON pointer, form field `/<key>`). (From #463) for a
   gRPC call the body is its first request message, read and redacted as the recorder reads it
   (§6.4, no field names, no per-field rule): its leaves are named by the canonical JSON of §6.2,
@@ -8286,7 +8325,7 @@ random numbers it hands to the draw.
   | `mimic_discovery_exchanges_total` | counter (F4), HTTP exchanges seen by discovery | `direction`, `result` (`recorded`, `not_found`, `invalid`, `endpoint_limit`, `authority_limit` (F7, outbound), `dropped`, `panic`, from F11 `load`: an inbound load request forwarded and not recorded, §7.8, from M1 `synthetic`: an answer the mesh generated itself, §4.1, from M5 also an inbound request the admission refused, §4.1 "Admission contract", from #462 `reflection_pending`: an inbound gRPC exchange of a port whose reflection lookup runs, §6.5) |
   | `mimic_grpc_reflection_total` | counter (#462, sidecar), reflection lookups when they end, and ports that the port bound refuses (§6.5) | `result` (`loaded`, `unavailable`, `timeout`, `too_large`, `invalid`, `limit`) |
   | `mimic_discovery_bodies_total` | counter (F4), bodies of recorded exchanges | `direction`, `part` (`request`, `response`), `result` (`parsed`, `empty`, `opaque`, `too_large`, `encoding`, `invalid`, `budget`) |
-  | `mimic_discovery_samples_total` | counter (F4), sample admissions | `direction`, `result` (`kept`, `replaced`, `rejected`, `budget`) |
+  | `mimic_discovery_samples_total` | counter (F4), sample admissions | `direction`, `result` (`kept`, `replaced`, `rejected`, `budget`, from #987 `stripped`: samples removed on a `413` resend, §7.2) |
   | `mimic_discovery_redactions_total` | counter (F4) | `location` (`path`, `query`, `header`, `body`), `rule` (`name`, `jwt`, `pem`, `credential`, `card`, `aws`, `token_prefix`, `userinfo`, from F7 `outbound_header`, §6.1) |
   | `mimic_discovery_endpoints` | gauge (F4), endpoints in the template tree; after a freeze (§7.2) those of the pending and the current report together, each distinct endpoint once | `direction` |
   | `mimic_discovery_sample_bytes` | gauge (F4), bytes held by samples; after a freeze those of the pending and the current report together; from F7 the outbound part included | — |
@@ -8325,6 +8364,11 @@ random numbers it hands to the draw.
   | `mimic_mesh_retry_buffer_bytes`, `mimic_mesh_stripped_headers_total`, `mimic_mesh_unframed_closes_total`, `mimic_mesh_inbound_refusals_total` | (M2, #445 and #518, sidecar) body bytes held for replay, `x-mimic-*` fields removed from app responses, connections closed on an unframeable response, inbound `connect-failed` answers; §7.9 "Metrics" | — |
   | `mimic_mesh_ejections_total` | counter (M4, #451, sidecar), one per ejection; §7.9 "Outlier detection" | `backend`, `reason` (`consecutive_failures`, `consecutive_5xx`) |
   | `mimic_mesh_ejected_endpoints` | gauge (M4, #451, sidecar), endpoints of the Service port ejected now | `backend` |
+  | `mimic_mesh_breaker_max_requests` | gauge (M4, #1005, sidecar), configured `circuitBreaker.maxRequests` for this caller pod and Service | `service` |
+  | `mimic_mesh_breaker_active_slots` | gauge (M4, #1005, sidecar), circuit breaker slots currently held by this caller pod for the Service | `service` |
+  | `mimic_mesh_breaker_streaming_slots` | gauge (M4, #1005, sidecar), active circuit breaker slots currently held past the response head while streaming an open response body | `service` |
+  | `mimic_mesh_breaker_refusals_total` | counter (M4, #1005, sidecar), requests refused with `breaker-open` by this caller pod | `backend`, `cause` (`max_requests`, `all_ejected`) |
+  | `mimic_mesh_outlier_restorations_total` | counter (M4, #1005, sidecar), endpoints restored from outlier ejection by this caller pod | `backend`, `cause` (`elapsed`, `max_percent`) |
   | `mimic_mesh_faults_total` | (M4, #452, sidecar) faults injected into the calls to a Service by its policy; §7.9 "Fault injection" and "Metrics" | `service`, `kind` |
   | `mimic_admission_requests_total` | counter (M5, #454, sidecar), "Requests offered to the admission contract, by result": each offer counts once, when it ends, in one of `admitted` (at once or from the queue), `overloaded`, `queue-timeout` and `cancelled` (its client left while it was queued); `queued` counts the offers that had to wait, which also end in one of the other four. Demand is `admitted` + `overloaded` + `queue-timeout`. The five series exist from the first contract applied, at 0, and stay after it is removed | `result` (`admitted`, `queued`, `overloaded`, `queue-timeout`, `cancelled`) |
   | `mimic_admission_in_flight_seconds_total` | counter (M5, #454, sidecar), "Integral of the admitted requests in flight over time, in seconds": its `rate()` is the mean in flight; exists from the first contract applied | — |
@@ -8411,6 +8455,7 @@ random numbers it hands to the draw.
   | `mimic_store_sessions_total` | counter, discovery push sessions closed or expired | `end` (`final`, `expired`) |
   | `mimic_store_refused_total` | counter, growth refused by the bounded merge | `kind` (`endpoint`, `sample`, from F8 `authority`), `reason` (`endpoint_limit`, `budget`, from F8 `authority_limit`) |
   | `mimic_store_evicted_total` | counter, stored endpoints and samples displaced by the bounded merge (§7.3) | `kind` (`endpoint`, `sample`, from F8 `authority`) |
+  | `mimic_store_samples_total` | counter (#987), discovery samples processed by the bounded merge (§7.3) | `direction` (`inbound`, `outbound`), `result` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`, `dropped_authority_limit`, `evicted`) |
   | `mimic_store_expired_total` | counter, endpoints and samples dropped by retention | `kind` |
   | `mimic_status_updates_total` | counter, `MimicWorkload` status applies | `result` (`ok`, `error`) |
   | `mimic_valkey_up` | gauge (#635), 1 when the last `PING` of the controller to Valkey (the primary, with `valkey.ha.enabled`) got an answer within 2 s and, with Sentinels, `ROLE` says `master`, else 0; 0 before the first `PING` (FND-06, HA-02) | — |
@@ -11255,6 +11300,8 @@ with a fake original destination (as in F2) and read `GET /discovery` from loopb
 | DSC-22 | **E.** On kind, a 2-replica Deployment in an `enabled` namespace behind a Service gets calls to `/users/<id>` (ids, a canary bearer token, JSON bodies); through `kubectl port-forward` each pod's `/discovery` shows `GET /users/{users_id}` with its response schema and samples, and no canary; a `404` storm on random root paths creates no endpoint. (Amended by CTL-20: from F5 a pod's `/discovery` holds only what it has not shipped yet, so the endpoint, schema and sample checks read the merged report; `/discovery` is still checked for canaries.) |
 | DSC-23 | **C.** A `cargo-fuzz` target feeds arbitrary request and response heads and bodies to the recorder (parse, decode-free inference, redaction, merge); CI runs it 60 s on PRs touching `crates/mimic-core/src/discovery/` and 10 min weekly, like PRX-28 (same `ci-ok` path-filter rule). |
 | DSC-24 | **I** (webhook, then sidecar binary; #890). <ul><li>Two `MimicWorkload`s of one deployment have 64 names and one other name. The pod gets the 65 names in `MIMIC_DISCOVERY_REDACT_NAMES`, and the sidecar becomes ready with them.</li><li>A union of 1025 names: the webhook gives the first 1024 in sorted order. `WorkloadCache::redact`, which the controller uses to redact a push again, still gives the 1025 names.</li><li>The sidecar becomes ready with 1024 names of 64 characters.</li></ul> |
+| DSC-25 | **U/I** (#987). <ul><li>In `mimic-core` bounded merges, `Bounded.samples` reports per-direction counts for `observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`, `dropped_authority_limit` and `evicted`. For each direction, `observed == retained + dropped_budget + dropped_endpoint_limit + dropped_authority_limit`. Stored samples displaced by authority, endpoint or budget limits count under `evicted`.</li><li>On a `413` resend in the sidecar, `mimic_discovery_samples_total{direction,result="stripped"}` increments by the exact number of samples removed in each direction before the resend.</li><li>In the controller store, `mimic_store_samples_total{direction,result}` records the committed per-direction sample outcomes of each applied push (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`, `dropped_authority_limit`, `evicted`) with no namespace, deployment or pod labels.</li></ul> |
+| DSC-26 | **U/I** (#985). <ul><li>`spec.deployment: "*"` defines a time-bounded namespace discovery default policy. `spec.mode: mock` is forbidden on `"*"` (rejected by the CRD and ignored by the controller and core). `spec.mode: discovery` on `"*"` requires `spec.discovery.until` (a UTC RFC 3339 timestamp).</li><li>A concrete `MimicWorkload` (`none`, `discovery`, or `mock`) and `spec.discovery.excludeDeployments` always override the namespace default. Across multiple `"*"` policies, exclusions win, and active discovery uses the earliest non-expired `until` deadline.</li><li>The controller sends `Mimic-Discovery-Until` (decimal Unix epoch seconds or empty) on every `200`, `304`, and authorized `500`/`503`/`507` egress response, and omits it on `400`/`401`/`403`/`405`/`429`. The webhook sets `MIMIC_DISCOVERY_UNTIL` for injected pods in time-bounded discovery.</li><li>The sidecar persists the deadline in its state file and switches `discovery` to `none` (`source: expiry`) when `now >= until`, even if the controller is disconnected.</li></ul> |
 
 ### 12.6 F5 — Controller collects and merges endpoints
 
@@ -11458,6 +11505,8 @@ Controller integration tests run against a real Valkey and the fake API server a
 | MCK-22 | **U** (controller, the watch of the `MimicWorkload`s). The watch can list all the objects again, for example after a restart of the API server. While 200 new lists of the same objects replace the cache, a reader always gets the mode `mock`, the TCP policy `refuse` and the service account of the VM of a deployment. After a list without one of the objects, its deployment is in no `MimicWorkload`. |
 | MCK-23 | **U, I** (#984). Pure OTLP collector passthrough preflight (`mimic_core::mock::otlp::check_otlp_passthrough`, no I/O) matches the sidecar's `MIMIC_MOCK_PASSTHROUGH` rules (`Exclusions::matches`). For `http` (default `:4318`), it accepts a matching collector IP, hostname, or wildcard entry. For `https` and `grpc-tls`, it matches hostname or wildcard when `host` (SNI) is set, or IP only when `host` is absent, and adds a hint when only IP is listed while SNI is present. For `grpc` (cleartext `h2c`, default `:4317`), it requires `ip` (otherwise `invalid_target`) and matches by IP only, returning `intercepted` with an actionable hint when only a hostname entry is listed. Malformed `spec.mock.passthrough` entries (such as `host:port` or URLs) appear in `invalid_passthrough_entries`. Outside `mock` mode (`none` or `discovery`), it returns `not_applicable` while still reporting invalid entries. When strict load isolation (`allowedPassthrough`) is evaluated and the matched entry is absent (trimmed, case-insensitive), it returns `blocked_by_strict_isolation`. The read-only loopback endpoint `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` validates bounded query parameters (`protocol`, `host`, `ip`, `strict`, `allowed`), enforces `MIMIC_UI_AUTHZ_POLICY` namespace authorization (`403` on unauthorized namespace), returns `400` on invalid input, and returns `200` JSON with no outbound network calls. |
 | MCK-24 | **I** (controller, Valkey). Limit of the notes of the pulls (§7.7), with `MIMIC_STORE_MAX_DEPLOYMENTS` at 2. <ul><li>One pod pulls for 5 deployment names that TLS-06 accepts for it. Each answer is `200`. Only 2 names have a key `:pulls`, `:relayed` or `:sets`, `mimic_store_writes_total{result="refused"}` is 3, and the log has one WARN.</li><li>A name that has a place keeps it: its next pull is noted.</li><li>In the same full namespace, the pull of a deployment that a `MimicWorkload` names is noted, and it takes no place.</li><li>Another namespace has its own places.</li><li>A place is free again when its last pull is older than min(24 h, `MIMIC_STORE_TTL`), also while another deployment pulls. A deployment that pulls again keeps its place.</li></ul> |
+| MCK-25 | **U/I** (#989). Opt-in allowlisted business header matching without secrets (§6.1, §7.7, §8). <ul><li>**U (`mimic-core`)**: allowlisted non-secret headers (`x-tenant`, `x-api-version`) distinguish samples in `Index::lookup_with_headers` (`exact` vs `no_match` in `strict`, `endpoint`/`fallback` in `lenient`), non-allowlisted headers do not affect matching, secret header names (`authorization`, `cookie`, `x-api-key`, `x-auth-token`, `x-signature`, custom `spec.discovery.redact` name) are always rejected by `sanitize_match_headers` and `Redactor::with_allowed_outbound_headers`, secret values (JWT or token prefix) inside an allowlisted header are redacted by `value_hit` and dropped from comparison, and `parse_match_headers_header` accepts empty and valid sorted/lower-case lists while rejecting invalid or over-cap values.</li><li>**I (controller, Valkey)**: `Mimic-Mock-Match-Headers` is emitted on `200`, `304` and authorized `503` (absent on `400`, `401`, `403`, `405` and `429`), lower-cased, sorted and deduplicated across multiple `MimicWorkload`s, strips built-in and `spec.discovery.redact` secrets, clears via an empty header when removed, and push re-redaction preserves allowlisted non-secret outbound headers while still redacting secret headers and secret values.</li><li>**U (sidecar `mode.rs`)**: `Announced::from_headers` and `ModeState::observe` apply `Mimic-Mock-Match-Headers` on both in-cluster and external sidecars (including `304` pulls where mode, factor, TCP policy and match policy did not change), keep the previous list on absent or invalid headers, clear on an empty header, update `lists.redactor` for in-cluster sidecars, and keep external sidecar `gate_recording()` closed until `Mimic-Discovery-Redact` arrives.</li></ul> |
+| MCK-26 | **U** (#988, #1047). Pure `mimic-core::mock::breakdown` aggregates mock match tier counts (`exact`, `endpoint`, `fallback`, `miss`) with saturating arithmetic, computes integer floor permille shares (`0..=1000`) in `u128` using the combined floor `((endpoint + fallback) * 1000) / total` for `approximate` (for example `4, 1, 1, 0` gives `endpoint=166`, `fallback=166`, `approximate=333`), validates optional `MatchThresholds` (`None` or `Some(0..=1000)`) in field order returning `MatchThresholdError::OutOfRange { field, value }` whose `Display` names both `field` and `value`, evaluates thresholds overall then per ascending `BTreeMap` endpoint key (skipping zero-total endpoints) in fixed order `approximate`, `fallback`, `miss` (`observed <= limit` passes), sets `passed = violations.is_empty()`, and serialises deterministic camelCase JSON with `byEndpoint` as an object `{ "<key>": { "total", "counts", "sharesPermille" } }`. |
 
 ### 12.12 F11 — Load test of a mocked deployment
 
@@ -12275,6 +12324,7 @@ criterion says so and `baseEjectionSeconds` is set in the view (1 s at least).
 | CBR-34 | **M** (benchmark, design §14 M4 row). `scripts/bench.sh` setups `mesh-eject` (the `mesh-refuse` backend with the third pod resetting instead of refusing) and `mesh-breaker` (`maxRequests: 8` over a 50 ms backend at 200 rps, the BEN-03 cap, with 32 fortio connections, more than `maxRequests`, so that the breaker opens), accepted by BEN-02 and BEN-11, not in the default matrix: in `mesh-eject` at 200 rps the client's error rate is 0 % and the resetting pod receives at most `consecutiveFailures + (connections in flight − 1)` requests per ejection of the caller sidecar (5 + 8 − 1 = 12 with the bench's 8 connections: an ejection cannot recall the tries already sent to the pod); in `mesh-breaker` at least 10 % of the requests are answered `breaker-open` (proof that the breaker opened) and the p99 of the access `duration_ms` of the `breaker-open` lines is at most 1 ms (the counts per millisecond and the largest are recorded; a single line can wait on a busy worker, so the largest is no budget); `mesh-lb` p50 is within 0.2 ms of the M3 runs (no cost without failures); results in `docs/bench/`. |
 | CBR-35 | **D** (documentation review). `docs/wiki/Mesh.md` has "Outlier detection and circuit breaker": the fields and defaults, what counts as a failure and what is neutral, `consecutive5xx` off by default and why, the rounding of `maxEjectionPercent` (one endpoint is never ejected at 50 %), the doubling and the 300 s cap, avoidance and ejection together, the breaker per caller pod, held streams, mirrors and L4 outside it; `Troubleshooting.md` `breaker-open` with its two causes and the WARN `cause`; `Monitoring.md` the two metrics; `Access-logs.md` `reason`. |
 | CBR-36 | **D** (security review). An app or a peer forging failures ejects only its own pod (CBR-18, CBR-19); admission refusals and timeouts cannot be used to eject (CBR-17); the state is per caller pod and bounded by the view (CBR-12, CBR-21, CBR-24); `breaker-open` names no pod and is never trusted (CBR-28); labels and lines carry no request data (CBR-24); the §11.1 limits of #451 are written; `mimic-core` `mesh::outlier` has no clock, I/O or random source. |
+| CBR-37 | **U** (`mimic-sidecar` `mesh::metrics`) and **I** (`tests/mesh_breaker.rs`). Each caller pod exposes `mimic_mesh_breaker_max_requests{service}`, `mimic_mesh_breaker_active_slots{service}`, and `mimic_mesh_breaker_streaming_slots{service}` for the Services in its view, updated without locks on the request hot path, so one saturated caller (for example 20/20) stands out next to healthy callers (for example 7/20 and 9/20) and streaming responses past the response head hold a streaming slot until the body ends. Each `breaker-open` refusal increments `mimic_mesh_breaker_refusals_total{backend,cause}` (`max_requests`, `all_ejected`) without generating a retry or an upstream request. Each endpoint restoration increments `mimic_mesh_outlier_restorations_total{backend,cause}` (`elapsed`, `max_percent`). All five metrics stay bounded by the view, carry no request data, stay absent when mesh is disabled (MSH-51), and are evicted 5 minutes after their Service or Service port leaves the view. |
 
 ### 12.28 M4 — Fault injection (#452)
 

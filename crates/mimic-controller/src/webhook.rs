@@ -309,7 +309,8 @@ impl Admission {
             .roots
             .get(&seed, namespace, deployment)
             .map_err(|_| Failure { reason: "root" })?;
-        let effective = self.cache.effective(namespace, deployment);
+        let (effective, discovery_until) =
+            self.cache.effective_with_deadline(namespace, deployment);
         Ok(TlsWiring {
             root_pem: root.to_string(),
             exclude: self.cache.exclude(namespace, deployment),
@@ -320,6 +321,7 @@ impl Admission {
             mock_passthrough: effective.passthrough,
             mock_tcp: effective.tcp,
             mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
+            discovery_until,
         })
     }
 
