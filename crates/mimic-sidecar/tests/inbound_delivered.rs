@@ -13,22 +13,30 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use certificate_api::{Authority, IDENTITY, leaf, uri};
-use common::admission::{App, contract, full_queue, inbound};
+use common::admission::{App, contract, full_queue, hold_slot, inbound, rig, spawn_call};
 use common::mesh_pods::{H1Client, Svc, h2_call, mesh_state, meshed};
 use common::{
-    Fixture, capture_logs, closed_port, counted, fixture, fixture_configured, fixture_mesh, metric,
-    until,
+    Fixture, capture_logs, closed_port, counted, fixture, fixture_configured, fixture_mesh,
+    h2_client, h2_send, metric, until,
 };
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::client::conn::http2;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use mimic_core::mesh::identity::Identity;
 use mimic_core::mesh::tls::TlsMode;
 use mimic_mesh_tls::{Credentials, MeshKey};
+use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::listener::Direction;
+use mimic_sidecar::load::{LoadConfig, Marker};
 use mimic_sidecar::mesh::certificate::CertificateState;
+use mimic_sidecar::mode::{ModeConfig, ModeState};
 use rustls::pki_types::ServerName;
 use rustls::time_provider::DefaultTimeProvider;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 const NAME: &str = "mimic_inbound_delivered_total{";
 const GET: &[u8] = b"GET /a HTTP/1.1\r\nHost: cart.shop.svc\r\n\r\n";
@@ -148,6 +156,72 @@ async fn prx_35_a_refused_admission_is_not_a_delivery() {
 }
 
 #[tokio::test]
+async fn prx_35_a_refused_admission_on_h2c_is_not_a_delivery() {
+    let _logs = capture_logs();
+    let (app, state, f) = rig(contract(1, 1000), 1000).await;
+    let mut client = h2_client(f.addr).await;
+    let held = hold_slot(&app, &client).await;
+    let queued = spawn_call(&client, "/");
+    until("the second stream is queued", || {
+        state.admission_counts_for_test().depth == 1
+    })
+    .await;
+    let refused = h2_send(&mut client, "GET", "/", &[], Vec::new()).await;
+    assert_eq!(refused.unwrap().status, 503);
+    assert_eq!(queued.await.unwrap().status, 503);
+    assert_eq!(held.await.unwrap().status, 200);
+    assert_eq!(delivered(&f), [0.0, 1.0, 0.0, 0.0], "only the held one");
+}
+
+#[tokio::test]
+async fn prx_35_a_request_that_the_load_marker_refuses_is_not_a_delivery() {
+    let _logs = capture_logs();
+    for h2 in [false, true] {
+        let app = if h2 {
+            App::h2c(0).await.addr
+        } else {
+            App::http1(0).await.addr
+        };
+        // Without the root of the deployment, each ticket is refused.
+        let config = LoadConfig {
+            namespace: "shop".into(),
+            deployment: "cart".into(),
+            pod: "cart-7d9f-x2k".into(),
+            root_der: None,
+        };
+        let mode =
+            ModeState::start(&ModeConfig::default(), &mut Metrics::new("load", "test")).await;
+        let marker = Marker::new(config, mode, &mut Metrics::new("load", "test"));
+        let f = fixture_configured(
+            Direction::Inbound,
+            move |_| Some(app),
+            |shared| shared.with_load(marker),
+        )
+        .await;
+        if h2 {
+            let mut client = h2_client(f.addr).await;
+            let ticket = [("mimic-load-run", "x")];
+            let answer = h2_send(&mut client, "GET", "/", &ticket, Vec::new()).await;
+            assert_eq!(answer.unwrap().status, 599);
+            assert_eq!(delivered(&f), [0.0; 4]);
+            let answer = h2_send(&mut client, "GET", "/", &[], Vec::new()).await;
+            assert_eq!(answer.unwrap().status, 200);
+            assert_eq!(delivered(&f), [0.0, 1.0, 0.0, 0.0]);
+        } else {
+            let mut client = H1Client::connect(f.addr).await;
+            client.send(GET).await;
+            client.read().await.expect("an answer");
+            client
+                .send(b"GET /a HTTP/1.1\r\nHost: cart.shop.svc\r\nmimic-load-run: x\r\n\r\n")
+                .await;
+            let (head, _) = client.read().await.expect("an answer");
+            assert!(head.starts_with("HTTP/1.1 599"), "not refused");
+            assert_eq!(delivered(&f), [1.0, 0.0, 0.0, 0.0]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn prx_35_outbound_requests_do_not_count() {
     let _logs = capture_logs();
     let app = App::http1(0).await;
@@ -173,36 +247,56 @@ fn credentials(authority: &Authority, id: &str) -> Credentials {
     Credentials::accept(&key, &cert, &authority.pem, now.as_secs()).unwrap()
 }
 
-#[tokio::test]
-async fn prx_35_mutual_tls_of_the_mesh_has_its_own_series() {
-    let _logs = capture_logs();
-    let authority = Authority::new();
+/// An inbound sidecar with the mutual TLS of the mesh in front of `app`.
+async fn mesh_tls_fixture(authority: &Authority, app: SocketAddr) -> Fixture {
     let certificate = CertificateState::new(TlsMode::Permissive);
-    certificate.install_for_test(credentials(&authority, IDENTITY));
-    let app = App::http1(0).await;
-    let at = app.addr;
-    let f = fixture_configured(
+    certificate.install_for_test(credentials(authority, IDENTITY));
+    fixture_configured(
         Direction::Inbound,
-        move |_| Some(at),
+        move |_| Some(app),
         |shared| {
             shared
                 .with_mesh_certificate(certificate)
                 .with_mesh_tls(TlsMode::Permissive)
         },
     )
-    .await;
+    .await
+}
 
-    let caller = credentials(&authority, "spiffe://cluster.local/ns/shop/app/cart");
+/// A connection of a caller with a certificate of the mesh.
+async fn mesh_tls_connect(authority: &Authority, to: SocketAddr) -> TlsStream<TcpStream> {
+    let caller = credentials(authority, "spiffe://cluster.local/ns/shop/app/cart");
     let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
     let config = caller
         .caller(expected, Arc::new(DefaultTimeProvider))
         .unwrap();
-    let tcp = TcpStream::connect(f.addr).await.unwrap();
+    let tcp = TcpStream::connect(to).await.unwrap();
     let name = ServerName::try_from("mimic.invalid").unwrap();
-    let mut tls = TlsConnector::from(Arc::new(config))
+    TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn prx_35_mutual_tls_of_the_mesh_has_its_own_series() {
+    let _logs = capture_logs();
+    let authority = Authority::new();
+    let app = App::h2c(0).await;
+    let f = mesh_tls_fixture(&authority, app.addr).await;
+    let tls = mesh_tls_connect(&authority, f.addr).await;
+    let (mut sender, connection) =
+        http2::handshake::<_, _, Full<Bytes>>(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let answer = h2_send(&mut sender, "GET", "/", &[], Vec::new()).await;
+    assert_eq!(answer.unwrap().status, 200);
+    assert_eq!(delivered(&f), [0.0, 0.0, 0.0, 1.0]);
+
+    let app = App::http1(0).await;
+    let f = mesh_tls_fixture(&authority, app.addr).await;
+    let mut tls = mesh_tls_connect(&authority, f.addr).await;
     tls.write_all(GET).await.unwrap();
     let mut answer = [0u8; 12];
     tokio::time::timeout(Duration::from_secs(10), tls.read_exact(&mut answer))

@@ -378,8 +378,9 @@ async fn forward(
     spent += resumed.elapsed();
     let sent = async {
         sender.ready().await?;
-        // The app's connection takes the request: a connection that failed to open or that
-        // ended is not a delivery (spec §9).
+        // The open connection of the app takes the request: a connection that failed to open or
+        // that ended is not a delivery. A request that waits because the app limits its streams
+        // counts already: hyper does not tell when it leaves (spec §9).
         if state.ctx.direction == Direction::Inbound {
             state.ctx.proxy.delivered(true, state.ctx.mesh_tls).inc();
         }

@@ -172,7 +172,7 @@ impl ProxyMetrics {
         );
         registry.register(
             "inbound_delivered",
-            "Inbound HTTP requests whose head was written to the app",
+            "Inbound HTTP requests written to the connection of the app",
             self.delivered_family.clone(),
         );
         registry.register_with_unit(
