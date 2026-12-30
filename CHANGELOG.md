@@ -14,6 +14,10 @@ All notable changes to mimic are documented in this file. The format follows
   `cause`, `hint`, `cap_net_admin`, and sanitized `error` diagnostics without changing rules), pure classifiers in
   `mimic_core::redirect`, and `examples/docker-compose/preflight.sh` to validate Linux runtime, Compose v2,
   `CAP_NET_ADMIN`, and kernel `nf_tables` support before starting Compose containers.
+- **Per-stage discovery sample retention and truncation metrics (#987).** Sidecars now count `413`-stripped samples
+  per direction in `mimic_discovery_samples_total{direction,result="stripped"}`, and the controller store now exposes
+  `mimic_store_samples_total{direction,result}` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`,
+  `dropped_authority_limit`, `evicted`) backed by `Bounded.samples` in `mimic-core`.
 - **Time-bounded namespace discovery policy (`DSC-26`, #985).** Added support for `MimicWorkload` with
   `spec.deployment: "*"`, `spec.discovery.until` (UTC RFC 3339 deadline required for namespace-level `discovery`),
   and `spec.discovery.excludeDeployments`. `spec.mode: mock` is forbidden on `"*"`, concrete `MimicWorkload`s and
