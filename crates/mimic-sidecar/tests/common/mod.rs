@@ -343,14 +343,23 @@ pub async fn until(what: &str, mut cond: impl FnMut() -> bool) {
     panic!("never: {what}");
 }
 
+/// Resident set size of `pid` (`VmRSS`), in bytes.
+pub fn rss(pid: u32) -> u64 {
+    status_bytes(pid, "VmRSS:")
+}
+
 /// Peak resident set size of `pid` (`VmHWM`), in bytes.
 pub fn peak_rss(pid: u32) -> u64 {
+    status_bytes(pid, "VmHWM:")
+}
+
+fn status_bytes(pid: u32, field: &str) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let kb: u64 = status
         .lines()
-        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .find_map(|l| l.strip_prefix(field))
         .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
-        .expect("VmHWM");
+        .expect("a memory field of the status");
     kb * 1024
 }
 

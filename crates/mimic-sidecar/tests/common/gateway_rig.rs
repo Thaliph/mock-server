@@ -397,6 +397,18 @@ pub fn server_socket_queues_for(port: u16, peers: &[u16]) -> (u64, u64) {
     (snap.sum_tx, snap.sum_rx)
 }
 
+/// Returns `(sum_tx, sum_rx)` kernel queue bytes across the `ESTABLISHED` sockets that this host
+/// opened to `ports`.
+#[allow(dead_code)]
+pub fn client_socket_queues(ports: &[u16]) -> (u64, u64) {
+    tcp_sockets()
+        .iter()
+        .filter(|&&(_, r, state, _, _)| state == ESTABLISHED && ports.contains(&r))
+        .fold((0u64, 0u64), |(tx_sum, rx_sum), &(_, _, _, tx, rx)| {
+            (tx_sum + u64::from(tx), rx_sum + u64::from(rx))
+        })
+}
+
 /// Returns a map from client ephemeral port to `(tx_queue, rx_queue)` for all `ESTABLISHED`
 /// server sockets on `port`.
 pub fn server_queues_by_peer(port: u16) -> std::collections::HashMap<u16, (u32, u32)> {

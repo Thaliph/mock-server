@@ -511,7 +511,10 @@ async fn gw_56_edge_checks_h1_raw_and_h2_refuse_smuggling_and_never_reach_backen
     // HTTP/1 raw smuggling / malformed / ambiguous / oversized heads -> 400 invalid-request.
     let huge_val = "a".repeat(65 * 1024);
     let huge_head = format!("GET / HTTP/1.1\r\nHost: app.example\r\nX-Big: {huge_val}\r\n\r\n");
-    let h1_400: [&[u8]; 11] = [
+    let long_method = "M".repeat(65);
+    let long_line = format!("{long_method} / HTTP/1.1\r\nHost: app.example\r\n\r\n");
+    let h1_400: [&[u8]; 12] = [
+        long_line.as_bytes(),
         b"POST / HTTP/1.1\r\nHost: app.example\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
         b"POST / HTTP/1.1\r\nHost: app.example\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody",
         b"POST / HTTP/1.1\r\nHost: app.example\r\nTransfer-Encoding: gzip\r\n\r\n",
@@ -557,6 +560,11 @@ async fn gw_56_edge_checks_h1_raw_and_h2_refuse_smuggling_and_never_reach_backen
 
     // HTTP/2 bad paths / authorities / duplicate host -> 400 invalid-request.
     let h2_400 = [
+        Request::builder()
+            .method(long_method.as_str())
+            .uri("http://app.example/")
+            .body(())
+            .unwrap(),
         Request::builder()
             .method("GET")
             .uri("http://app.example/a/../b")

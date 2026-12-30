@@ -1,0 +1,13 @@
+# Never built. Its lockfile names the release of vendor/h2, so that `cargo deny` and Dependabot see
+# it: a path crate has no registry source (scripts/vendor-h2.py).
+[package]
+name = "h2-advisories"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+h2 = "=0.4.21"

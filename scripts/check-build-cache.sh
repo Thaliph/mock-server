@@ -20,7 +20,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 marker_line='const VERSION: \&str = concat!(env!("CARGO_PKG_VERSION"), "+MARK");'
 for tree in a b; do
   mkdir "$work/$tree"
-  tar -C "$root" -cf - .dockerignore Dockerfile Cargo.toml Cargo.lock rust-toolchain.toml crates |
+  tar -C "$root" -cf - .dockerignore Dockerfile Cargo.toml Cargo.lock rust-toolchain.toml crates vendor |
     tar -xf - -C "$work/$tree"
   sed -i "s|^const VERSION: &str = env!(\"CARGO_PKG_VERSION\");|${marker_line//MARK/$tree$nonce}|" \
     "$work/$tree/crates/mimic-trust/src/main.rs"
