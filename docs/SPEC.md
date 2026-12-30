@@ -919,6 +919,33 @@ Everything below except the capture tap, content decoding and the recorder threa
   (`content-type: application/grpc*`) are never templated, but they are redacted like any
   path (a client chooses its `content-type`). The result depends only on the set
   of paths seen, not on their order.
+- **Declared paths** (#986). `spec.discovery.paths` (§7) holds the paths that the user knows, for
+  example from the OpenAPI document of the application. They come before the rules of "Path
+  templating".
+  - *Entry.* `[<host>:<port>]/<segment>/…`, at most 256 bytes and 32 segments. A segment is
+    `{<name>}` (1 or more of `A-Za-z0-9_-`), which is a parameter, or a literal of `A-Za-z0-9._~+:=-`.
+    The last segment can be empty (a trailing slash). An entry with an authority (the form of §6.1)
+    applies to the outbound calls to this destination. An entry without one applies to the inbound
+    calls on each port. A literal or an authority that a redaction detector catches is not valid.
+    The name of a parameter has no effect: the template has the name of "Path templating".
+  - *Match.* The sidecar reads the segments of a path one after the other, and follows the declared
+    paths. A segment equal to a declared literal at this position is this literal, also when its
+    value is id-like. Else, when a declared path has a parameter at this position, the segment is
+    this parameter, unless the segment is empty: a path parameter is never empty, so `/products/` (the
+    list) stays apart from `/products/{sku}`. Else "Path templating" applies. So the first segments of a longer path also
+    follow the entries. A declared literal comes before a declared parameter.
+  - *Limit of literals.* A declared literal does not count for `MIMIC_DISCOVERY_MAX_LITERALS`, and
+    an absorbing node keeps it as a literal.
+  - *Merge.* The controller puts the reports together with the same entries. The result does not
+    depend on the order. A controller that does not know the entries yet (the time of its watch)
+    merges without them: a declared literal can then go into the parameter. A literal that a report holds at the place of a declared parameter goes
+    into the parameter: a pod that does not have the entry yet can send it. The reverse is not
+    possible: what a parameter holds has lost its value, and it stays in the parameter until it
+    expires or until a reset. After the removal of an entry, "Path templating" applies to the next
+    calls, and what is in a parameter stays there.
+  - *gRPC.* The path of a gRPC call is the name of its method and is never templated: the contract
+    (§6.5) needs no entry.
+  - *Not in this version.* mimic does not read an OpenAPI document to make the entries.
 - **Schemas** (JSON Schema 2020-12 subset, the dialect of OpenAPI 3.1): `type` (set, with
   `null`; `integer` when every number seen is integral), `format` when every string value has
   it (`uuid`, `date-time`, `date`, `email`, `uri`, `ipv4`, `ipv6`), `properties`, `required`
@@ -1115,7 +1142,7 @@ Everything below except the capture tap, content decoding and the recorder threa
   later exchange absorbs was logged before the absorption,
   INFO `template absorbed` (`direction`, `port`, `method`, `template` = the new template of
   the exchange, `old` = the replaced `<METHOD> <template>` entries, comma-separated, the first
-  16, and `old_count`) when a node absorbs, WARN `endpoint limit reached` once, WARN `sample budget full` once when the budget
+  16, `old_count`, and since #986 `max_literals`, the limit that applies) when a node absorbs, WARN `endpoint limit reached` once, WARN `sample budget full` once when the budget
   becomes full, again only after the samples fell below 7/8 of the budget and it filled anew;
   ERROR `recorder panic` (counted `panic`) when the recorder fails on an exchange, which is
   skipped. Templates are redacted; no line holds a header value, query, body or
@@ -1529,6 +1556,13 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   webhook gives a pod the first 1024 in sorted order and writes one WARN `discovery redact
   truncated` (`namespace`, `deployment`, `entries`, `kept`) for each admission that cuts the list.
   The controller redacts each push again with the full union before it stores it, §7.3),
+  `spec.discovery.paths` (#986, §6 "Declared paths": at most 64 entries. The union over the
+  `MimicWorkload`s of a deployment, sorted and deduplicated, applies up to its first 64 entries. The
+  controller leaves out an entry that is not valid. It writes one WARN `discovery path refused`
+  (`namespace`, `name`, `refused`) for each change of a list. It writes one WARN `discovery paths
+  truncated` (`namespace`, `deployment`, `entries`, `kept`) for each admission that cuts the union, and one for each
+  streak of egress pulls of external sidecars. In an item for `*` (§7, #985), the list has no effect. The webhook gives the union to pods created
+  afterwards in `MIMIC_DISCOVERY_PATHS`),
   from F10 `spec.mock.latencyFactor` (number, 0–100, default 1, §8; the controller rounds it
   to the nearest hundredth, halves up) and
   `spec.mock.passthrough` (at most 256 entries of the `spec.tls.exclude` grammar, §8),
@@ -2281,7 +2315,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     it drops by age and writes. A sample that an older rule let through, and that a newer rule
     or a new `spec.discovery.redact` name now redacts, is therefore redacted by the next
     applied push, also when the deployment is in mock. The controller does it once for each
-    deployment and each set of rules (the names and the mimic version), and stores a
+    deployment and each set of rules (the names, the declared paths and the mimic version), and stores a
     deterministic SHA-256 digest of those rules (`redaction_digest`) in `:meta`: a write runs
     re-redaction whenever `:meta` `redaction_digest` is absent or differs from the replica's
     rule digest, so a new name, a new release or a stale replica never leaves stored values
@@ -2663,7 +2697,16 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     ones, ordered by authority, template, method, with `"direction": "outbound"`, `authority`
     instead of `port` and no `hosts`); `latency_ms` values are the §7.6 quantiles,
     `last_seen` is `YYYY-MM-DD` or absent, `document` is the id of the §7.6 document that holds
-    the endpoint;
+    the endpoint. (#986) `parameters` tells, for each parameter of the template in order, why it is
+    one: `declared` (§6 "Declared paths"), `limit` (more literals than the limit) or `value`
+    (id-like values, or an entry that was removed). It is absent without a parameter. Beside `endpoints`, `merges` is
+    `[{"direction", "port" or "authority", "template", "literals", "limit", "merged"}]`, one entry
+    for each place where literals became one parameter (`merged` `true`) or can soon do so
+    (`false`: at least three quarters of `limit`). `template` is the path after the merge,
+    `literals` is the number of literals there now that are not declared, and `limit` is
+    `MIMIC_STORE_MAX_LITERALS`. A place with a declared parameter or with no endpoint below it is not
+    in the list. The list has at most 64 entries, and `merges_truncated` is `true` when there are more. The page of
+    the deployment shows this list when it is not empty;
   - `GET /v1/workloads/<ns>/<dep>/missing` (#1027) → `{"calls": [{"authority", "count", "last_seen", "method", "pods",
     "reason", "template"}], "truncated"}`: the union of the lists of the pods (`:missing`, §7.3). Calls with the same authority, template, method and
     reason are one entry: `count` is the sum, `last_seen` (RFC 3339) is the latest time, and `pods` is the number of pods. The
@@ -3257,7 +3300,7 @@ held, measured and summarised, never used to answer a request.
     sidecar persists the deadline in its state file and switches `discovery` to `none`
     (`source: expiry`) as soon as `now >= until`, even if the controller is disconnected.
   - (#887) every `200` and `304` of the VM listener (§7.11) and of the local listener (§7.12) also
-    carries the *workload lists*. These are the three lists that the webhook gives to a pod in
+    carries the *workload lists*. These are the lists that the webhook gives to a pod in
     variables:
 
     | Header | Value: the sorted union over the `MimicWorkload`s of the deployment | Most entries |
@@ -3265,10 +3308,12 @@ held, measured and summarised, never used to answer a request.
     | `Mimic-Mock-Passthrough` | `spec.mock.passthrough` | 256 |
     | `Mimic-Tls-Exclude` | `spec.tls.exclude` | 256 |
     | `Mimic-Discovery-Redact` | `spec.discovery.redact`, in lower case | 64 |
+    | `Mimic-Discovery-Paths` (#986) | `spec.discovery.paths`: the entries that apply (§7) | 64 |
 
     The entries are separated by `,`. An empty list is an empty value. An entry has at most 253
-    bytes (64 for a name of `spec.discovery.redact`). Thus the three values together have at most
-    134 205 bytes. If a union has more entries than the table permits, the controller refuses
+    bytes (64 for a name of `spec.discovery.redact`, 256 for a path). Thus the four values together
+    have at most 150 652 bytes. The controller cuts `Mimic-Discovery-Paths` to its first 64 entries, as for a
+    pod (§7). For the three other lists: if a union has more entries than the table permits, the controller refuses
     this list. It does not cut the list. The answer does not carry the header of the list, and
     the pull does not fail. The controller writes one WARN `workload list refused` (`namespace`,
     `deployment`, `header`, `entries`, `max`) per streak. The lists are not part of the `ETag`
@@ -5937,6 +5982,12 @@ Terms of this section:
   - *Redaction.* The controller redacts each push again with the names of the `MimicWorkload`s
     before it stores it (§7.3). Thus a name that the user adds later also applies to the exchanges
     that the sidecar recorded before.
+  - *Declared paths* (#986). `spec.discovery.paths` is the fourth list, with the variable
+    `MIMIC_DISCOVERY_PATHS`. Until an answer carries `Mimic-Discovery-Paths`, only the variable
+    applies, and the sidecar records. A union of more than 64 entries is cut (§7), not refused. A controller older
+    than #986 sends no such header. The store (§7.3) knows the entries of `spec.discovery.paths` only:
+    a declared literal that is only in the variable can go into the parameter there, when its place passes the limit.
+    With no such header, the sidecar writes the WARN `workload list missing` once.
 - **Root.** The external sidecar gets its root before it is ready:
   1. If `MIMIC_TRUST_DIR/state/root.pem` holds a certificate, the sidecar uses it.
   2. Else the sidecar asks for an intermediate for at most 10 s. It writes the `root` of the
@@ -6325,12 +6376,14 @@ holder that restarts. The other containers do not move to it.
   - `metadata.name`: a DNS-1123 subdomain of at most 253 characters, unique in the file;
   - `spec`: valid for the schema of the `MimicWorkload` CRD of the chart (§7). The controller
     checks the types, the enumerations, the patterns and the ranges of the schema. A key that
-    the schema does not have is not valid;
+    the schema does not have is not valid. (#986) An entry of `spec.discovery.paths` that a redaction
+    detector catches is also not valid, although the pattern of the schema permits it. The same is
+    true for more than 32 segments and for an authority that is not in the form of §6.1 (for example the port `080`);
   - no `spec.vm`;
   - no other key than `apiVersion`, `kind`, `metadata`, `spec` and `status`. For another key,
     `field` is that key. Thus a `mode` beside `spec` is an error.
 - The controller ignores `metadata.namespace`, the other keys of `metadata`, and `status`.
-- `spec.tls.exclude`, `spec.mock.passthrough` and `spec.discovery.redact` of an item go to the
+- `spec.tls.exclude`, `spec.mock.passthrough`, `spec.discovery.redact` and `spec.discovery.paths` of an item go to the
   sidecar with the egress pull ("Workload lists" below).
 - If one object of the file holds a key two times, the last value counts. The controller does not
   check the values before it.
@@ -6422,8 +6475,8 @@ The controller and the sidecars mount `shared`.
 - **Status.** The status pass runs as in §7.4. It acts as if each workload has `spec.vm` and no
   Deployment (§7.11). It keeps the status in memory. `GET /v1/resources` (§7.5) and the
   Workloads tab show each item of the file with its status.
-- **Workload lists** (#887). `spec.mock.passthrough`, `spec.tls.exclude` and
-  `spec.discovery.redact` of an item go to the sidecar with the egress pull, as in §7.11. The
+- **Workload lists** (#887). `spec.mock.passthrough`, `spec.tls.exclude`, `spec.discovery.redact` and
+  `spec.discovery.paths` of an item go to the sidecar with the egress pull, as in §7.11. The
   sidecar follows a change of the file with no restart.
 
 **UI.**
@@ -9087,6 +9140,7 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_DISCOVERY_QUEUE` | `1024` | Exchange records waiting for the recorder (1–65536). Not set by the webhook. |
 | `MIMIC_DISCOVERY_PUSH_INTERVAL` | `30s` | Period of the discovery push (§6, §7.2), 1s–1h. Not set by the webhook. |
 | `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Extra names redacted by name (§6), comma-separated, at most 1024 (#890; 64 before), each 1–64 characters of `a-z0-9-_` (compared like the built-in names); the webhook sets the sorted, deduplicated union, lower-cased, of `spec.discovery.redact` of every `MimicWorkload` naming the deployment. In the role `external`, the sidecar adds the list of the egress pull (§7.11, #887). |
+| `MIMIC_DISCOVERY_PATHS` | empty | (#986) Declared paths (§6), comma-separated, at most 64; an entry that is not valid exits 2. The webhook sets the entries of `spec.discovery.paths` that apply to the deployment (§7). In the role `external`, the sidecar adds the list of the egress pull (§7.11). |
 | `MIMIC_EGRESS_PULL_INTERVAL` | `60s` | (F9) Period of the egress pull (§7.7), 1s–1h. Not set by the webhook. |
 | `MIMIC_EGRESS_MAX_BYTES` | `4Mi` | (F9) Largest egress set read from the controller (§7.7; `<n>`, `<n>Ki`, `<n>Mi`, `<n>Gi`; 64Ki–1Gi). Not set by the webhook. Sized so that the pull peak and the discovery worst case fit the 128 Mi sidecar limit (PUL-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. The webhook sets the `32Mi` `sizeLimit` of the `mimic-trust` volume. A cap of `16Mi` or more can fill it, and the kubelet then evicts the pod (§11.1, #612). |
 | `MIMIC_MODE` | `discovery` | (F10) Mode until the first pull answer (§3, §8): `none` (M0), `discovery` or `mock`. The role `external` has no default: without the variable and a saved mode, it is not ready and makes no real call until the first answer (§7.11, #900). The webhook always sets it to the effective mode at admission (§7), `none` for a deployment without a `MimicWorkload`; the sidecar's own default when it is unset stays `discovery`. |
@@ -9724,6 +9778,8 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   - A name added to the `spec.discovery.redact` of the target after an import never reaches the
     imported asset, as for a pin. To apply it, reset the data of the deployment (wiki
     `Operations.md` "Reset") and import a new file.
+  - (#986) A declared path (§6) is public in the cluster: each account that reads the `MimicWorkload` or the pod sees it.
+    Do not put a value of a customer in a literal. Redaction refuses only the values that a detector catches.
   - The `source` of an asset file is a claim. The importing controller checks its form only. A
     file can name an environment that did not make it. The `asset` digest proves the content,
     not the origin.
@@ -11322,7 +11378,7 @@ with a fake original destination (as in F2) and read `GET /discovery` from loopb
 | DSC-15 | **I.** No leak end to end: canaries sent as `Authorization`, `Cookie`, `X-Api-Key`, a query `token=`, a JWT path segment, a card number and `password` in JSON request and response bodies, and in a `x-custom` header value with a `ghp_` prefix, appear neither in `/discovery`, nor on stdout (access lines included: the path shows `mimic-jwt`), nor in `/metrics`; bytes reach the app and the client unchanged. |
 | DSC-16 | **I.** Discovery never slows or alters traffic: with `MIMIC_DISCOVERY_QUEUE=1` and `MIMIC_DISCOVERY_CAPTURE_BUDGET=1Mi`, 2000 concurrent requests with 200 KiB bodies are all answered with the bytes the app sent; `mimic_discovery_exchanges_total` sums to the number of exchanges, with `dropped` > 0, and bodies skipped for budget are counted `budget`. |
 | DSC-17 | **I.** Memory: 256 endpoints each receiving 30 distinct 256 KiB JSON exchanges leave the sidecar RSS under 128 MiB with `mimic_discovery_sample_bytes` ≤ `MIMIC_DISCOVERY_SAMPLE_BUDGET`; a 257th endpoint is `endpoint_limit`, with one WARN `endpoint limit reached`. |
-| DSC-18 | **I.** Logs (`target` = `discovery`): one INFO `endpoint discovered` per new endpoint with `direction`, `port`, `method`, `template`, and one when a node is absorbed (`template absorbed`, old and new templates); one WARN `sample budget full` when the budget becomes full (not repeated while it stays full); a recorder panic is logged and counted `panic`, later exchanges are still recorded; no line holds a header value, query, body or sample. `mimic_discovery_endpoints` and `mimic_discovery_redactions_total{location,rule}` match the traffic sent. |
+| DSC-18 | **I.** Logs (`target` = `discovery`): one INFO `endpoint discovered` per new endpoint with `direction`, `port`, `method`, `template`, and one when a node is absorbed (`template absorbed`, old and new templates, and `max_literals`, #986); one WARN `sample budget full` when the budget becomes full (not repeated while it stays full); a recorder panic is logged and counted `panic`, later exchanges are still recorded; no line holds a header value, query, body or sample. `mimic_discovery_endpoints` and `mimic_discovery_redactions_total{location,rule}` match the traffic sent. |
 | DSC-19 | **I.** An invalid `MIMIC_DISCOVERY_*` value (out of range, bad size suffix, a 1025th or invalid redact name) exits 2 before listening (FND-01). |
 | DSC-20 | **U.** The injection patch sets `MIMIC_DISCOVERY_REDACT_NAMES` to the sorted, deduplicated union of `spec.discovery.redact` of every `MimicWorkload` naming the deployment, absent when there is none, entries lower-cased. **E.** The CRD accepts `spec.discovery.redact: [x-tenant-key, Pin]` and rejects an entry with `/`, an empty one and 65 entries. |
 | DSC-21 | **U.** The access-log path function applies the value detectors of DSC-06 segment by segment and leaves other segments unchanged. **I.** An inbound and an intercepted outbound request to `/reset/<JWT>` write access lines with `path` `/reset/mimic-jwt`. |
@@ -13286,7 +13342,7 @@ Test names start with the criterion ID (`vm_01_…`).
 | VM-18 | **E** (kind, `scripts/e2e.sh` section `vm_18`, in the pull request of step 3, its own namespace cleaned by a trap). The test creates the service account `vm-app`, the Secret `vm-1-token`, and a pod `p` of that service account. It makes three tokens with `kubectl create token vm-app --audience mimic.platform.io`: one with `--bound-object-kind Secret --bound-object-name vm-1-token`, one with `--bound-object-kind Pod --bound-object-name p`, and one with no bound object. It decodes the payload (the second part of the JWT, base64url) of each token, and reads it with `jq`. <ul><li>For the Secret-bound token, `."kubernetes.io".secret.name` is `vm-1-token`. The payload has no top-level key `kubernetes.io.secret.name`. This is the shape of the fake payload of VM-04.</li><li>For the pod-bound token and the unbound token, `."kubernetes.io".secret` is absent. So the rule of §7.11 step 4 gives `403` to both.</li><li>No token, and no payload, is in the output of the test.</li></ul> |
 | VM-19 | **I** (sidecar binary in the role `external`; the test opens the sockets and passes them as the descriptors 3 and up, #867). <ul><li>With correct `LISTEN_PID`, `LISTEN_FDS` and `LISTEN_FDNAMES`, the sidecar serves on these sockets. A connection that the test made before the start waits, and the sidecar handles it after its start.</li><li>Before the start, five clients send a `POST` and close, and one client sends a `POST` and waits. The destination gets only the request of the client that waits, and this client gets the answer. After the start, a client that sends a `POST` and closes its sending side gets its answer.</li><li>After `SIGTERM`, a new connection to a socket is not refused. A second process that gets the same sockets handles it.</li><li>Each of these exits `2` before a listener serves, and the message names the variable: another or an absent `LISTEN_PID`; a `LISTEN_FDS` that is `0`, not a number, more than 16, or not the number of the names; an absent `LISTEN_FDNAMES` or another name; a descriptor that is a file, a UDP socket or a TCP socket that does not listen; a socket on an address that is not configured; one socket two times; a configured address with no socket.</li><li>Without `LISTEN_FDS`, the sidecar binds its listeners itself. In the role `sidecar`, it ignores the three variables.</li></ul> |
 | VM-20 | **E** (`scripts/e2e-vm-boot.sh`, the release archive in a booted VM, #860, #867). <ul><li>The two services start with the sandbox of §7.11, and each setting has its effect.</li><li>After a reboot, the journal has no ordering cycle. The app starts after the redirection and the sidecar.</li><li>In a boot, a system service and a user unit of another UID try to bind 15001 and 15006 until they succeed. Neither gets a port, and the first call of the app is captured.</li><li>While the sidecar is stopped, while it fails at each start, and while the redirection fails, another UID cannot bind the ports, also when a connection waits.</li><li>With the sidecar stopped, a call of the app in `mock` gets `599`: it waits, and it is not refused. With a sidecar that fails at each start, the call ends at the timeout of the client. The destination gets no request. After the correction, calls are answered again.</li><li>(#900) The sidecar has no saved mode, and the controller refuses it. The app does not start before the start timeout of the sidecar. After it, the app runs and its HTTP call gets `599`. The destination gets no request. When the controller answers, the sidecar is ready.</li><li>The command blocks of `VM.md` "Install", "Upgrade" and "Stop the capture" work as written.</li><li>During the block "Stop the capture", the app makes calls without a pause, and another UID tries to bind the ports. It gets them after the block, and it gets no request of the app.</li></ul> |
-| VM-21 | **I** (#887; the VM listener with real Valkey; the sidecar in process, with a fake sidecar API over TLS). <ul><li>A `MimicWorkload` has `spec.mock.passthrough`, `spec.tls.exclude` and `spec.discovery.redact`. A pull on the VM listener carries the three headers of §7.7. A pull on the in-cluster listener carries none of them.</li><li>With a union of 257 entries of `spec.mock.passthrough`, the pull answers `200` without `Mimic-Mock-Passthrough` and with the two other headers. Two pulls write one WARN `workload list refused`. When the union has 256 entries again, the header is back.</li><li>The sidecar starts in `mock` with no variable. A request for `users.test` gets `599`, and its destination accepts no connection. After an answer with `Mimic-Mock-Passthrough: users.test`, the next request reaches the destination. After an answer with an empty value, the next one gets `599`.</li><li>After an answer with `Mimic-Tls-Exclude: users.test`, a TLS connection to `users.test` in `discovery` is passed through with `interception: excluded`.</li><li>After an answer with `Mimic-Discovery-Redact: badge`, the report of the sidecar does not hold the value of the next query field `badge`.</li><li>An entry of the variable applies with each value of the header.</li><li>An absent header and an invalid value change nothing. The invalid value gives one WARN `workload list invalid` for two answers.</li><li>Three lists of the maximum size arrive complete in one answer.</li><li>An answer `403`, `404` or `503` with `Mimic-Mock-Passthrough: users.test` changes nothing: the request gets `599`.</li><li>In the role `external`, in `discovery`, with a usable intermediate, the answers carry no list. The sidecar passes TLS through with `no_ca`, records no exchange, and writes one WARN `workload list missing` for each header. After an answer with `Mimic-Tls-Exclude` and `Mimic-Discovery-Redact`, it intercepts TLS and records.</li></ul> |
+| VM-21 | **I** (#887; the VM listener with real Valkey; the sidecar in process, with a fake sidecar API over TLS). <ul><li>A `MimicWorkload` has `spec.mock.passthrough`, `spec.tls.exclude`, `spec.discovery.redact` and `spec.discovery.paths`. A pull on the VM listener carries the four headers of §7.7. A pull on the in-cluster listener carries none of them.</li><li>With a union of 257 entries of `spec.mock.passthrough`, the pull answers `200` without `Mimic-Mock-Passthrough` and with the other headers. Two pulls write one WARN `workload list refused`. When the union has 256 entries again, the header is back.</li><li>The sidecar starts in `mock` with no variable. A request for `users.test` gets `599`, and its destination accepts no connection. After an answer with `Mimic-Mock-Passthrough: users.test`, the next request reaches the destination. After an answer with an empty value, the next one gets `599`.</li><li>After an answer with `Mimic-Tls-Exclude: users.test`, a TLS connection to `users.test` in `discovery` is passed through with `interception: excluded`.</li><li>After an answer with `Mimic-Discovery-Redact: badge`, the report of the sidecar does not hold the value of the next query field `badge`.</li><li>An entry of the variable applies with each value of the header.</li><li>An absent header and an invalid value change nothing. The invalid value gives one WARN `workload list invalid` for two answers.</li><li>The four lists of the maximum size arrive complete in one answer.</li><li>An answer `403`, `404` or `503` with `Mimic-Mock-Passthrough: users.test` changes nothing: the request gets `599`.</li><li>In the role `external`, in `discovery`, with a usable intermediate, the answers carry no list. The sidecar passes TLS through with `no_ca`, records no exchange, and writes one WARN `workload list missing` for each header. After an answer with `Mimic-Tls-Exclude` and `Mimic-Discovery-Redact`, it intercepts TLS and records.</li></ul> |
 | VM-22 | **I** (#900; sidecar binary in the role `external`, a fake controller, a temporary `MIMIC_TRUST_DIR` with a root and no saved mode). <ul><li>While the fake controller refuses each pull with no mode header, `/readyz` answers `503`, `/healthz` answers `200`, and the socket of `NOTIFY_SOCKET` gets nothing. INFO `mode changed` has `mode` `mock`, `tcp` `refuse` and `source` `start`. No state file exists.</li><li>When the controller answers `discovery`, `/readyz` answers `200` and the socket gets `READY=1` once. The state file holds `discovery`. The same is true of a refusal `503` that carries `Mimic-Mode: mock`: the file holds `mock`, and the policy is `relay`.</li><li>After a restart with the fake controller down, `/readyz` answers `200` from the saved mode. With `MIMIC_MODE` set, no saved mode and the fake controller down, `/readyz` also answers `200`.</li><li>`SIGTERM` before the first answer sends `STOPPING=1`, and `READY=1` is never sent.</li></ul> **I** (the library of the sidecar, a listener of the test, a fake destination that counts its connections). The mode is not known. <ul><li>An HTTP request that the restored snapshot holds gets `599` with `x-mimic-miss`, and `mimic_mock_miss_total{reason="mode_unknown"}` increases. Opaque TCP and TLS are closed. The destination gets no connection.</li><li>A destination of `MIMIC_MOCK_PASSTHROUGH` gets its call.</li><li>After an answer `mock`, the same request gets its recorded answer. After an answer `discovery`, the destination gets the call.</li></ul> The role `sidecar` with no `MIMIC_MODE` stays in `discovery`, and is ready at once. |
 
 ### 12.51 M6 — Gateway HTTPS listeners (#458)
@@ -13489,7 +13545,7 @@ recommended option, by the delegation of the maintainer. The maintainer can chan
 | DCP-20 | **D** (review) and **E**. The suite runs the commands of the example of the page, as the page has them: the start, the calls, the list of the endpoints, the change to `mock`, the stop of the real services, the return to `discovery`, the start without mimic and the removal. With `users` and `provider` stopped, `front` answers `200` from the mock. The bodies of the mock are those of the real services, as JSON values. The example has a file `.env` with `COMPOSE_FILE`: `docker compose up -d --wait` in a shell with no variable does not replace `front`, and no real service gets a call. The check of the page shows `front mock True`, and that `front` has the network of the holder. `docs/wiki/Docker-Compose.md` gives, in this order: the requirements (Docker Engine or Podman on Linux, and the versions of the runtimes and of Docker Compose that CI tested); the pin of the mimic images by digest and the check of their signature; the setup of Docker Compose on the API socket of rootless Podman; the limits of Podman (rootless only, version 6 or later, no `podman-compose`); the `:z` option of a bind mount on a host with SELinux; the warnings of the §11.1 items of #585, before the first command; the changes to the developer's compose file, with each move of `ports`, `expose`, networks, `dns`, `extra_hosts`, `hostname`, `links` and `mac_address` to the holder; the restart behaviour of F-14 and F-15, with the recovery `docker compose restart`; the workloads file; the mode change; the import of a mock asset of a cluster; a private upstream CA; the escape (start without the override file); and the limits of §7.12 "Out of scope". `CHANGELOG.md` names the feature. |
 | DCP-21 | **E** (databases, WebSocket and an existing project). A process in the network namespace of `front` is the client. The database is PostgreSQL. A small server speaks first, as MySQL does. <ul><li>**`mock` with the default `spec.mock.tcp`:** PostgreSQL answers, also through a pool of 10 connections, and the server that speaks first answers. The access log of the sidecar has the address of the database. The HTTP calls of `front` are mocked. A WebSocket gets `599`. A server with TLS from the first byte, that is not HTTP, is closed.</li><li>**`spec.mock.tcp: refuse`:** PostgreSQL does not answer. With its IP address, and the hosts of the WebSocket and of the TLS server, in `MIMIC_MOCK_PASSTHROUGH` of the sidecar, all three work. The server that speaks first is not in the list, and stays closed.</li><li>**`none` and `discovery`:** all of them work, and a WebSocket to `front`.</li><li>**Idle:** in `discovery`, one connection of each kind has no byte for 60 s (20 s in the job of Podman). Then it works again.</li><li>**An existing project** has an API, with different ports on the machine and in the container, and a database with a volume. The commands of the wiki page add mimic to the API. The sidecar records the API. An item with a wrong name, in `mock`: `up --wait` exits 0, the check of the page does not show `api mock True`, and the log of the sidecar has `egress pull failed` with `403`. With the correct name, the check shows it. The commands of the page remove mimic. No container and no volume of mimic is left, and the volume of the database keeps its data.</li></ul> |
 | DCP-22 | **E** (#896, first start in `mock`). The volumes are empty, the workloads file has `front` in `mock`, and Valkey answers only 20 s after its start. `docker compose up -d` exits 0. From its first call, `front` gets `599` with `x-mimic-miss`. `users` and `provider` get no request. (#900) Then the volumes are empty again, and no item of the workloads file has the name of `front`. `docker compose up -d --wait` fails, `front` does not run, and `users` and `provider` get no request. With the correct name, `docker compose down` and then `docker compose up -d --wait` start the project. |
-| DCP-23 | **I** (#887; the local listener with real Valkey). <ul><li>For an item without the three keys, a pull carries the three headers of §7.7, each with an empty value. After the item gets the keys, the next pull carries them.</li><li>A sidecar without the names pushes a report whose request header `x-badge` holds a value, and the item has `spec.discovery.redact: [X-Badge]`. The stored report holds the exchange and does not hold the value.</li></ul> **E** (after the part `refuse` of DCP-21, with no variable on the sidecar). The IP address of PostgreSQL and the host of the WebSocket are in `spec.mock.passthrough` of the workloads file. Within 30 s and with no restart, both work. Without the key, PostgreSQL does not answer again. |
+| DCP-23 | **I** (#887; the local listener with real Valkey). <ul><li>For an item without the four keys, a pull carries the four headers of §7.7, each with an empty value. After the item gets the keys, the next pull carries them.</li><li>A sidecar without the names pushes a report whose request header `x-badge` holds a value, and the item has `spec.discovery.redact: [X-Badge]`. The stored report holds the exchange and does not hold the value.</li></ul> **E** (after the part `refuse` of DCP-21, with no variable on the sidecar). The IP address of PostgreSQL and the host of the WebSocket are in `spec.mock.passthrough` of the workloads file. Within 30 s and with no restart, both work. Without the key, PostgreSQL does not answer again. |
 | DCP-24 | **I** (#891; the local listener with real Valkey). The workload of a request is valid, and no item of the workloads file has it as `spec.deployment`. <ul><li>The controller writes one WARN `sidecar workload is in no item of the workloads file` with `workload`, `items` (the first 10 `spec.deployment` of the file, in name order) and `total` (their number). The answer stays `403`.</li><li>A second request with the same name writes no WARN. After a request with this name is accepted, the next refusal writes one WARN again.</li><li>The controller holds at most 64 such names. A name over this limit writes no WARN.</li></ul> |
 | DCP-25 | **E** (#1026, monitoring). The suite adds `compose.mimic-monitoring.yaml` to the example with the command of the wiki page. <ul><li>In Prometheus, `up` is `1` for the sidecar of `front` and for the controller, and there is no other target. The series of the sidecar has `deployment="front"` and `namespace="local"`.</li><li>The home page of Grafana is the dashboard "Mimic / Docker Compose". Grafana has the dashboard `mimic-compose` and the four dashboards of §7.12 "Monitoring", and no other.</li><li>After one call in `mock` that is not in the recording, the panels "Not recorded", "Failed calls", "Errors of each dependency" and "Answers of the mock" show it. When its counter is older than the range, "Not recorded" and "Failed calls" show a second call. The command of the wiki page gives its path. After calls in the two modes, each query of `mimic-compose` has a result.</li><li>The endpoints of `front` have no port `15100` and no template `/metrics`. The access log of the sidecar has no read of `/metrics`.</li><li>The published ports are `8000`, `8080` and `3000`, on `127.0.0.1`. The namespace of `front` reaches Prometheus and does not reach Grafana.</li><li>A person with no account cannot write a dashboard. `admin` with the password `admin` is refused. A request with `Host: evil.example` gets `301`.</li><li>The two containers have the limits of §7.12 "Monitoring".</li><li>After a stop of the sidecar, `up` of `front` is `0`.</li></ul> **C** (`scripts/check-pins.sh`). The two images are those of the chart. **C** (`scripts/check-dashboards.py`). Each metric and label of `mimic-compose` is in §9. |
 | DCP-26 | **E** (#1026, monitoring of an existing project). In the project of DCP-21, the suite runs the commands of the wiki page that add the monitoring to the service `api`. Prometheus reads the sidecar of `api`, and Grafana has the five dashboards. After the commands that remove the monitoring, `api` answers. No container, volume or file of the monitoring is left. |
@@ -13872,6 +13928,20 @@ The spec text is §7.2, §7.3, §7.5 and §8 "Missing calls". Levels are as in �
 | MIS-08 | **I** (controller read API, test Valkey). `GET /v1/workloads/<ns>/<dep>/missing` gives the union of the pods of MIS-03 in the form of §7.5, and an empty list for a deployment without a list. A field that does not parse does not hide the others. A name that is not DNS-1123 gets `400`, and `POST` gets `405`. |
 | MIS-09 | **I** (`mimic.js` read as text, UI-09 rules) and **D** (a browser, before a change of the page). The page of a deployment reads the `missing` route. When the list has a call, the page shows the block "Calls without a recording" after the summary, with one row for each call and a text for each reason. When the list is empty, the page has no such block. A deployment without a recording shows "No data" and then the block. |
 | MIS-10 | **C.** The fuzz target `mock` (MCK-20) feeds arbitrary bytes to the check of a body, and an arbitrary call to the list of a sidecar. There is no panic. The controller accepts each list of a sidecar and does not change it. A list that the controller accepted passes the check again with no change, is 32 KiB at most, and has no secret in a path or a method. |
+
+### 12.65 PTH — Declared paths (#986)
+
+| ID | Criterion |
+|---|---|
+| PTH-01 | **U.** The grammar of an entry (§6 "Declared paths"). `/products/{sku}`, `/products/product-search-1`, a trailing slash, `users.shop.svc:8080/users/{id}` and an IPv6 authority are valid. These are not valid: an empty text, `/`, no first slash, an authority without a port or in upper case, a port only, an empty segment in the middle, `{}`, text around `{…}`, `?`, `%`, `,`, `@`, a segment that a redaction detector catches, 257 bytes, 33 segments. A list of 65 entries or with one entry that is not valid is refused, and the message gives the number of the entry, not its text. |
+| PTH-02 | **U.** Priority. `/products/` stays apart from `/products/{sku}`, and `/django/` from `/django/{id}/`, also in a report that is stored already. With `/products/{sku}` and `/products/product-search-1`, the calls `/products/ab`, `/products/cd` and `/products/product-search-1` give two endpoints, and `/products/ab/reviews` is below the parameter. Without the entries they are two literals and one parameter. Another place keeps the rules of "Path templating". The second call to an endpoint is not a new endpoint. An entry with an authority applies to this authority only, and an inbound entry does not apply to outbound calls. |
+| PTH-03 | **U.** Literals and order. Under a limit of 2, two declared literals and two others do not merge. After a third other literal, the others are one parameter and the declared ones stay, also after the JSON, the split, the join and the redaction of the report without the entries. `proptest`, 5000 cases: with a random set of entries, the report does not depend on the order of the calls nor on the order of the merges, the merge that reads JSON gives the same report, and a second application of the entries changes nothing. |
+| PTH-04 | **U.** Entries that come later. The literals that a report holds at the place of a declared parameter go into the parameter, at each depth. No count is lost. |
+| PTH-05 | **U.** Causes and preview. The cause of each parameter is `declared`, `limit` or `value`. A place that merged before its declaration has `declared`. With a limit of 4, a place with three literals that are not declared is in the list with `merged` `false`, and with `merged` `true` after the fifth. A place with a declared parameter is not in the list. A report with 500 places that merged and have no endpoint gives none of them. A report with more than 64 places gives 64 and says that there are more. |
+| PTH-06 | **I.** Delivery. The union of the valid entries is sorted, without duplicates, and cut to 64. The webhook sets `MIMIC_DISCOVERY_PATHS`, absent without an entry. A list that is not valid makes the sidecar exit 2 before it listens, and the message does not hold the entry. A pull of an external sidecar carries `Mimic-Discovery-Paths`, and the in-cluster listener does not send it. A union of 66 entries in two `MimicWorkload`s gives the first 64, with one WARN for two pulls. An entry of the variable applies with each value of the header. The external sidecar applies it with no restart: the next call goes to the declared parameter, with the literal that was there before. A value that is not valid keeps the list held, with one WARN. |
+| PTH-07 | **I** (controller, real Valkey). A stored report has two literals. After the `MimicWorkload` gets the entry, the next push puts them in the parameter, once for each set of entries. A push of a pod without the entry gives no new literal there. A declared literal stays when its place passes the limit, also at the pushes after. |
+| PTH-08 | **I** (controller, real Valkey) and **E** (`scripts/e2e.sh`, the CRD). `GET /v1/workloads/<ns>/<dep>/endpoints` gives `parameters`, `merges` and `merges_truncated` as §7.5 says. The CRD takes `spec.discovery.paths`, and refuses an entry without a first slash, an entry with `?`, and 65 entries. |
+| PTH-09 | **C.** The CTL-22 fuzz target also applies declared paths, some of them from the input, to each merge result: no panic, the report passes the structural check, a second application changes nothing, and the list of places has at most 64 entries. The DCP-04 target has `spec.discovery.paths` in its valid file. Same CI schedule as DSC-23. |
 
 ## 13. Test strategy
 

@@ -575,6 +575,59 @@ async fn mrt_05_a_new_redact_name_applies_to_the_stored_samples_at_the_next_push
 }
 
 #[tokio::test]
+async fn pth_07_declared_paths_apply_to_the_stored_report_at_the_next_push() {
+    let s = setup(Options::default());
+    let store = &s.api.store;
+    let push = async |sequence, paths: &[&str]| {
+        let mut report = report_of(paths);
+        report.stamp(today());
+        let push = push_of("pay", sequence, &report);
+        assert_eq!(
+            store.push(&s.ns, "pay", push).await,
+            Ok(Outcome::Applied),
+            "push {sequence}"
+        );
+    };
+    let templates = async || -> Vec<String> {
+        let k = keys(&s.ns, "pay").unwrap();
+        let stored = get(&k.report).await.expect("a :report");
+        let report = Report::from_json(&stored).unwrap();
+        report.endpoints().into_iter().map(|e| e.template).collect()
+    };
+    push(1, &["/p/ab", "/p/cd"]).await;
+    assert_eq!(templates().await, ["/p/ab", "/p/cd"]);
+    assert_eq!(redactions(&s), 1);
+
+    let declare = |paths: &[&str]| {
+        let paths = paths.iter().map(|p| p.to_string()).collect();
+        s.api.workloads.set_paths(&s.ns, "pay-workload", paths);
+    };
+    declare(&["/p/{sku}", "/p/search"]);
+    push(2, &["/other"]).await;
+    assert_eq!(templates().await, ["/other", "/p/{p_id}"]);
+    assert_eq!(redactions(&s), 2, "the new paths apply once");
+
+    // A pod that does not have the paths yet sends its literals.
+    push(3, &["/p/ef", "/p/search"]).await;
+    assert_eq!(templates().await, ["/other", "/p/search", "/p/{p_id}"]);
+    assert_eq!(redactions(&s), 2);
+
+    // More literals than the limit elsewhere: the declared one stays.
+    declare(&["/p/{sku}", "/p/search", "/q/keep"]);
+    let many: Vec<String> = (0..=LIMITS.max_literals)
+        .map(|i| format!("/q/v{i}x"))
+        .collect();
+    let mut many: Vec<&str> = many.iter().map(String::as_str).collect();
+    many.push("/q/keep");
+    push(4, &many).await;
+    push(5, &["/q/keep", "/q/one-more"]).await;
+    assert_eq!(
+        templates().await,
+        ["/other", "/p/search", "/p/{p_id}", "/q/keep", "/q/{q_id}"]
+    );
+}
+
+#[tokio::test]
 async fn mrt_05_a_write_that_conflicts_does_not_mark_the_rules_as_applied() {
     let s = setup(Options::default());
     let store = &s.api.store;

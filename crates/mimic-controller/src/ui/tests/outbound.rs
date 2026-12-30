@@ -120,7 +120,7 @@ async fn shr_13_report_is_the_union_with_version_2_and_the_stored_bytes_without_
 
 #[tokio::test]
 async fn shr_13_the_routes_list_and_render_the_outbound_documents() {
-    let (_, app, ns) = seeded("shr13c").await;
+    let (store, app, ns) = seeded("shr13c").await;
     let base = format!("/v1/workloads/{ns}/front");
     let union = fetch(&app, &format!("{base}/report")).await;
     let report = Report::from_json(std::str::from_utf8(&union.body).unwrap()).unwrap();
@@ -133,7 +133,13 @@ async fn shr_13_the_routes_list_and_render_the_outbound_documents() {
         assert!(ids.contains(&format!("outbound-{authority}")), "{ids:?}");
     }
     let list = fetch(&app, &format!("{base}/endpoints")).await;
-    assert_eq!(list.body, bytes_of(&openapi::endpoint_list(&report)));
+    assert_eq!(
+        list.body,
+        bytes_of(&openapi::endpoint_list(
+            &report,
+            store.limits().max_literals
+        ))
+    );
     for authority in [LOCAL, V6, REDACTED] {
         let path = encoded(authority);
         let answer = fetch(&app, &format!("{base}/openapi/{path}")).await;

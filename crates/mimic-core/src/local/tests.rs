@@ -24,6 +24,7 @@ fn full_spec() -> Value {
     json!({
         "deployment": "front",
         "discovery": {
+            "paths": ["/products/{sku}", "users.shop.svc:8080/users/{id}"],
             "excludeDeployments": ["billing"],
             "redact": ["x-tenant-key", "Pin_2"],
             "until": "2030-01-01T00:00:00Z",
@@ -173,6 +174,10 @@ fn dcp_04_an_item_that_is_not_valid_gives_its_index_and_the_path_of_the_key() {
         ("/spec/mock/passthrough", Some(json!(["a*.example.com"]))),
         ("/spec/mock/passthrough", Some(json!(vec!["a"; 257]))),
         ("/spec/discovery", Some(json!("redact"))),
+        ("/spec/discovery/paths", Some(json!("/a"))),
+        ("/spec/discovery/paths", Some(json!(["/a", "a"]))),
+        ("/spec/discovery/paths", Some(json!(["/a?b"]))),
+        ("/spec/discovery/paths", Some(json!(vec!["/a"; 65]))),
         ("/spec/discovery/redact", Some(json!("pin"))),
         ("/spec/discovery/redact", Some(json!(["pin", ""]))),
         ("/spec/discovery/redact", Some(json!(["a".repeat(65)]))),
@@ -219,6 +224,7 @@ fn dcp_04_the_values_at_the_limits_of_the_schema_are_valid() {
         ("/spec/mock/match", json!("strict")),
         ("/spec/mock/tcp", json!("relay")),
         ("/spec/mock/passthrough", json!(vec!["a"; 256])),
+        ("/spec/discovery/paths", json!(vec!["/a/{b}/"; 64])),
         ("/spec/discovery/redact", json!(vec!["a".repeat(64); 64])),
         ("/spec/tls/exclude", json!([])),
         (

@@ -315,6 +315,7 @@ impl Admission {
             root_pem: root.to_string(),
             exclude: self.cache.exclude(namespace, deployment),
             redact: self.cache.redact_of_pod(namespace, deployment),
+            paths: self.cache.paths_of_pod(namespace, deployment),
             controller_ca: controller_ca.to_string(),
             mode: effective.mode().to_string(),
             latency_factor: effective.factor_text(),
@@ -1154,6 +1155,22 @@ pub(crate) mod tests {
         assert_eq!(
             sidecar_env(&out)["MIMIC_DISCOVERY_REDACT_NAMES"],
             "badge,pin,x-tenant-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn pth_06_a_pod_gets_the_declared_paths_of_its_deployment() {
+        let cache = WorkloadCache::synced_with_settings(&[
+            ("shop", "w1", "shop", &[], &[]),
+            ("shop", "w2", "other", &[], &[]),
+        ]);
+        cache.set_paths("shop", "w1", vec!["/search".into(), "/p/{sku}".into()]);
+        cache.set_paths("shop", "w2", vec!["/not-mine".into()]);
+        let (router, _, _) = setup_cache(cache, true);
+        let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+        assert_eq!(
+            sidecar_env(&out)["MIMIC_DISCOVERY_PATHS"],
+            "/p/{sku},/search"
         );
     }
 
