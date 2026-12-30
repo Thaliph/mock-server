@@ -1229,6 +1229,7 @@ mod egress_cache;
 mod grpc;
 mod match_policy;
 mod memory;
+mod missing;
 mod mode;
 mod relayed;
 mod retention;

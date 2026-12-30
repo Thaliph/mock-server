@@ -34,6 +34,7 @@ valkey.metrics.enabled.
       (dict "source" "__meta_kubernetes_namespace" "target" "namespace")
       (dict "source" "__meta_kubernetes_pod_name" "target" "pod")
       (dict "source" "__meta_kubernetes_pod_label_mimic_platform_io_load_test" "target" "load_test")
+      (dict "source" "__meta_kubernetes_pod_label_mimic_platform_io_load_run" "target" "run")
       (dict "target" "job" "replacement" "mimic-load")))
   (dict "name" (printf "%s-gateway" $rel) "job" "mimic-gateway"
     "matchLabels" (dict) "exists" (list "mimic.platform.io/gateway") "port" "mimic-admin"

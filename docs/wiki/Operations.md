@@ -235,6 +235,8 @@ Pushes go every 30 s per pod, so controller load grows with pods, not traffic.
   ```bash
   kubectl -n mimic-system exec mimic-valkey-0 -- valkey-cli ZREM mimic:v1:workloads demo/users
   kubectl -n mimic-system exec mimic-valkey-0 -- valkey-cli ZREM mimic:v1:ns:demo users
+  kubectl -n mimic-system exec mimic-valkey-0 -- valkey-cli ZREM mimic:v1:ns:demo:missing users
+  kubectl -n mimic-system exec mimic-valkey-0 -- valkey-cli ZREM mimic:v1:ns:demo:pulls users
   ```
 
   A push that arrives during the delete re-creates part of the data; this is harmless. Everything:

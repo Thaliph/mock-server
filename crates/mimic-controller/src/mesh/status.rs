@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
-use mimic_core::gateway::attach::plan_parents;
+use mimic_core::gateway::attach::{is_mimic, plan_parents};
 use mimic_core::mesh::input::Route;
 #[cfg(test)]
 use mimic_core::mesh::policy::Condition;
@@ -27,11 +27,11 @@ use tokio::time::Instant;
 use super::convert::Key;
 use super::hub::Hub;
 use crate::lenient::Lenient;
+use crate::written::Written;
 
 pub const FIELD_MANAGER: &str = "mimic-mesh";
 
-/// A failed apply is tried again after this long without another change. The same result is applied
-/// again to one config after this long at the earliest.
+/// A failed apply is tried again after this long without another change.
 const RETRY: Duration = Duration::from_secs(30);
 
 /// Forced: `status.conditions` belongs to this manager alone, so a conflict is no second owner
@@ -106,30 +106,29 @@ fn body(name: &str, conditions: &[Value]) -> Value {
     })
 }
 
-/// The last status that this process applied to a config.
-pub struct Applied {
-    /// The `resourceVersion` that the apply was computed from: the config is not decided again
-    /// before the watch delivers another one.
-    resource_version: String,
-    generation: i64,
-    status: ConfigStatus,
-    at: Instant,
+/// What the writer of the `MimicConfig`s remembers between two passes.
+#[derive(Default)]
+pub struct ConfigState {
+    /// The `resourceVersion` an apply was computed from: the config is not decided again before the
+    /// watch delivers another one.
+    sent: BTreeMap<Key, String>,
+    written: Written,
 }
 
 /// One pass over the published snapshot: applies the conditions that differ from the cluster's
-/// (spec §7.4 "Mode applied", "Write only on change"). When the cluster no longer holds a result
-/// of this process that is still the same, another writer replaced it: that result waits `RETRY`
-/// (spec §7.16), so that two replicas that do not agree do not write without end.
+/// (spec §7.4 "Mode applied", "Write only on change"). The same result waits
+/// [`crate::written::HOLD`] (§7.16).
 /// Returns when the next pass must run without another change.
 pub async fn pass(
     hub: &Hub,
-    sent: &mut BTreeMap<Key, Applied>,
+    state: &mut ConfigState,
     sink: &dyn StatusSink,
     now: &str,
 ) -> Option<Instant> {
     let published = hub.published();
     let statuses = statuses(&published.snapshot);
-    sent.retain(|key, _| statuses.contains_key(key));
+    state.sent.retain(|key, _| statuses.contains_key(key));
+    state.written.retain(|key| statuses.contains_key(key));
     let mut again: Option<Instant> = None;
     let mut wake = |at: Instant| again = Some(again.map_or(at, |before| before.min(at)));
     for config in &published.snapshot.configs {
@@ -139,9 +138,7 @@ pub async fn pass(
         };
         // The snapshot or the watch is behind the other: the next publication decides.
         if observed.generation != config.generation
-            || sent
-                .get(&key)
-                .is_some_and(|a| a.resource_version == observed.resource_version)
+            || state.sent.get(&key) == Some(&observed.resource_version)
         {
             continue;
         }
@@ -149,23 +146,15 @@ pub async fn pass(
         if conditions.iter().all(|c| observed.conditions.contains(c)) {
             continue;
         }
-        if let Some(last) = sent.get(&key)
-            && last.generation == config.generation
-            && last.status == *status
-            && last.at.elapsed() < RETRY
-        {
-            wake(last.at + RETRY);
+        let body = body(&key.1, &conditions);
+        if let Some(due) = state.written.held(&key, &body["status"]) {
+            wake(due);
             continue;
         }
-        match sink.apply(&key.0, &key.1, &body(&key.1, &conditions)).await {
+        match sink.apply(&key.0, &key.1, &body).await {
             Ok(()) => {
-                let applied = Applied {
-                    resource_version: observed.resource_version,
-                    generation: config.generation,
-                    status: status.clone(),
-                    at: Instant::now(),
-                };
-                sent.insert(key, applied);
+                state.written.wrote(key.clone(), &body["status"]);
+                state.sent.insert(key, observed.resource_version);
             }
             Err(error) => {
                 wake(Instant::now() + RETRY);
@@ -185,12 +174,12 @@ pub async fn pass(
 pub async fn run(hub: Arc<Hub>, sink: Arc<dyn StatusSink>) {
     let mut published = hub.subscribe();
     let mut observed = hub.config_changes();
-    let mut sent = BTreeMap::new();
+    let mut state = ConfigState::default();
     loop {
         let synced = published.borrow_and_update().synced;
         observed.borrow_and_update();
         let again = match synced {
-            true => pass(&hub, &mut sent, &*sink, &clock()).await,
+            true => pass(&hub, &mut state, &*sink, &clock()).await,
             false => None,
         };
         tokio::select! {
@@ -279,6 +268,8 @@ pub struct RouteState {
     /// The routes whose patch failed, and when each may be tried again; present for as long as
     /// the streak lasts (one WARN per streak).
     failing: BTreeMap<Key, Instant>,
+    /// Mimic's entries of the last patch answered `ok`.
+    written: Written,
 }
 
 /// Only `status.parents` is replaced, by a merge patch (the other controllers' entries are in the
@@ -335,7 +326,8 @@ pub fn plan_route(
 }
 
 /// One pass over the published snapshot: one patch at a time, for each route whose entries differ
-/// from the cluster's. Returns when the next failed route may be tried again.
+/// from the cluster's. The same entries wait [`crate::written::HOLD`]. Returns when the next route
+/// that failed or waits may be tried again.
 pub async fn route_pass(
     hub: &Hub,
     state: &mut RouteState,
@@ -343,6 +335,7 @@ pub async fn route_pass(
     now: &str,
 ) -> Option<Instant> {
     let published = hub.published();
+    let mut held: Option<Instant> = None;
     if published.gateway_crd == Some(true) && !published.gateways_synced {
         return state.failing.values().min().copied();
     }
@@ -354,6 +347,7 @@ pub async fn route_pass(
         .collect();
     state.sent.retain(|key, _| keys.contains(key));
     state.failing.retain(|key, _| keys.contains(key));
+    state.written.retain(|key| keys.contains(key));
     for route in &snapshot.routes {
         let key = (route.namespace.clone(), route.name.clone());
         let Some(observed) = hub.observed_route(&key) else {
@@ -383,10 +377,17 @@ pub async fn route_pass(
             }
             Plan::TooMany => Some("status.parents would exceed 32 entries".to_string()),
             Plan::Write(parents) => {
+                let ours: Value = parents.iter().filter(|e| is_mimic(e)).cloned().collect();
+                if let Some(due) = state.written.held(&key, &ours) {
+                    state.failing.remove(&key);
+                    held = Some(held.map_or(due, |before| before.min(due)));
+                    continue;
+                }
                 let body = route_body(&observed.resource_version, &parents);
                 match sink.patch(&key.0, &key.1, &body).await {
                     Ok(()) => {
                         hub.count_route_status("ok");
+                        state.written.wrote(key.clone(), &ours);
                         state.sent.insert(key.clone(), observed.resource_version);
                         state.failing.remove(&key);
                         None
@@ -413,7 +414,7 @@ pub async fn route_pass(
             }
         }
     }
-    state.failing.values().min().copied()
+    state.failing.values().copied().chain(held).min()
 }
 
 /// RFC 3339, in seconds, of now.
