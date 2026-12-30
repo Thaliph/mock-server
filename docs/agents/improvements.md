@@ -209,3 +209,23 @@ Statuses:
   Not covered: an image whose default CMD is an init, commands inside a script file.
 - **Verification**: `test_guard_bash.sh` and `test_guard_command.sh` cases.
 - **Revert condition**: it blocks routine work that has no allowed alternative; fix the rule, or revert.
+
+### IMP-016 — Bounded issue contracts and shared run feedback (2026-12-29)
+
+- **Status**: `proposed` — Review required: maintainer. Merge permits the explicitly enrolled five-task pilot only;
+  wider adoption requires a later reviewed change setting this entry to `adopted`, with pilot evidence and commit SHA.
+- **Category**: `recurring-process-weakness` (structural gap, not a measured model failure).
+- **Evidence**: The repository has only a field-report issue form. Existing briefs name paths and checks,
+  but no ready-task form captures interface decisions, sign-offs, conflicts and run budgets together.
+  Issue #1027 spans core, reports and UI and has a provider claim newer than its “Not claimed” body text.
+  The maintainer requested this proposal. No claim is made that the pilot has improved delivery yet.
+- **Proposed change**: [Canonical workflow](../../.agents/workflow.md), issue/PR templates, five shared
+  role skills, linked provider entrypoints, a worked example and a supervised graduation ledger.
+- **Preserved**: spec-first/TDD, workspace delivery checks, two-failure Antigravity escalation,
+  six-way retrospective taxonomy, provider claims, security triggers and `ship.sh` merge authority.
+- **Verification**: parse YAML/frontmatter, validate new local links/anchors, inspect CI path selection,
+  run existing docs/hook checks. Pilot five enrolled unclaimed tasks before wider adoption; measure refinement/reporting time,
+  first-pass acceptance, escalation, review rework and CI time before changing thresholds.
+- **Revert condition**: additional refinement/review effort outweighs saved execution work, or contracts
+  repeatedly become stale. Revert template/skill/entrypoint changes; keep the run evidence.
+- **Adoption commit**: pending. No new label provisioning, backlog migration or auto-merge is performed by this PR.

@@ -51,13 +51,13 @@ This part comes from the example `examples/docker-compose/`, the spec §7.12 and
 
 **What is good**
 
-- The only port that mimic opens is `127.0.0.1:8080`, the UI. The network of the machine cannot reach it. The ports of your
+- By default, the only port that mimic opens is `127.0.0.1:8080`, the UI. The network of the machine cannot reach it. The ports of your
   service stay as you wrote them, and their traffic goes through the sidecar.
 - A web page of another site cannot read or change data in the UI. The controller checks `Host` on each request, and `Origin` on
   the requests that write.
 - No container of mimic mounts the Docker socket. Each one has a read-only file system.
 - mimic adds no route to the internet and no path between two services. Each service has its own internal network with the
-  controller.
+  controller, and with the optional Prometheus.
 - If the sidecar stops, the calls that mimic captures are refused. They do not become real calls. Two exceptions (§11.1):
   - TCP port 53, the link-local addresses and the metadata addresses are never captured, so these calls are always real;
   - after a restart by Docker or Podman, a call can be real during the first milliseconds.
@@ -74,8 +74,9 @@ This part comes from the example `examples/docker-compose/`, the spec §7.12 and
 **Do not open the UI to the network.** Keep `127.0.0.1` in the port of the controller. By default, the UI has no
 password.
 
-Today, the example does not contain Prometheus and Grafana. #1026 plans to add them as an option, with the images of the chart. Then
-#1022 also concerns Docker Compose.
+The optional file `compose.mimic-monitoring.yaml` (#1026) adds Prometheus and Grafana, with the images of the chart. Thus #1022 also
+concerns a project that uses it. Grafana is on `127.0.0.1:3000`, with no password and read-only. Each intercepted service can
+send queries to Prometheus: it holds host names and counts, and no path, header or body (§11.1).
 
 ## CVEs that mimic met
 

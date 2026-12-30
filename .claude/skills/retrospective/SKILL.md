@@ -8,6 +8,9 @@ description: >-
 
 # Post-Task Retrospective
 
+For enrolled IMP-016 pilot tasks only, use [agent-retrospective](../agent-retrospective/SKILL.md) for report aggregation.
+Until IMP-016 is `adopted`, other tasks retain this skill unchanged. The pilot uses this same observation archive and adoption policy.
+
 ## Purpose
 
 Continuously improve the multi-provider agent team using verified execution evidence while

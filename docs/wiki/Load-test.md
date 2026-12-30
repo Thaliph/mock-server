@@ -87,7 +87,9 @@ spec:
   deployment: front        # required
   duration: 5m             # required, 10s to MIMIC_LOAD_MAX_DURATION (30m)
   concurrency: 10          # requests in flight at most, default 10, up to 256
-  rate: 200                # optional requests/s, up to 2000; absent: closed model
+  model: open              # open (default) or closed
+  rate: 200                # optional requests/s, up to 2000; open default: min(max, concurrency * 10)
+  # maxConsecutiveRefusals: 10  # optional closed-model stop limit (>= 1)
   rampUp: 30s              # default 0s
   timeout: 10s             # per request
   endpoints:
@@ -335,11 +337,14 @@ are those of one pod (`kubectl -n demo scale deploy/front --replicas=1`).
    [Autoscaling](Monitoring#autoscaling-on-the-admission-contract)). A value above 1 means demand over the contract was refused. Then scale back: the capacity is
    `replicas × contract`.
 
-**Why not the closed model.** In the closed model (no `rate`) a worker sends its next request as soon as it has an
+**Why not the closed model.** In the closed model (`spec.model: closed`), a worker sends its next request as soon as it has an
 answer, and an `overloaded` refusal comes at once. Over the contract the workers then spin: the pod receives
 refusals as fast as its sidecar writes them, within the run's concurrency, and the results fill with
-`mimicErrors`. The load stays on the deployment under test and its sidecar, but it says nothing about the
-contract. Use the open model, whose sends do not depend on the answers.
+`mimicErrors`. For that reason, `MimicLoadTest` defaults to `spec.model: open` and derives a capped open-model rate
+`min(MIMIC_LOAD_MAX_RATE, max(pods, concurrency * 10))` when `spec.rate` is omitted, tracking excess demand in `missed`.
+When you set `spec.model: closed` explicitly, `mimic-load` applies exponential backoff (`10 ms`, `20 ms`, ..., up to
+`1000 ms`, reset on any non-refused answer) after each sidecar refusal and stops a worker if consecutive refusals reach
+optional `spec.maxConsecutiveRefusals`. Use the open model for capacity tests so sends do not depend on answers.
 
 ## Limits
 

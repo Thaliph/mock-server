@@ -204,6 +204,31 @@ async fn uaz_04_policy_enforces_per_namespace_reads_filters_lists_and_denies_rea
 }
 
 #[tokio::test]
+async fn exp_27_map_namespace_filter_denies_unauthorized_namespace() {
+    let store = store(&valkey_url());
+    let policy = Arc::new(AuthzPolicy::from_json(POLICY_JSON).expect("policy"));
+    let authz_cfg = Arc::new(AuthzConfig {
+        policy: Some(policy),
+        mutation_enabled: false,
+        max_duration_secs: 3600,
+    });
+    let app = crate::ui::router_with(store, UiMetrics::default(), ResourceCache::new())
+        .layer(axum::Extension(authz_cfg));
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        "/v1/map?namespace=billing",
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "unauthorized ?namespace= on /v1/map must return 403"
+    );
+}
+
+#[tokio::test]
 async fn uaz_05_mutation_api_enforces_gate_gitops_revision_expiry_audit_and_minimal_rbac() {
     // Config guardrails: fail-closed when MIMIC_MUTATION_API=true without policy, and bounds checks.
     let env_of = |k: &str, v: &str| Env::from_pairs([(k.to_string(), v.to_string())]);
@@ -419,4 +444,284 @@ async fn uaz_05_mutation_api_enforces_gate_gitops_revision_expiry_audit_and_mini
         .find(|line| line.trim_start().starts_with("verbs:"))
         .expect("verbs line");
     assert_eq!(verbs_line.trim(), "verbs: [get, list, watch]");
+}
+
+#[tokio::test]
+async fn mck_23_otlp_preflight_endpoint_checks_authz_validation_and_strict_isolation() {
+    let store = store(&valkey_url());
+    let shop_dep = unique("otlp");
+    let resources = ResourceCache::new();
+    let mut wl = mk_workload("shop", &shop_dep, 1, false);
+    wl.spec = json!({
+        "deployment": shop_dep,
+        "mode": "mock",
+        "mock": {
+            "passthrough": ["10.96.0.42", "otel.obs.svc"]
+        }
+    });
+    resources.apply(wl);
+
+    let policy = Arc::new(AuthzPolicy::from_json(POLICY_JSON).expect("policy"));
+    let authz_cfg = Arc::new(AuthzConfig {
+        policy: Some(policy),
+        mutation_enabled: false,
+        max_duration_secs: 3600,
+    });
+    let app = crate::ui::router_with(store, UiMetrics::default(), resources)
+        .layer(axum::Extension(authz_cfg));
+
+    // Unauthorized namespace -> 403.
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        &format!("/v1/workloads/billing/{shop_dep}/otlp-preflight?protocol=grpc&ip=10.96.0.42"),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "unauthorized namespace must be denied");
+
+    // Invalid protocol or ip -> 400.
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        &format!("/v1/workloads/shop/{shop_dep}/otlp-preflight?protocol=ftp&ip=10.96.0.42"),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "invalid protocol must return 400");
+
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        &format!("/v1/workloads/shop/{shop_dep}/otlp-preflight?protocol=grpc&ip=not-an-ip"),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "invalid ip must return 400");
+
+    // Cleartext gRPC matching ClusterIP -> 200 allowed.
+    let (status, _, body) = call_app(
+        &app,
+        Method::GET,
+        &format!("/v1/workloads/shop/{shop_dep}/otlp-preflight?protocol=grpc&ip=10.96.0.42"),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let ok: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(ok["status"], "allowed");
+    assert_eq!(ok["matched_entry"], "10.96.0.42");
+
+    // Strict isolation missing allowedPassthrough entry -> 200 blocked_by_strict_isolation.
+    let (status, _, body) = call_app(
+        &app,
+        Method::GET,
+        &format!(
+            "/v1/workloads/shop/{shop_dep}/otlp-preflight?protocol=http&host=otel.obs.svc&strict=true"
+        ),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let blocked: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(blocked["status"], "blocked_by_strict_isolation");
+    assert_eq!(blocked["required_entry"], "otel.obs.svc");
+}
+
+#[tokio::test]
+async fn gw_157_gateway_routes_endpoint_reports_distinct_reasons_authz_and_traffic() {
+    use crate::mesh::{Event, Hub, MeshConfig, MeshMetrics};
+    use mimic_core::mesh::input::{
+        BackendRef, GATEWAY_GROUP, ParentGateway, ParentListener, ParentRef, Route, RouteMatch,
+        RouteNamespaces, RouteRule, Service, ServicePort, TargetPort,
+    };
+
+    let store = store(&valkey_url());
+    let dep = unique("orders");
+    store
+        .push("shop", &dep, push_of("p1", 1, &[("/items", 200)]))
+        .await
+        .expect("push shop");
+
+    let cfg = MeshConfig {
+        enabled: true,
+        ..MeshConfig::default()
+    };
+    let hub = Hub::new(cfg, MeshMetrics::default());
+    hub.set_gateways(vec![ParentGateway {
+        namespace: "edge".to_string(),
+        name: "public".to_string(),
+        uid: "gw-1".to_string(),
+        generation: 1,
+        accepted: true,
+        listeners: vec![ParentListener {
+            name: "http".to_string(),
+            port: 80,
+            hostname: Some("api.example.com".to_string()),
+            namespaces: RouteNamespaces::All,
+            http_route: true,
+            certificates: vec![],
+        }],
+    }]);
+    hub.feed_services(Event::Init);
+    hub.feed_services(Event::InitApply(
+        ("shop".to_string(), dep.clone()),
+        Service {
+            namespace: "shop".to_string(),
+            name: dep.clone(),
+            cluster_ips: vec![],
+            ports: vec![ServicePort {
+                port: 8080,
+                name: None,
+                target_port: TargetPort::Number(8080),
+                app_protocol: None,
+            }],
+        },
+    ));
+    hub.feed_services(Event::InitDone);
+    hub.feed_routes(Event::Init);
+    hub.feed_routes(Event::InitApply(
+        ("shop".to_string(), "shop-route".to_string()),
+        Route {
+            namespace: "shop".to_string(),
+            name: "shop-route".to_string(),
+            uid: "r-1".to_string(),
+            generation: 1,
+            created: 1,
+            parents: vec![
+                ParentRef {
+                    group: GATEWAY_GROUP.to_string(),
+                    kind: "Gateway".to_string(),
+                    namespace: Some("edge".to_string()),
+                    name: "public".to_string(),
+                    section_name: Some("http".to_string()),
+                    port: None,
+                },
+                ParentRef {
+                    group: String::new(),
+                    kind: "Service".to_string(),
+                    namespace: Some("shop".to_string()),
+                    name: dep.clone(),
+                    section_name: None,
+                    port: Some(8080),
+                },
+            ],
+            hostnames: vec!["api.example.com".to_string()],
+            rules: vec![RouteRule {
+                name: None,
+                matches: vec![RouteMatch::default()],
+                backend_refs: vec![BackendRef {
+                    group: String::new(),
+                    kind: "Service".to_string(),
+                    namespace: None,
+                    name: dep.clone(),
+                    port: Some(8080),
+                    weight: Some(1),
+                    has_filters: false,
+                }],
+                filters: vec![],
+                request_timeout: None,
+                backend_request_timeout: None,
+                has_retry: false,
+            }],
+            unknown_fields: vec![],
+            oversize: false,
+        },
+    ));
+    hub.feed_routes(Event::InitApply(
+        ("billing".to_string(), "secret-route".to_string()),
+        Route {
+            namespace: "billing".to_string(),
+            name: "secret-route".to_string(),
+            uid: "r-2".to_string(),
+            generation: 1,
+            created: 2,
+            parents: vec![ParentRef {
+                group: GATEWAY_GROUP.to_string(),
+                kind: "Gateway".to_string(),
+                namespace: Some("edge".to_string()),
+                name: "public".to_string(),
+                section_name: Some("http".to_string()),
+                port: None,
+            }],
+            hostnames: vec!["billing.example.com".to_string()],
+            rules: vec![],
+            unknown_fields: vec![],
+            oversize: false,
+        },
+    ));
+    hub.feed_routes(Event::InitDone);
+    hub.publish_now();
+
+    let policy = Arc::new(AuthzPolicy::from_json(POLICY_JSON).expect("policy"));
+    let authz_cfg = Arc::new(AuthzConfig {
+        policy: Some(policy),
+        mutation_enabled: false,
+        max_duration_secs: 3600,
+    });
+    let app = crate::ui::router_full(
+        store,
+        UiMetrics::default(),
+        ResourceCache::new(),
+        Some(hub),
+        4 * 1024 * 1024,
+        None,
+    )
+    .layer(axum::Extension(authz_cfg));
+
+    // Invalid namespace -> 400.
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        "/v1/gateway/routes?namespace=BAD_NS",
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "invalid namespace must return 400");
+
+    // Unauthorized namespace -> 403.
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        "/v1/gateway/routes?namespace=billing",
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "unauthorized namespace must return 403");
+
+    // Filtered list returns only authorized namespace, separating Gateway and GAMMA mesh parents.
+    let (status, _, body) = call_app(
+        &app,
+        Method::GET,
+        "/v1/gateway/routes",
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let json: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(json["gateway_enabled"], true);
+    assert_eq!(json["traffic_available"], true);
+    let gw_routes = json["gateway_routes"].as_array().expect("gateway_routes");
+    assert_eq!(gw_routes.len(), 1, "billing route must be filtered out");
+    assert_eq!(gw_routes[0]["route_name"], "shop-route");
+    assert_eq!(gw_routes[0]["programmed"]["status"], true);
+    assert_eq!(gw_routes[0]["programmed"]["reason"], "Programmed");
+    assert_eq!(gw_routes[0]["backends"][0]["status"], "resolved");
+    assert_eq!(
+        gw_routes[0]["backends"][0]["traffic"]["observed_requests"],
+        1
+    );
+    let gamma = json["gamma_mesh_routes"]
+        .as_array()
+        .expect("gamma_mesh_routes");
+    assert_eq!(gamma.len(), 1);
+    assert_eq!(gamma[0]["service_name"], dep);
 }

@@ -183,6 +183,7 @@ async fn mtl_16_mesh_http1_and_discovery_and_access_log_and_no_alpn_refused() {
 
 #[tokio::test]
 async fn mtl_16_each_connection_uses_the_one_configuration_of_the_last_certificate() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let (old, new) = (Authority::new(), Authority::new());
     let cert_state = CertificateState::new(TlsMode::Permissive);
     cert_state.install_for_test(creds_for(&old, IDENTITY));
@@ -225,6 +226,7 @@ async fn mtl_16_each_connection_uses_the_one_configuration_of_the_last_certifica
 
 #[tokio::test]
 async fn mtl_16_mesh_h2c_and_grpc_work() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -283,6 +285,7 @@ async fn mtl_16_mesh_h2c_and_grpc_work() {
 
 #[tokio::test]
 async fn mtl_16_mesh_websocket_upgrade_works() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -328,6 +331,7 @@ async fn mtl_16_mesh_websocket_upgrade_works() {
 
 #[tokio::test]
 async fn mtl_16_mesh_connect_failed_answers_503_inside_tls() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -380,6 +384,7 @@ async fn mtl_16_mesh_connect_failed_answers_503_inside_tls() {
 
 #[tokio::test]
 async fn mtl_16_mesh_app_tls_inside_mesh_passes_through() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -414,6 +419,7 @@ async fn mtl_16_mesh_app_tls_inside_mesh_passes_through() {
 
 #[tokio::test]
 async fn mtl_16_mesh_server_first_works_in_permissive() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -444,6 +450,7 @@ async fn mtl_16_mesh_server_first_works_in_permissive() {
 
 #[tokio::test]
 async fn mtl_16_a_failed_handshake_is_a_reset_on_the_two_sides() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let hello = real_mesh_client_hello(&creds_for(&Authority::new(), CART), IDENTITY);
     for mode in [TlsMode::Off, TlsMode::Permissive] {
         let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -472,6 +479,7 @@ async fn mtl_16_a_failed_handshake_is_a_reset_on_the_two_sides() {
 
 #[tokio::test]
 async fn mtl_17_a_server_first_app_answers_a_plain_client() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     for mode in [TlsMode::Off, TlsMode::Permissive] {
         let authority = Authority::new();
         let server = creds_for(&authority, IDENTITY);
@@ -502,6 +510,7 @@ async fn mtl_17_a_server_first_app_answers_a_plain_client() {
 
 #[tokio::test]
 async fn mtl_17_the_tls_of_the_app_reaches_it_unchanged() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let caller = creds_for(&authority, CART);
     let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
@@ -633,6 +642,7 @@ async fn spawn_receiver_with_stall(
 
 #[tokio::test]
 async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let caller = creds_for(&authority, CART);
     let hello = real_mesh_client_hello(&caller, IDENTITY);
@@ -797,6 +807,7 @@ async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
 
 #[tokio::test]
 async fn mtl_18_a_mesh_client_hello_after_the_settings_of_the_app_is_not_late() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     // The header of the SETTINGS that an HTTP/2 server sends at the accept.
     const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
     let authority = Authority::new();
@@ -829,6 +840,7 @@ async fn mtl_18_a_mesh_client_hello_after_the_settings_of_the_app_is_not_late() 
 
 #[tokio::test]
 async fn mtl_18_permissive_delayed_mesh_peer_works() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -919,6 +931,7 @@ async fn mtl_18_permissive_delayed_mesh_peer_works() {
 
 #[tokio::test]
 async fn mtl_22_handshake_slot_limits_and_timeout_and_early_close() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -1034,6 +1047,7 @@ fn peak_below_the_limit() {
 
 #[tokio::test]
 async fn mtl_22_a_thousand_half_client_hellos_take_no_slot_and_end_at_the_stall() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     mimic_sidecar::listener::raise_fd_limit();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
@@ -1122,6 +1136,7 @@ async fn mtl_22_a_thousand_half_client_hellos_take_no_slot_and_end_at_the_stall(
 
 #[tokio::test]
 async fn mtl_22_ten_ip_whole_hello_flood_serves_valid_peer_under_limit() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -1534,6 +1549,7 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
 
 #[tokio::test]
 async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_ports() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let logs = capture_logs();
@@ -1832,6 +1848,7 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
 
 #[tokio::test]
 async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let authority = Authority::new();
@@ -1955,6 +1972,7 @@ async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
 
 #[tokio::test]
 async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use mimic_core::mesh::view::View;

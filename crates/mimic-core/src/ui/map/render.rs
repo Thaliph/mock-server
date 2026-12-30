@@ -76,6 +76,15 @@ pub(super) fn json(map: &Map) -> String {
         "dropped": {"nodes": map.dropped.nodes, "edges": map.dropped.edges},
         "unreadable": map.unreadable,
         "truncated": map.truncated,
+        "window": map.meta.window,
+        "data_source": map.meta.data_source,
+        "namespace": map.meta.namespace,
+        "freshness": {
+            "generated_at": map.meta.generated_at,
+            "latest_push_at": map.meta.latest_push_at,
+            "age_seconds": map.meta.age_seconds,
+            "mesh_synced": map.meta.mesh_synced,
+        },
         "width": map.width,
         "height": map.height,
     })

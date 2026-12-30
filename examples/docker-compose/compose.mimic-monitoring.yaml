@@ -1,0 +1,66 @@
+# Graphs over time beside compose.mimic.yaml (optional): Prometheus and Grafana. It needs about 300 MB of memory.
+#   docker compose -f compose.yaml -f compose.mimic.yaml -f compose.mimic-monitoring.yaml up --wait
+# Grafana is then on http://localhost:3000. The page docs/wiki/Docker-Compose.md explains it.
+# For another intercepted service: add its network to mimic-prometheus, and its address to mimic-monitoring/prometheus.yml.
+x-monitoring: &monitoring
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  restart: unless-stopped
+
+services:
+  mimic-prometheus:
+    <<: *monitoring
+    image: quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438
+    user: "65534:65534"
+    command:                             # no admin API, no reload and no write from the network
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=800MB
+      - --query.timeout=15s
+      - --query.max-samples=5000000
+      - --query.max-concurrency=4
+    networks: [mimic-monitoring, front-mimic]        # one <service>-mimic for each intercepted service
+    volumes:
+      - ./mimic-monitoring:/etc/prometheus:ro,z
+      - mimic-prometheus:/prometheus
+
+  mimic-grafana:
+    <<: *monitoring
+    image: docker.io/grafana/grafana:13.3.3-distroless@sha256:e4466e781be0f09ba040cf51b5d0c40e7eda18ba3680f3f296e76ff3fd8ca41d
+    user: "472:0"
+    ports: ["127.0.0.1:3000:3000"]       # no password: keep the loopback address
+    networks: [mimic-monitoring]
+    tmpfs: ["/tmp", "/var/lib/grafana:mode=1777"]
+    environment:
+      GF_SERVER_DOMAIN: localhost        # with the next two lines, a web site cannot read Grafana through your browser
+      GF_SERVER_ENFORCE_DOMAIN: "true"
+      GF_SERVER_ROOT_URL: http://localhost:3000/
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer # it reads, and changes nothing
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/mimic-dashboards/mimic-compose.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+    volumes:
+      - ./mimic-monitoring/datasource.yaml:/etc/grafana/provisioning/datasources/mimic.yaml:ro,z
+      - ./mimic-monitoring/provider.yaml:/etc/grafana/provisioning/dashboards/mimic.yaml:ro,z
+      - ./mimic-monitoring/mimic-compose.json:/etc/mimic-dashboards/mimic-compose.json:ro,z
+      # The dashboards of the chart. Those of Valkey and of the mesh have no data here.
+      - ../../deploy/helm/mimic/dashboards/mimic-sidecar.json:/etc/mimic-dashboards/mimic-sidecar.json:ro,z
+      - ../../deploy/helm/mimic/dashboards/mimic-discovery.json:/etc/mimic-dashboards/mimic-discovery.json:ro,z
+      - ../../deploy/helm/mimic/dashboards/mimic-mock-load.json:/etc/mimic-dashboards/mimic-mock-load.json:ro,z
+      - ../../deploy/helm/mimic/dashboards/mimic-controller.json:/etc/mimic-dashboards/mimic-controller.json:ro,z
+
+networks:
+  mimic-monitoring: {}
+
+volumes:
+  mimic-prometheus: {}
