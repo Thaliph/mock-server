@@ -200,7 +200,7 @@ pub(super) fn caught(original: &str) -> bool {
 
 /// The key of an outbound scope with its host redacted again (spec §7.3): a host that a value
 /// detector catches, as it is or in lower case, becomes the marker; the port is kept.
-pub(super) fn redact_authority(authority: &str) -> String {
+pub(crate) fn redact_authority(authority: &str) -> String {
     match authority.rsplit_once(':') {
         Some((host, port)) if !host.starts_with('[') && host != MARKER && caught(host) => {
             format!("{MARKER}:{port}")

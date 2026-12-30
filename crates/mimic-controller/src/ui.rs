@@ -23,7 +23,7 @@ use mimic_core::gateway::diagnose::{TrafficSummary, diagnose_routes};
 use mimic_core::load::isolation::{MAX_ALLOWED_PASSTHROUGH, MAX_PASSTHROUGH_ENTRY_BYTES};
 use mimic_core::load::summary::Summary as LoadSummary;
 use mimic_core::mock::otlp::{OtlpCheckInput, OtlpProtocol, OtlpTarget, check_otlp_passthrough};
-use mimic_core::mock::{MockSettings, effective, valid_asset_digest};
+use mimic_core::mock::{Merged, MockSettings, effective, merge_missing, valid_asset_digest};
 use mimic_core::ui::authz::Principal;
 use mimic_core::ui::map::{Limits as MapLimits, Source as MapSource};
 use mimic_runtime::config::{ConfigError, Env};
@@ -341,6 +341,10 @@ fn build_with_limits(
         .route(
             "/v1/workloads/{namespace}/{deployment}/endpoints",
             get(endpoints),
+        )
+        .route(
+            "/v1/workloads/{namespace}/{deployment}/missing",
+            get(missing),
         )
         .route(
             "/v1/workloads/{namespace}/{deployment}/openapi",
@@ -736,6 +740,29 @@ async fn endpoints(
         |report, _| Some(openapi::endpoint_list(report)),
     )
     .await
+}
+
+/// The calls of the pods in `mock` that the recording does not have (spec §7.5, #1027).
+async fn missing(
+    State(Ui { store, .. }): State<Ui>,
+    Path((namespace, deployment)): Path<(String, String)>,
+) -> Result<Json, ReadError> {
+    let (calls, truncated) = merge_missing(store.missing(&namespace, &deployment).await?);
+    let calls: Vec<Value> = calls
+        .into_iter()
+        .map(|Merged { call, pods }| {
+            json!({
+                "authority": call.authority,
+                "count": call.count,
+                "last_seen": rfc3339(call.last_seen.saturating_mul(1000)),
+                "method": call.method,
+                "pods": pods,
+                "reason": call.reason,
+                "template": call.template,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "calls": calls, "truncated": truncated })))
 }
 
 async fn openapi_index(
