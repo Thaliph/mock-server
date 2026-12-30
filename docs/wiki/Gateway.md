@@ -735,6 +735,22 @@ the gateway.
 listeners accept no new connection, and the gateway drains the open connections within `MIMIC_SHUTDOWN_GRACE`. The gateway pod
 serves `/metrics` on port 15100 with `component="gateway"` ([Monitoring](Monitoring#gateway-metrics)).
 
+## Diagnose HTTPRoutes
+
+Use the read-only controller endpoint to inspect why each `HTTPRoute` attaches or does not attach to a `Gateway` parent.
+The response keeps Gateway API parents (`gateway_routes`) separate from GAMMA mesh `Service` parents (`gamma_mesh_routes`).
+
+```bash
+kubectl -n mimic-system port-forward deploy/mimic-controller 8080:8080
+curl -s "http://localhost:8080/v1/gateway/routes?namespace=demo"
+```
+
+The optional `namespace` filter must be a DNS-1123 name (`400` on invalid input, `403` on an unauthorized namespace when
+`MIMIC_UI_AUTHZ_POLICY` is set). When `namespace` is omitted, unauthorized namespaces are removed from the answer.
+Each `gateway_routes` entry reports `accepted`, `resolved_refs`, `programmed`, candidate `listeners`, and `backends`
+with observed request counts and distinct reasons (`Programmed`, `RefNotPermitted`, `NoMatchingListenerHostname`,
+`BackendNotFound`, `NotAllowedByListeners`, `NoMatchingParent`, `UnsupportedValue`).
+
 ## Disable, unlist, upgrade
 
 > **Warning.** Delete the Gateways before you set `gateway.enabled: false`, or before you remove a namespace from
