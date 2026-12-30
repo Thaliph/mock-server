@@ -9,6 +9,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Identity of a load test run (#991).** Each run has a run id, the first 12 hex digits of its uid. The generator metrics
+  (label `run`), the dashboard, the page and the read API use it, so two runs with one name stay apart. The controller also
+  gives the final results of the last runs as metrics, so a run that is shorter than the scrape interval is in the dashboard.
 - **OTLP collector passthrough preflight check (#984).** Added `mimic_core::mock::otlp::check_otlp_passthrough` and
   read-only `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` to verify `spec.mock.passthrough` (HTTP, HTTPS,
   cleartext gRPC ClusterIP, gRPC+TLS SNI, malformed entries) and optional strict load isolation `allowedPassthrough`
@@ -28,6 +31,10 @@ All notable changes to mimic are documented in this file. The format follows
 - **Pre-run weighted traffic coverage for load tests (#990).** `plan::plan` and `MimicLoadTest.status.coverage` now
   report `totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, and
   `skippedByReason` alongside `status.skipped` before the Job starts and preserve it on terminal status.
+- **Calls that the recording does not have (#1027).** A service in `mock` answers `599` to a call that it did not record.
+  The controller now keeps the list of these calls, and `GET /v1/workloads/<ns>/<dep>/missing` gives it: the authority, the
+  method, the path without its identifiers, the reason, the number of calls and the time of the last one. The page of the
+  service in the UI shows the list too.
 - **Optional Grafana `cluster` filter variable (#983).** All six shipped dashboards now expose a multi-value
   `Cluster` variable (`allValue: ".*"`) and scope selectors with `cluster=~"$cluster"`. Single-cluster Prometheus
   instances without a `cluster` label continue to match all series, while multi-cluster instances keep identically
@@ -110,6 +117,12 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- **Status of `HTTPRoute`, `Gateway` and `GatewayClass` (#1038).** When the two replicas of the controller did not have the
+  same view of the cluster for some time, each one replaced the status of the other without end. A replica now writes the
+  same status again after 30 seconds at the earliest. A status that another tool changes comes back in this time too.
+- **Limit of the notes of the pulls.** The controller notes when each pod last pulled its recordings. In a namespace, it now
+  does this for the deployments that a `MimicWorkload` names, and for `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments at
+  most. You can raise this variable. The answers to the pods do not change.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`
   and `invalid`, as in the sidecars. **Check your alerts** if they use the old values.

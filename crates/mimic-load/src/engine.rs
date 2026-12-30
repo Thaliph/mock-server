@@ -109,17 +109,6 @@ fn class_label(status: u16) -> &'static str {
     }
 }
 
-fn kind_label(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::Timeout => "timeout",
-        ErrorKind::Connect => "connect",
-        ErrorKind::Reset => "reset",
-        ErrorKind::Protocol => "protocol",
-        ErrorKind::Refused => "refused",
-        ErrorKind::Unverified => "unverified",
-    }
-}
-
 /// A request in flight, counted until it is dropped.
 struct Slot(Arc<Shared>);
 
@@ -315,8 +304,7 @@ impl Shared {
         if let Some(stats) = lock(&self.results).endpoints.get_mut(endpoint) {
             stats.error(kind);
         }
-        self.metrics
-            .result(&self.labels[endpoint], kind_label(kind));
+        self.metrics.result(&self.labels[endpoint], kind.as_str());
     }
 
     /// One answer of a target. A trusted inbound refusal counts under its reason and the run

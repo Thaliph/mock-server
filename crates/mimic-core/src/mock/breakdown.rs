@@ -1,4 +1,4 @@
-//! Mock match tier breakdown and lenient threshold evaluator (spec §8, §12.11 `MCK-24`, #1047).
+//! Mock match tier breakdown and lenient threshold evaluator (spec §8, §12.11 `MCK-26`, #1047).
 //!
 //! Pure aggregation and threshold checking: no I/O, no wall clock, deterministic `BTreeMap` order.
 
@@ -300,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn mck_24_empty_input_returns_zero_shares_and_passes_with_valid_thresholds() {
+    fn mck_26_empty_input_returns_zero_shares_and_passes_with_valid_thresholds() {
         let report = evaluate_match_breakdown(
             BTreeMap::new(),
             MatchThresholds {
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn mck_24_zero_total_endpoint_is_skipped_in_threshold_checks() {
+    fn mck_26_zero_total_endpoint_is_skipped_in_threshold_checks() {
         let mut by_endpoint = BTreeMap::new();
         by_endpoint.insert("GET /empty".to_string(), MatchTierCounts::default());
         by_endpoint.insert("GET /ok".to_string(), counts(10, 0, 0, 0));
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn mck_24_exact_boundary_passes_at_limit_and_fails_at_limit_plus_one() {
+    fn mck_26_exact_boundary_passes_at_limit_and_fails_at_limit_plus_one() {
         let mut at_limit = BTreeMap::new();
         at_limit.insert("GET /a".to_string(), counts(799, 150, 50, 1));
         let thresholds = MatchThresholds {
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn mck_24_combined_floor_approximate_differs_from_sum_of_floors() {
+    fn mck_26_combined_floor_approximate_differs_from_sum_of_floors() {
         let c = counts(4, 1, 1, 0);
         let shares = c.shares_permille();
         assert_eq!(shares.exact, 666);
@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn mck_24_u64_max_counts_do_not_overflow_or_panic() {
+    fn mck_26_u64_max_counts_do_not_overflow_or_panic() {
         let one_max = counts(u64::MAX, 1, 0, 0);
         assert_eq!(one_max.total(), u64::MAX);
         assert_eq!(one_max.shares_permille().exact, 999);
@@ -485,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn mck_24_invalid_threshold_errors_in_field_order_naming_field_and_value() {
+    fn mck_26_invalid_threshold_errors_in_field_order_naming_field_and_value() {
         let all_bad = MatchThresholds {
             max_approximate_permille: Some(1_001),
             max_fallback_permille: Some(1_002),
@@ -538,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn mck_24_violation_order_is_overall_then_sorted_endpoints_and_fixed_metric_order() {
+    fn mck_26_violation_order_is_overall_then_sorted_endpoints_and_fixed_metric_order() {
         let mut by_endpoint = BTreeMap::new();
         by_endpoint.insert("GET /b".to_string(), counts(0, 1, 2, 1));
         by_endpoint.insert("GET /a".to_string(), counts(0, 2, 1, 1));
@@ -575,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn mck_24_to_json_is_deterministic_with_camel_case_and_by_endpoint_object() {
+    fn mck_26_to_json_is_deterministic_with_camel_case_and_by_endpoint_object() {
         let mut by_endpoint = BTreeMap::new();
         by_endpoint.insert("GET /z".to_string(), counts(1, 0, 1, 0));
         by_endpoint.insert("GET /a".to_string(), counts(2, 1, 0, 1));
@@ -655,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn mck_24_record_tier_record_miss_and_merge_saturate() {
+    fn mck_26_record_tier_record_miss_and_merge_saturate() {
         let mut c = MatchTierCounts::default();
         c.record_tier(Tier::Exact);
         c.record_tier(Tier::Endpoint);

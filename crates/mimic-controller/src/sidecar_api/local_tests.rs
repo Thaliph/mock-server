@@ -180,6 +180,24 @@ async fn dcp_07_a_report_and_a_pull_are_those_of_the_instance_of_the_workload() 
 }
 
 #[tokio::test]
+async fn mis_06_the_local_listener_takes_the_missing_calls_of_a_service() {
+    let s = setup(10_000);
+    let path = format!("/v1/workloads/{}/missing", s.front);
+    let body = br#"{"calls":[{"authority":"users.test:80","count":1,"last_seen":1,"method":"GET","reason":"endpoint","template":"/a"}],"truncated":false}"#;
+    let (status, _) = send(
+        &s.router,
+        Method::POST,
+        &path,
+        Some(&s.token),
+        body.to_vec(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let keys = keys("local", &s.front).unwrap();
+    assert_eq!(hkeys(&keys.missing).await, [s.front.as_str()]);
+}
+
+#[tokio::test]
 async fn dcp_07_other_tokens_workloads_and_routes_are_refused() {
     let s = setup(10_000);
     let path = |deployment: &str, route: &str| format!("/v1/workloads/{deployment}/{route}");
@@ -191,6 +209,7 @@ async fn dcp_07_other_tokens_workloads_and_routes_are_refused() {
                 intermediate_body(deployment),
             ),
             (Method::POST, path(deployment, "report"), push_body()),
+            (Method::POST, path(deployment, "missing"), b"{}".to_vec()),
             (Method::GET, path(deployment, "egress?format=1"), vec![]),
         ]
     };

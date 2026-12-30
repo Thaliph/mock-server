@@ -29,6 +29,7 @@ use crate::mesh::convert::Key;
 use crate::mesh::table::Table;
 use crate::mesh::{Event, Hub, Published};
 use crate::tls::CertSlot;
+use crate::written::Written;
 
 /// The first retry after a failure; it doubles up to [`BACKOFF_MAX`] (GW-14).
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
@@ -92,6 +93,10 @@ struct State {
     unmanaged: BTreeMap<Key, (ObjectKind, String)>,
     /// The state of each Gateway of a mimic class at its last pass, for the gauge.
     states: BTreeMap<Key, GatewayState>,
+    /// The last status of each GatewayClass (no namespace) and Gateway.
+    written: Written,
+    /// When the first status that waits may be written.
+    held: Option<Instant>,
     resync_at: Instant,
 }
 
@@ -142,6 +147,13 @@ fn failure(kind: ObjectKind) -> impl FnOnce(ApiError) -> Failure {
 }
 
 impl State {
+    /// The status `body` of `key` may be written now; else the pass runs again when it may.
+    fn may_write(&mut self, key: &Key, body: &Value) -> bool {
+        let due = self.written.held(key, &body["status"]);
+        self.held = self.held.into_iter().chain(due).min();
+        due.is_none()
+    }
+
     /// `key` may be tried now.
     fn due(&self, key: &Key, at: Instant) -> bool {
         self.failing.get(key).is_none_or(|(_, due)| *due <= at)
@@ -186,6 +198,8 @@ impl Reconciler {
                 conflicts: BTreeSet::new(),
                 unmanaged: BTreeMap::new(),
                 states: BTreeMap::new(),
+                written: Written::default(),
+                held: None,
                 resync_at: Instant::now() + RESYNC,
             }),
             changes: watch::channel(0).0,
@@ -330,6 +344,7 @@ impl Reconciler {
         let mut state = self.state.lock().await;
         let picture = self.picture()?;
         let at = Instant::now();
+        state.held = None;
         if at >= state.resync_at {
             state.applied.clear();
             state.resync_at = at + RESYNC;
@@ -338,13 +353,16 @@ impl Reconciler {
             if !state.due(key, at) {
                 continue;
             }
-            if let Plan::Write(body) = status::class(class, now) {
+            if let Plan::Write(body) = status::class(class, now)
+                && state.may_write(key, &body)
+            {
                 let target = StatusTarget::Class { name: &class.name };
                 if let Err(error) = self.cluster.apply_status(target, &body).await {
                     let kind = "GatewayClass";
                     state.failed(key, &Failure { kind, error }, at);
                     continue;
                 }
+                state.written.wrote(key.clone(), &body["status"]);
             }
             state.failing.remove(key);
         }
@@ -409,6 +427,9 @@ impl Reconciler {
                 || named.contains(key)
         });
         state
+            .written
+            .retain(|key| picture.gateways.contains_key(key) || picture.classes.contains_key(key));
+        state
             .unmanaged
             .retain(|key, _| picture.gateways.contains_key(key));
         state
@@ -426,6 +447,7 @@ impl Reconciler {
             .values()
             .map(|(_, due)| *due)
             .filter(|due| *due > at)
+            .chain(state.held)
             .min();
         Some(retry.map_or(state.resync_at, |due| due.min(state.resync_at)))
     }
@@ -469,6 +491,7 @@ impl Reconciler {
         let programmed = status::programmed(acceptance, &observed);
         if outcome.is_ok()
             && let Plan::Write(body) = status::gateway(gw, acceptance, &observed, now)
+            && state.may_write(&key, &body)
         {
             let target = StatusTarget::Gateway {
                 namespace: &gw.namespace,
@@ -476,6 +499,7 @@ impl Reconciler {
             };
             match self.cluster.apply_status(target, &body).await {
                 Ok(()) => {
+                    state.written.wrote(key.clone(), &body["status"]);
                     if programmed.ok && !status::was_programmed(&gw.observed) {
                         tracing::info!(
                             gateway = name_of(&key),
