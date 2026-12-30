@@ -9927,7 +9927,9 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#380) **Generator series end with the Job.** A finished load test's last values are kept only
   if a scrape happened before its pod ended. The final results are in the `MimicLoadTest` status (§7.8) and, from #991,
   in the "Final …" panels, which the controller feeds for 10 minutes after the end. A run is not there when its
-  `MimicLoadTest` is deleted before the next scrape of the controller.
+  `MimicLoadTest` is deleted before the next scrape of the controller. An account that can write the `status` of
+  a `MimicLoadTest` can put 64 runs that end now in the series, so the runs of the others are not in the panels for
+  about 10 minutes. Give `mimicloadtests/status` to the controller only. The example roles do not give it.
 - (#380) **No resource limits as series.** The memory panels show `process_resident_memory_bytes`
   without the pod's limit, which is a Kubernetes object (kube-state-metrics, outside §9); the panel
   description gives the chart's default limit.
