@@ -163,7 +163,12 @@ pub(crate) fn put_grant(hub: &Hub, name: &str, g: ReferenceGrant) {
     hub.feed_grants(Event::Apply(key(&g.namespace, name), g));
 }
 
-pub(crate) async fn body_of(hub: &Hub, ns: &str, deployment: &str, mode: Mode) -> (String, String) {
+pub(crate) async fn body_of(
+    hub: &Arc<Hub>,
+    ns: &str,
+    deployment: &str,
+    mode: Mode,
+) -> (String, String) {
     match hub
         .answer(ns, "pod", deployment, &move || mode, &[], &|| {})
         .await
@@ -525,10 +530,26 @@ pub(crate) struct Lines(pub(crate) Arc<Mutex<Vec<u8>>>);
 impl Lines {
     /// The captured lines that hold `text`.
     pub(crate) fn count(&self, text: &str) -> usize {
+        self.with(text).len()
+    }
+
+    /// These lines, in order.
+    pub(crate) fn with(&self, text: &str) -> Vec<String> {
         String::from_utf8_lossy(&self.0.lock().unwrap())
             .lines()
             .filter(|l| l.contains(text))
-            .count()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Captures the lines of this thread in `self`, as JSON.
+    pub(crate) fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(self.clone())
+                .finish(),
+        )
     }
 }
 
@@ -554,12 +575,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
 #[tokio::test]
 async fn msh_26_a_truncated_view_is_counted_and_warned_once_per_build_not_per_request() {
     let lines = Lines::default();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .json()
-            .with_writer(lines.clone())
-            .finish(),
-    );
+    let _guard = lines.capture();
     let hub = hub(MeshConfig {
         limits: Limits {
             max_services: 2,
@@ -603,12 +619,7 @@ async fn msh_26_a_truncated_view_is_counted_and_warned_once_per_build_not_per_re
 #[tokio::test]
 async fn rte_10_a_truncated_view_names_the_routes_left_out_in_its_warn() {
     let lines = Lines::default();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .json()
-            .with_writer(lines.clone())
-            .finish(),
-    );
+    let _guard = lines.capture();
     let hub = hub(MeshConfig {
         limits: Limits {
             max_services: 1,

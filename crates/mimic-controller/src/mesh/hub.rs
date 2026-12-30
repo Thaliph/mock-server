@@ -1137,6 +1137,18 @@ impl Hub {
         self.builds.clone()
     }
 
+    /// Tests: the locks of the builds that run or that a request waits for.
+    #[cfg(test)]
+    pub fn turns(&self) -> usize {
+        lock(&self.gates).len()
+    }
+
+    /// Tests: no publication while the result lives.
+    #[cfg(test)]
+    pub fn hold_tables(&self) -> impl Drop + '_ {
+        lock(&self.tables)
+    }
+
     /// Tests: the cache holds exactly what its entries weigh.
     #[cfg(test)]
     pub fn cache_consistent(&self) -> bool {

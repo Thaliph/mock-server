@@ -10801,8 +10801,7 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (§7.13) **A very large scope has pods outside the view.** The view is bounded (§7.9). Calls to a Service that does not
   fit are plain, also when the caller is in `strict` or the Service is strict: the view says nothing about its ClusterIP. A
   strict receiver refuses them, but the first bytes of the call crossed the network without encryption.
-  `mimic_mesh_view_identities_truncated_total` shows it. A later step closes this for a caller in `strict` and for a strict
-  Service (`docs/design/mesh-security.md` §14, step 13).
+  `mimic_mesh_view_identities_truncated_total` shows it. From step 13 of the design, such a call fails and is never plain.
 - (§7.13) **During format 1, an unmarked address keeps this state.** A sidecar that gets format 1 after format 2 keeps what format
   2 said of each address. If Kubernetes gives an address that was unmarked to a marked pod, the caller sends plain traffic to
   this pod. In `permissive`, the pod accepts it. In `strict`, it refuses it. This stops at the next view of format 2.

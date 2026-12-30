@@ -1,7 +1,9 @@
-//! MSH-26: where a view is built, how many at the same time, and in which order they are cached.
+//! MSH-22, MSH-26: where a view is built and published, how many builds run at the same time, and what
+//! the cache keeps of them.
 
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -12,10 +14,10 @@ use mimic_core::mesh::view::FORMAT_2;
 use super::MeshConfig;
 use super::hub::{Answer, Hub};
 use super::metrics::label;
-use super::tests::{hub, put_service, put_slice, slice, svc, synced};
+use super::tests::{Lines, hub, put_service, put_slice, slice, svc, synced};
 use super::tests_gateway::parent_gateway;
 
-async fn ask(hub: &Hub, pod: &str) -> String {
+async fn ask(hub: &Arc<Hub>, pod: &str) -> String {
     let answer = hub
         .answer_format("shop", pod, "pay", FORMAT_2, &|| Mode::None, &[], &|| {})
         .await;
@@ -23,6 +25,16 @@ async fn ask(hub: &Hub, pod: &str) -> String {
         Answer::View(entry) => entry.json.clone(),
         _ => panic!("no view"),
     }
+}
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
 }
 
 fn builds(hub: &Hub) -> u64 {
@@ -110,6 +122,137 @@ async fn msh_26_a_request_that_ends_during_its_build_keeps_the_permit_until_the_
     );
     drop(both);
     ask(&hub, "a").await;
+}
+
+#[tokio::test]
+async fn msh_26_a_build_whose_request_ended_is_cached() {
+    let hub = hub(MeshConfig::default());
+    large(&hub);
+    let gone = |hub: &Arc<Hub>, pod: &'static str| {
+        let hub = hub.clone();
+        async move {
+            let mut request = pin!(ask(&hub, pod));
+            assert!(poll!(request.as_mut()).is_pending());
+        }
+    };
+    // The request ends during its build, as at the timeout of the listener. The next one comes before
+    // the end of the build, and ends too.
+    gone(&hub, "a").await;
+    gone(&hub, "b").await;
+    // With the two permits taken, no build can start.
+    let permits = hub.builds();
+    let _taken = permits.acquire_many(2).await.unwrap();
+    assert_eq!(builds(&hub), 1, "the build of the request that ended");
+    let next = tokio::time::timeout(Duration::from_secs(5), ask(&hub, "a")).await;
+    let view = next.expect("the next request builds nothing");
+    assert!(view.contains("10.1.15.249"));
+    assert_eq!(hub.turns(), 0, "no lock stays");
+}
+
+#[tokio::test]
+async fn msh_26_a_request_waits_for_the_running_build_of_its_view() {
+    let hub = hub(MeshConfig::default());
+    large(&hub);
+    {
+        let mut request = pin!(ask(&hub, "a"));
+        assert!(poll!(request.as_mut()).is_pending());
+    }
+    ask(&hub, "a").await;
+    assert_eq!(builds(&hub), 1, "the build runs one time");
+}
+
+#[tokio::test]
+async fn msh_26_a_namespace_with_many_views_to_build_delays_another_by_one_build() {
+    let lines = Lines::default();
+    let _guard = lines.capture();
+    let hub = hub(MeshConfig::default());
+    synced(&hub);
+    let names: Vec<String> = (0..12).map(|n| format!("web{n:02}")).collect();
+    let mut gateways: Vec<_> = names
+        .iter()
+        .map(|name| parent_gateway("many", name, true, 80))
+        .collect();
+    gateways.push(parent_gateway("shop", "web", true, 80));
+    hub.set_gateways(gateways);
+    hub.publish_now();
+    let published = hub.published();
+    let permits = hub.builds();
+    let mut taken = permits.acquire_many(2).await.unwrap();
+    let mut many: Vec<_> = names
+        .iter()
+        .map(|name| Box::pin(hub.gateway_view(&published, "many", name)))
+        .collect();
+    for request in &mut many {
+        assert!(poll!(request.as_mut()).is_pending());
+    }
+    let mut other = pin!(hub.gateway_view(&published, "shop", "web"));
+    assert!(poll!(other.as_mut()).is_pending());
+    // One permit for all: the order of the builds is the order of the lines.
+    drop(taken.split(1));
+    let (_, shop) = tokio::join!(futures::future::join_all(many), other);
+    assert!(shop.is_some());
+    let order = lines.with("gateway view changed");
+    let place = order.iter().position(|line| line.contains("shop"));
+    assert!(place.is_some_and(|n| n <= 1), "{order:?}");
+    assert_eq!(order.len(), 13, "each view was built");
+    assert_eq!(hub.turns(), 0, "no lock stays");
+}
+
+#[tokio::test]
+async fn msh_26_two_views_of_one_namespace_are_not_built_at_the_same_time() {
+    let hub = hub(MeshConfig::default());
+    large(&hub);
+    let published = hub.published();
+    let mut request = pin!(ask(&hub, "a"));
+    assert!(poll!(request.as_mut()).is_pending());
+    let mut second = pin!(hub.gateway_view(&published, "shop", "none"));
+    assert!(poll!(second.as_mut()).is_pending());
+    assert_eq!(
+        hub.builds().available_permits(),
+        1,
+        "the second build of the namespace took no permit"
+    );
+    // A request that ends while it waits leaves its place too.
+    {
+        let mut third = pin!(hub.gateway_view(&published, "shop", "none"));
+        assert!(poll!(third.as_mut()).is_pending());
+    }
+    let (_, none) = tokio::join!(request, second);
+    assert!(none.is_none());
+    assert_eq!(hub.turns(), 0, "no lock stays");
+}
+
+#[tokio::test]
+async fn msh_22_a_publication_leaves_the_worker_to_the_other_requests() {
+    let hub = hub(MeshConfig {
+        debounce: Duration::from_millis(20),
+        ..MeshConfig::default()
+    });
+    synced(&hub);
+    let run = tokio::spawn(hub.clone().run());
+    tokio::task::yield_now().await;
+    // A thread holds the objects for 1 s: a publication lasts as long.
+    let held = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::spawn({
+        let (hub, held) = (hub.clone(), held.clone());
+        move || {
+            let _tables = hub.hold_tables();
+            held.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(1));
+            held.store(false, Ordering::SeqCst);
+        }
+    });
+    until("the objects are held", || held.load(Ordering::SeqCst)).await;
+    hub.dirty();
+    let mut turns = 0;
+    while held.load(Ordering::SeqCst) {
+        turns += 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    thread.join().unwrap();
+    assert!(turns > 20, "the publication held the worker: {turns} turns");
+    until("one publication", || hub.published().epoch == 1).await;
+    run.abort();
 }
 
 #[tokio::test]
