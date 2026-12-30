@@ -931,7 +931,8 @@ Everything below except the capture tap, content decoding and the recorder threa
   - *Match.* The sidecar reads the segments of a path one after the other, and follows the declared
     paths. A segment equal to a declared literal at this position is this literal, also when its
     value is id-like. Else, when a declared path has a parameter at this position, the segment is
-    this parameter. Else "Path templating" applies. So the first segments of a longer path also
+    this parameter, unless the segment is empty: a path parameter is never empty, so `/products/` (the
+    list) stays apart from `/products/{sku}`. Else "Path templating" applies. So the first segments of a longer path also
     follow the entries. A declared literal comes before a declared parameter.
   - *Limit of literals.* A declared literal does not count for `MIMIC_DISCOVERY_MAX_LITERALS`, and
     an absorbing node keeps it as a literal.
@@ -940,7 +941,8 @@ Everything below except the capture tap, content decoding and the recorder threa
     merges without them: a declared literal can then go into the parameter. A literal that a report holds at the place of a declared parameter goes
     into the parameter: a pod that does not have the entry yet can send it. The reverse is not
     possible: what a parameter holds has lost its value, and it stays in the parameter until it
-    expires or until a reset.
+    expires or until a reset. After the removal of an entry, "Path templating" applies to the next
+    calls, and what is in a parameter stays there.
   - *gRPC.* The path of a gRPC call is the name of its method and is never templated: the contract
     (§6.5) needs no entry.
   - *Not in this version.* mimic does not read an OpenAPI document to make the entries.
@@ -1559,7 +1561,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   controller leaves out an entry that is not valid. It writes one WARN `discovery path refused`
   (`namespace`, `name`, `refused`) for each change of a list. It writes one WARN `discovery paths
   truncated` (`namespace`, `deployment`, `entries`, `kept`) for each admission that cuts the union, and one for each
-  streak of egress pulls of external sidecars. The webhook gives the union to pods created
+  streak of egress pulls of external sidecars. In an item for `*` (§7, #985), the list has no effect. The webhook gives the union to pods created
   afterwards in `MIMIC_DISCOVERY_PATHS`),
   from F10 `spec.mock.latencyFactor` (number, 0–100, default 1, §8; the controller rounds it
   to the nearest hundredth, halves up) and
@@ -2697,7 +2699,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     `last_seen` is `YYYY-MM-DD` or absent, `document` is the id of the §7.6 document that holds
     the endpoint. (#986) `parameters` tells, for each parameter of the template in order, why it is
     one: `declared` (§6 "Declared paths"), `limit` (more literals than the limit) or `value`
-    (id-like values). It is absent without a parameter. Beside `endpoints`, `merges` is
+    (id-like values, or an entry that was removed). It is absent without a parameter. Beside `endpoints`, `merges` is
     `[{"direction", "port" or "authority", "template", "literals", "limit", "merged"}]`, one entry
     for each place where literals became one parameter (`merged` `true`) or can soon do so
     (`false`: at least three quarters of `limit`). `template` is the path after the merge,
@@ -3310,7 +3312,8 @@ held, measured and summarised, never used to answer a request.
 
     The entries are separated by `,`. An empty list is an empty value. An entry has at most 253
     bytes (64 for a name of `spec.discovery.redact`, 256 for a path). Thus the four values together
-    have at most 150 652 bytes. If a union has more entries than the table permits, the controller refuses
+    have at most 150 652 bytes. The controller cuts `Mimic-Discovery-Paths` to its first 64 entries, as for a
+    pod (§7). For the three other lists: if a union has more entries than the table permits, the controller refuses
     this list. It does not cut the list. The answer does not carry the header of the list, and
     the pull does not fail. The controller writes one WARN `workload list refused` (`namespace`,
     `deployment`, `header`, `entries`, `max`) per streak. The lists are not part of the `ETag`
@@ -5953,7 +5956,9 @@ Terms of this section:
   - *Declared paths* (#986). `spec.discovery.paths` is the fourth list, with the variable
     `MIMIC_DISCOVERY_PATHS`. Until an answer carries `Mimic-Discovery-Paths`, only the variable
     applies, and the sidecar records. A union of more than 64 entries is cut (§7), not refused. A controller older
-    than #986 sends no such header: the sidecar writes the WARN `workload list missing` once.
+    than #986 sends no such header. The store (§7.3) knows the entries of `spec.discovery.paths` only:
+    a declared literal that is only in the variable can go into the parameter there, when its place passes the limit.
+    With no such header, the sidecar writes the WARN `workload list missing` once.
 - **Root.** The external sidecar gets its root before it is ready:
   1. If `MIMIC_TRUST_DIR/state/root.pem` holds a certificate, the sidecar uses it.
   2. Else the sidecar asks for an intermediate for at most 10 s. It writes the `root` of the
@@ -6343,7 +6348,8 @@ holder that restarts. The other containers do not move to it.
   - `spec`: valid for the schema of the `MimicWorkload` CRD of the chart (§7). The controller
     checks the types, the enumerations, the patterns and the ranges of the schema. A key that
     the schema does not have is not valid. (#986) An entry of `spec.discovery.paths` that a redaction
-    detector catches is also not valid, although the pattern of the schema permits it;
+    detector catches is also not valid, although the pattern of the schema permits it. The same is
+    true for more than 32 segments and for an authority that is not in the form of §6.1 (for example the port `080`);
   - no `spec.vm`;
   - no other key than `apiVersion`, `kind`, `metadata`, `spec` and `status`. For another key,
     `field` is that key. Thus a `mode` beside `spec` is an error.
@@ -13892,11 +13898,11 @@ The spec text is §7.2, §7.3, §7.5 and §8 "Missing calls". Levels are as in �
 | ID | Criterion |
 |---|---|
 | PTH-01 | **U.** The grammar of an entry (§6 "Declared paths"). `/products/{sku}`, `/products/product-search-1`, a trailing slash, `users.shop.svc:8080/users/{id}` and an IPv6 authority are valid. These are not valid: an empty text, `/`, no first slash, an authority without a port or in upper case, a port only, an empty segment in the middle, `{}`, text around `{…}`, `?`, `%`, `,`, `@`, a segment that a redaction detector catches, 257 bytes, 33 segments. A list of 65 entries or with one entry that is not valid is refused, and the message gives the number of the entry, not its text. |
-| PTH-02 | **U.** Priority. With `/products/{sku}` and `/products/product-search-1`, the calls `/products/ab`, `/products/cd` and `/products/product-search-1` give two endpoints, and `/products/ab/reviews` is below the parameter. Without the entries they are two literals and one parameter. Another place keeps the rules of "Path templating". The second call to an endpoint is not a new endpoint. An entry with an authority applies to this authority only, and an inbound entry does not apply to outbound calls. |
+| PTH-02 | **U.** Priority. `/products/` stays apart from `/products/{sku}`, and `/django/` from `/django/{id}/`, also in a report that is stored already. With `/products/{sku}` and `/products/product-search-1`, the calls `/products/ab`, `/products/cd` and `/products/product-search-1` give two endpoints, and `/products/ab/reviews` is below the parameter. Without the entries they are two literals and one parameter. Another place keeps the rules of "Path templating". The second call to an endpoint is not a new endpoint. An entry with an authority applies to this authority only, and an inbound entry does not apply to outbound calls. |
 | PTH-03 | **U.** Literals and order. Under a limit of 2, two declared literals and two others do not merge. After a third other literal, the others are one parameter and the declared ones stay, also after the JSON, the split, the join and the redaction of the report without the entries. `proptest`, 5000 cases: with a random set of entries, the report does not depend on the order of the calls nor on the order of the merges, the merge that reads JSON gives the same report, and a second application of the entries changes nothing. |
 | PTH-04 | **U.** Entries that come later. The literals that a report holds at the place of a declared parameter go into the parameter, at each depth. No count is lost. |
-| PTH-05 | **U.** Causes and preview. The cause of each parameter is `declared`, `limit` or `value`. With a limit of 4, a place with three literals that are not declared is in the list with `merged` `false`, and with `merged` `true` after the fifth. A place with a declared parameter is not in the list. A report with 500 places that merged and have no endpoint gives none of them. A report with more than 64 places gives 64 and says that there are more. |
-| PTH-06 | **I.** Delivery. The union of the valid entries is sorted, without duplicates, and cut to 64. The webhook sets `MIMIC_DISCOVERY_PATHS`, absent without an entry. A list that is not valid makes the sidecar exit 2 before it listens, and the message does not hold the entry. A pull of an external sidecar carries `Mimic-Discovery-Paths`, and the in-cluster listener does not send it. The external sidecar applies it with no restart: the next call goes to the declared parameter, with the literal that was there before. A value that is not valid keeps the list held, with one WARN. |
+| PTH-05 | **U.** Causes and preview. The cause of each parameter is `declared`, `limit` or `value`. A place that merged before its declaration has `declared`. With a limit of 4, a place with three literals that are not declared is in the list with `merged` `false`, and with `merged` `true` after the fifth. A place with a declared parameter is not in the list. A report with 500 places that merged and have no endpoint gives none of them. A report with more than 64 places gives 64 and says that there are more. |
+| PTH-06 | **I.** Delivery. The union of the valid entries is sorted, without duplicates, and cut to 64. The webhook sets `MIMIC_DISCOVERY_PATHS`, absent without an entry. A list that is not valid makes the sidecar exit 2 before it listens, and the message does not hold the entry. A pull of an external sidecar carries `Mimic-Discovery-Paths`, and the in-cluster listener does not send it. A union of 66 entries in two `MimicWorkload`s gives the first 64, with one WARN for two pulls. An entry of the variable applies with each value of the header. The external sidecar applies it with no restart: the next call goes to the declared parameter, with the literal that was there before. A value that is not valid keeps the list held, with one WARN. |
 | PTH-07 | **I** (controller, real Valkey). A stored report has two literals. After the `MimicWorkload` gets the entry, the next push puts them in the parameter, once for each set of entries. A push of a pod without the entry gives no new literal there. A declared literal stays when its place passes the limit, also at the pushes after. |
 | PTH-08 | **I** (controller, real Valkey) and **E** (`scripts/e2e.sh`, the CRD). `GET /v1/workloads/<ns>/<dep>/endpoints` gives `parameters`, `merges` and `merges_truncated` as §7.5 says. The CRD takes `spec.discovery.paths`, and refuses an entry without a first slash, an entry with `?`, and 65 entries. |
 | PTH-09 | **C.** The CTL-22 fuzz target also applies declared paths, some of them from the input, to each merge result: no panic, the report passes the structural check, a second application changes nothing, and the list of places has at most 64 entries. The DCP-04 target has `spec.discovery.paths` in its valid file. Same CI schedule as DSC-23. |

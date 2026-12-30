@@ -733,6 +733,7 @@ async fn pth_06_an_external_sidecar_follows_the_paths_of_the_pull() {
     let discovery = discovery();
     let options = Options {
         external: true,
+        paths: Some("users.test:8080/own/{id}"),
         mode: Some(mimic_core::Mode::Discovery),
         dest: OK,
         discovery: Some(discovery.tap()),
@@ -760,6 +761,13 @@ async fn pth_06_an_external_sidecar_follows_the_paths_of_the_pull() {
     // The new path takes the literal that was there too.
     eventually("one endpoint", || templates() == ["/items/{items_id}"]).await;
 
+    // An entry of the variable applies with the list of the pull.
+    status(&rig, "users.test", "/own/ab").await;
+    eventually("the variable applies too", || {
+        templates() == ["/items/{items_id}", "/own/{own_id}"]
+    })
+    .await;
+
     // A list that is not valid changes nothing.
     api.answer_with(vec![(PATHS, "items".into())]).await;
     assert_eq!(logged(&rig, "workload list invalid").len(), 1);
@@ -772,8 +780,8 @@ async fn pth_06_an_external_sidecar_follows_the_paths_of_the_pull() {
             .map(|e| e.stats.statuses.values().sum::<u64>())
             .sum()
     };
-    eventually("three calls", || total() == 3).await;
-    assert_eq!(templates(), ["/items/{items_id}"]);
+    eventually("four calls", || total() == 4).await;
+    assert_eq!(templates(), ["/items/{items_id}", "/own/{own_id}"]);
 }
 
 #[tokio::test]

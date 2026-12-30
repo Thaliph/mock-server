@@ -96,6 +96,7 @@ fn pth_01_the_grammar_of_an_entry() {
         "/a@example.com",
         // A redaction detector catches it: it is never a literal of a template.
         "/keys/AKIAIOSFODNN7EXAMPLE",
+        "sk-0a1b2c3d4e5f6a7b8c9d:80/a",
         &long,
         &deep,
     ] {
@@ -162,6 +163,30 @@ fn pth_02_a_declared_path_comes_before_the_heuristics() {
             vec!["declared"]
         ]
     );
+}
+
+#[test]
+fn pth_02_an_empty_segment_is_not_a_declared_parameter() {
+    let seen = [
+        "/products/",
+        "/products/ab",
+        "/django/",
+        "/django/ab/",
+        "/products/cd",
+    ];
+    let declared = ["/products/{sku}", "/django/{id}/"];
+    let want = [
+        "/django/",
+        "/django/{django_id}/",
+        "/products/",
+        "/products/{products_id}",
+    ];
+    assert_eq!(templates(&recorded(1, &declared, &seen)), want);
+    // The same for a report that is stored already.
+    let mut stored = recorded(32, &[], &seen);
+    stored.set_paths(Arc::new(Paths::new(declared)));
+    stored.apply_paths();
+    assert_eq!(templates(&stored), want);
 }
 
 #[test]
@@ -255,6 +280,17 @@ fn pth_04_paths_declared_later_apply_to_what_is_stored() {
     );
     let total: u64 = report.endpoints().iter().map(|e| e.stats.total()).sum();
     assert_eq!(total, 3);
+    // Below a parameter that was there before.
+    let mut deep = recorded(32, &[], &["/orders/42/items/ab", "/orders/42/items/cd"]);
+    deep.set_paths(Arc::new(Paths::new(["/orders/{id}/items/{item}"])));
+    deep.apply_paths();
+    assert_eq!(templates(&deep), ["/orders/{orders_id}/items/{items_id}"]);
+    // A place that merged before the declaration has the cause of the declaration.
+    let mut merged = recorded(1, &[], &["/a/b", "/a/c"]);
+    assert_eq!(causes(&merged), [["limit"]]);
+    merged.set_paths(Arc::new(Paths::new(["/a/{x}"])));
+    merged.apply_paths();
+    assert_eq!(causes(&merged), [["declared"]]);
     // Stable: a second pass changes nothing.
     let once = report.clone();
     report.apply_paths();
@@ -300,6 +336,13 @@ fn pth_05_the_list_of_places_has_a_limit_and_leaves_out_the_empty_ones() {
     let templates: Vec<_> = folds.iter().map(|f| f.template.as_str()).collect();
     assert_eq!((templates, truncated), (vec!["/a/{a_id}"], false));
 
+    // The node has an endpoint, and the place below it is empty.
+    let mut value: serde_json::Value =
+        serde_json::from_str(&recorded(1, &[], &["/a"]).to_json().unwrap()).unwrap();
+    value["scopes"]["inbound"]["8080"]["root"]["literals"]["a"]["absorbing"] = true.into();
+    let report = Report::parse_checked(&value.to_string(), 256, 64).unwrap();
+    assert_eq!(report.folds(1000), (vec![], false));
+
     // More places with an endpoint than the limit.
     let paths: Vec<String> = (0..70)
         .flat_map(|i| [format!("/p/k{i}x/a"), format!("/p/k{i}x/b")])
@@ -327,6 +370,7 @@ fn path() -> impl Strategy<Value = String> {
         Just("d"),
         Just("7"),
         Just("product-search-1"),
+        Just(""),
     ];
     proptest::collection::vec(segment, 1..5).prop_map(|s| format!("/{}", s.join("/")))
 }

@@ -305,6 +305,8 @@ The sidecar gets these keys of the `MimicWorkload` from the controller, and appl
   controller refuses the list. It logs WARN `workload list refused`, and the sidecar keeps the list that it has. After a
   restart it has none, and logs WARN `workload list missing`: it decrypts no TLS, or records nothing, until the list is
   correct. `spec.discovery.paths` is different: only the first 64 entries apply (WARN `discovery paths truncated`).
+- Write the paths in the `MimicWorkload`, not only in the variable: the controller, which puts the reports together,
+  does not know the variable.
 
 ### Outages, restarts and changes
 
@@ -587,7 +589,7 @@ request of the VM listener, with `listener: vm`, and counts it in `mimic_vm_api_
 |---|---|
 | `report push failed` with `status` 401 | The token expired, its Secret was deleted, or its audience is not `mimic.platform.io`. |
 | `report push failed` with `status` 403 | No `MimicWorkload` of this namespace has this `spec.deployment` and this `spec.vm.serviceAccountName`. Or the token is not bound to a Secret. |
-| `workload list missing` | A list of the `MimicWorkload`s has too many entries, see [Keys that add to a variable](#keys-that-add-to-a-variable). The controller logs `workload list refused`. |
+| `workload list missing` | A list of the `MimicWorkload`s has too many entries, see [Keys that add to a variable](#keys-that-add-to-a-variable). The controller logs `workload list refused`. Or the controller is older than the sidecar and does not know the list in `header`: update it. |
 | A certificate error | `MIMIC_CONTROLLER_CA` or `MIMIC_CONTROLLER_SERVER_NAME` is not correct. |
 | Connection timeouts to the controller | The source address is not in `vm.sourceRanges`, or the node of the `NodePort` runs no ready controller pod. |
 | `mimic-sidecar.service` stays in `activating`, and calls get `599` with `mock_miss: mode_unknown` | The sidecar got no mode from the controller. The WARN `egress pull failed` gives the cause, for example the `status` 401 or 403 of the lines above. |

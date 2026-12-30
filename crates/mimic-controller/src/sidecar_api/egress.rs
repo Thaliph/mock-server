@@ -531,10 +531,9 @@ const MOCK_MATCH: HeaderName = HeaderName::from_static("mimic-mock-match");
 const MOCK_MATCH_HEADERS: HeaderName = HeaderName::from_static("mimic-mock-match-headers");
 const DISCOVERY_UNTIL: HeaderName = HeaderName::from_static("mimic-discovery-until");
 const RELAYED: HeaderName = HeaderName::from_static("mimic-relayed");
+const PATHS: &str = "mimic-discovery-paths";
 /// The workload lists of an external sidecar and the most entries of each (spec §7.7, #887), in the
 /// order of [`crate::workloads::WorkloadCache::lists`].
-const PATHS: &str = "mimic-discovery-paths";
-
 const LISTS: [(&str, usize); 4] = [
     ("mimic-mock-passthrough", 256),
     ("mimic-tls-exclude", 256),

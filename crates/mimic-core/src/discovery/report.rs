@@ -1989,8 +1989,11 @@ pub const MAX_FOLDS: usize = 64;
 impl Node {
     /// Whether an endpoint is at this node or below it.
     fn has_endpoint(&self) -> bool {
-        !self.endpoints.is_empty()
-            || self.param.as_deref().is_some_and(Node::has_endpoint)
+        !self.endpoints.is_empty() || self.has_endpoint_below()
+    }
+
+    fn has_endpoint_below(&self) -> bool {
+        self.param.as_deref().is_some_and(Node::has_endpoint)
             || self.literals.values().any(Node::has_endpoint)
     }
 
@@ -2003,7 +2006,7 @@ impl Node {
         prefix: &mut Vec<Seg>,
         out: &mut impl FnMut(&[Seg], usize, bool) -> bool,
     ) -> bool {
-        if !self.has_endpoint() {
+        if !self.has_endpoint_below() {
             return true;
         }
         let literals = self.loose(at);

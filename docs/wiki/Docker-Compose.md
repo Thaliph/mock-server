@@ -475,6 +475,7 @@ nothing, and mocks or closes the calls to these destinations like the other call
 `MIMIC_MOCK_PASSTHROUGH: events,172.30.0.10` in `environment` of `<svc>-mimic`, then do `docker compose up -d --wait`. The
 entries of the variable and of the file add up. The same is true for `tls.exclude` and `MIMIC_TLS_EXCLUDE`, and for
 `discovery.redact` and `MIMIC_DISCOVERY_REDACT_NAMES`, and for `discovery.paths` and `MIMIC_DISCOVERY_PATHS`.
+Write the paths in the file: the controller, which puts the reports together, does not know the variable.
 
 ## Logs, metrics and APIs for a program
 

@@ -369,6 +369,37 @@ fn dsc_19_invalid_discovery_values_exit_2_before_listening() {
     }
 }
 
+/// PTH-06: the variable of a pod applies to the inbound calls.
+#[tokio::test]
+async fn pth_06_the_variable_declares_the_inbound_paths() {
+    let _logs = capture_logs();
+    let app = app().await;
+    let env = mimic_runtime::config::Env::from_pairs([(
+        "MIMIC_DISCOVERY_PATHS".to_string(),
+        "/users/{id},/users/7".to_string(),
+    )]);
+    let discovery = start(&DiscoveryConfig::from_env(&env).unwrap());
+    let f = fixture_discovery(Direction::Inbound, &discovery, move |_| Some(app)).await;
+    for user in ["ab", "cd", "7"] {
+        let request =
+            format!("GET /users/{user} HTTP/1.1\r\nHost: svc.ns:8080\r\nConnection: close\r\n\r\n");
+        call(f.addr, request.as_bytes()).await;
+    }
+    counted(
+        &f.metrics,
+        "mimic_discovery_exchanges_total{direction=\"inbound\",result=\"recorded\"} 3",
+    )
+    .await;
+    let port = app.port();
+    assert_eq!(
+        templates(&discovery.report()),
+        [
+            format!("Inbound {port} GET /users/7"),
+            format!("Inbound {port} GET /users/{{users_id}}"),
+        ]
+    );
+}
+
 /// PTH-06: a path that redaction refuses is not in the message of the exit.
 #[test]
 fn pth_06_a_refused_path_is_not_written() {

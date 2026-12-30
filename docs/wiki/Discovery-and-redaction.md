@@ -59,7 +59,7 @@ spec:
   calls that the service makes to this destination. Use the authority that the endpoint list shows.
 - A fixed segment comes before a parameter. A fixed segment that you declare never merges with the others.
 - With `/products/{sku}`, each other value at this place is the parameter. Declare each fixed route that you want to keep
-  there.
+  there. The list `/products/` with a slash at the end stays apart.
 - The name in `{…}` has no effect: the endpoint list shows `{products_id}`.
 - At most 64 entries for each deployment. gRPC paths need none.
 - In Kubernetes, the entries apply to pods created afterwards (`kubectl rollout restart`). The controller applies them

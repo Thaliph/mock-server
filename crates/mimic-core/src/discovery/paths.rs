@@ -45,12 +45,17 @@ pub(super) fn step(at: At<'_>, segment: &str) -> Step {
     }
 }
 
-/// Whether a declared path has the literal `segment` at `at`.
+/// Whether the literal `segment` stays apart at `at`: a declared path has it, or it is the empty
+/// segment beside a declared parameter. A path parameter is never empty: `/products/` is the list,
+/// not one of the products.
 pub(super) fn names(at: At<'_>, segment: &str) -> bool {
-    at.is_some_and(|tree| tree.literals.contains_key(segment))
+    at.is_some_and(|tree| {
+        tree.literals.contains_key(segment) || (segment.is_empty() && tree.param.is_some())
+    })
 }
 
-/// Whether a declared path has a parameter at `at`: each segment it does not name is that one.
+/// Whether a declared path has a parameter at `at`: each segment that [`names`] refuses is
+/// that one.
 pub(super) fn takes_any(at: At<'_>) -> bool {
     at.is_some_and(|tree| tree.param.is_some())
 }
@@ -63,7 +68,11 @@ pub(super) fn below_param(at: At<'_>) -> At<'_> {
 /// The position below the literal `segment`. One that is not declared can become the parameter
 /// later: it has the position of the parameter, so that the order of the merges changes nothing.
 pub(super) fn below<'a>(at: At<'a>, segment: &str) -> At<'a> {
-    at?.literals.get(segment).or_else(|| below_param(at))
+    let named = at?.literals.get(segment);
+    if segment.is_empty() {
+        return named;
+    }
+    named.or_else(|| below_param(at))
 }
 
 /// The declared paths of a deployment.
