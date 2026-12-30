@@ -351,11 +351,14 @@ ldt_19_check() {
   [[ $(jq '.requests | length' "$WORK/browse.json") -gt 0 ]] || fail "ldt_19: the browser recorded no request"
   [[ $(jq '[.buttons[] | select(test("try it out|execute"; "i"))] | length' "$WORK/browse.json") == 0 ]] \
     || fail "ldt_19: a Try it out or Execute button is shown"
-  # The rows: run A is Succeeded/Completed with requests, run B is Aborted/ModeLeft (the cells: name, phase, reason, start,
-  # end, requests, missed, statuses, errors, RPS, p99).
-  jq -e --arg a ldt16-a --arg b ldt16-b '
-    ([.rows[] | select(.[0] == $a and .[1] == "Succeeded" and .[2] == "Completed" and ((.[5] | tonumber? // 0) > 0))] | length == 1)
-    and ([.rows[] | select(.[0] == $b and .[1] == "Aborted" and .[2] == "ModeLeft")] | length == 1)' "$WORK/browse.json" >/dev/null \
+  # The rows: run A is Succeeded/Completed with requests, run B is Aborted/ModeLeft (the cells: name, run id, phase,
+  # reason, start, end, requests, missed, statuses, errors, RPS, p99).
+  local id_a id_b
+  id_a=$(job_of mck-19 ldt16-a) || fail "ldt_19: no run id of run A"
+  id_b=$(job_of mck-19 ldt16-b) || fail "ldt_19: no run id of run B"
+  jq -e --arg a ldt16-a --arg b ldt16-b --arg ia "${id_a#mimic-load-}" --arg ib "${id_b#mimic-load-}" '
+    ([.rows[] | select(.[0] == $a and .[1] == $ia and .[2] == "Succeeded" and .[3] == "Completed" and ((.[6] | tonumber? // 0) > 0))] | length == 1)
+    and ([.rows[] | select(.[0] == $b and .[1] == $ib and .[2] == "Aborted" and .[3] == "ModeLeft")] | length == 1)' "$WORK/browse.json" >/dev/null \
     || fail "ldt_19: the Load tests table lacks run A (Succeeded/Completed with requests) or run B (Aborted/ModeLeft)"
   if found -F -e "$canary" "$WORK/browse.json"; then fail "ldt_19: a canary of the credentials Secret is on the deployment page"; fi
   # exp_16: the Load tests tab lists both runs and the link of run A opens its run page with the endpoint table.
@@ -365,9 +368,9 @@ ldt_19_check() {
   [[ $(jq '.violations | length' "$WORK/browse-tab.json") == 0 ]] || fail "exp_16: CSP violations on the Load tests tab"
   [[ $(jq --arg o "http://localhost:$UI_PORT/" '[.requests[] | select((startswith($o) or startswith("data:")) | not)] | length' "$WORK/browse-tab.json") == 0 ]] \
     || fail "exp_16: the Load tests tab requested something outside the read API"
-  jq -e --arg a ldt16-a --arg b ldt16-b '
-    ([.rows[] | select(.[1] == $a and .[2] == "Succeeded" and .[3] == "Completed")] | length == 1)
-    and ([.rows[] | select(.[1] == $b and .[2] == "Aborted" and .[3] == "ModeLeft")] | length == 1)' "$WORK/browse-tab.json" >/dev/null \
+  jq -e --arg a ldt16-a --arg b ldt16-b --arg ia "${id_a#mimic-load-}" --arg ib "${id_b#mimic-load-}" '
+    ([.rows[] | select(.[1] == $a and .[2] == $ia and .[3] == "Succeeded" and .[4] == "Completed")] | length == 1)
+    and ([.rows[] | select(.[1] == $b and .[2] == $ib and .[3] == "Aborted" and .[4] == "ModeLeft")] | length == 1)' "$WORK/browse-tab.json" >/dev/null \
     || fail "exp_16: the Load tests tab lacks run A (Succeeded/Completed) or run B (Aborted/ModeLeft): $(jq -c .rows "$WORK/browse-tab.json")"
   local run_href
   run_href=$(jq -r --arg a ldt16-a '[.links[] | select(.text == $a)][0].href' "$WORK/browse-tab.json")

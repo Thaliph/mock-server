@@ -9,6 +9,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Identity of a load test run (#991).** Each run has a run id, the first 12 hex digits of its uid. The generator metrics
+  (label `run`), the dashboard, the page and the read API use it, so two runs with one name stay apart. The controller also
+  gives the final results of the last runs as metrics, so a run that is shorter than the scrape interval is in the dashboard.
 - **OTLP collector passthrough preflight check (#984).** Added `mimic_core::mock::otlp::check_otlp_passthrough` and
   read-only `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` to verify `spec.mock.passthrough` (HTTP, HTTPS,
   cleartext gRPC ClusterIP, gRPC+TLS SNI, malformed entries) and optional strict load isolation `allowedPassthrough`

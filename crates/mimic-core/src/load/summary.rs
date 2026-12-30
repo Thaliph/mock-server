@@ -21,6 +21,18 @@ pub enum Class {
     C5xx,
 }
 
+impl Class {
+    /// The value of the label `result`, as in the results.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Class::C2xx => "2xx",
+            Class::C3xx => "3xx",
+            Class::C4xx => "4xx",
+            Class::C5xx => "5xx",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ErrorKind {
@@ -30,6 +42,20 @@ pub enum ErrorKind {
     Protocol,
     Refused,
     Unverified,
+}
+
+impl ErrorKind {
+    /// The value of the label `result`, as in the results.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ErrorKind::Timeout => "timeout",
+            ErrorKind::Connect => "connect",
+            ErrorKind::Reset => "reset",
+            ErrorKind::Protocol => "protocol",
+            ErrorKind::Refused => "refused",
+            ErrorKind::Unverified => "unverified",
+        }
+    }
 }
 
 /// A key of `mimicErrors`: one of [`Reason::trusted_inbound`], ordered and written as its
