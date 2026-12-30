@@ -163,12 +163,7 @@ pub(crate) fn put_grant(hub: &Hub, name: &str, g: ReferenceGrant) {
     hub.feed_grants(Event::Apply(key(&g.namespace, name), g));
 }
 
-pub(crate) async fn body_of(
-    hub: &Arc<Hub>,
-    ns: &str,
-    deployment: &str,
-    mode: Mode,
-) -> (String, String) {
+pub(crate) async fn body_of(hub: &Hub, ns: &str, deployment: &str, mode: Mode) -> (String, String) {
     match hub
         .answer(ns, "pod", deployment, &move || mode, &[], &|| {})
         .await
@@ -485,9 +480,8 @@ async fn msh_26_deployments_with_the_same_inputs_share_one_view_and_one_build() 
 async fn msh_26_the_cache_is_bounded_least_recently_used_first_and_an_evicted_view_is_rebuilt() {
     let probe = hub(MeshConfig::default());
     namespaces(&probe, 1, 20);
-    body_of(&probe, "ns0", "a", Mode::None).await;
-    let one = probe.metrics().cache_bytes.get() as u64;
-    // Room for two views of that size with their gzip copies, not three.
+    let one = body_of(&probe, "ns0", "a", Mode::None).await.1.len() as u64;
+    // Room for two views of that size, not three.
     let hub = hub(config_with(one * 2 + one / 2));
     namespaces(&hub, 3, 20);
     let builds = |h: &Hub| {
@@ -531,28 +525,10 @@ pub(crate) struct Lines(pub(crate) Arc<Mutex<Vec<u8>>>);
 impl Lines {
     /// The captured lines that hold `text`.
     pub(crate) fn count(&self, text: &str) -> usize {
-        self.with(text).len()
-    }
-
-    /// These lines, in order.
-    pub(crate) fn with(&self, text: &str) -> Vec<String> {
         String::from_utf8_lossy(&self.0.lock().unwrap())
             .lines()
             .filter(|l| l.contains(text))
-            .map(str::to_string)
-            .collect()
-    }
-
-    /// Captures the lines of this thread in `self`, as JSON, and those of the builds that it asks for.
-    pub(crate) fn capture(&self) -> tracing::subscriber::DefaultGuard {
-        // With the global subscriber first, the other tests turn no callsite off.
-        drop(crate::webhook::tests::capture_logs());
-        tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .json()
-                .with_writer(self.clone())
-                .finish(),
-        )
+            .count()
     }
 }
 
@@ -578,7 +554,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
 #[tokio::test]
 async fn msh_26_a_truncated_view_is_counted_and_warned_once_per_build_not_per_request() {
     let lines = Lines::default();
-    let _guard = lines.capture();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(lines.clone())
+            .finish(),
+    );
     let hub = hub(MeshConfig {
         limits: Limits {
             max_services: 2,
@@ -622,7 +603,12 @@ async fn msh_26_a_truncated_view_is_counted_and_warned_once_per_build_not_per_re
 #[tokio::test]
 async fn rte_10_a_truncated_view_names_the_routes_left_out_in_its_warn() {
     let lines = Lines::default();
-    let _guard = lines.capture();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(lines.clone())
+            .finish(),
+    );
     let hub = hub(MeshConfig {
         limits: Limits {
             max_services: 1,
@@ -695,36 +681,45 @@ async fn msh_27_a_relist_replaces_what_the_watch_held_and_a_delete_removes_its_k
 
 #[tokio::test]
 async fn msh_26_the_gzip_copy_of_a_cached_view_is_counted_in_the_cache() {
-    async fn view(hub: &Arc<Hub>) -> Arc<super::Entry> {
-        namespaces(hub, 1, 20);
-        let answer = hub
-            .answer("ns0", "pod", "a", &|| Mode::None, &[], &|| {})
-            .await;
-        match answer {
-            Answer::View(entry) => entry,
-            _ => panic!("no view"),
-        }
-    }
-    let first = hub(MeshConfig::default());
-    let entry = view(&first).await;
-    let size = entry.json.len() + entry.gzip.len();
-    assert!(entry.gzip.len() > 20 && entry.gzip.len() < entry.json.len());
-    assert_eq!(first.metrics().cache_bytes.get() as usize, size);
-    // The bound holds the two copies, to the byte.
-    for (bytes, cached) in [(size, size), (size - 1, 0)] {
-        let hub = hub(config_with(bytes as u64));
-        view(&hub).await;
-        assert_eq!(hub.metrics().cache_bytes.get() as usize, cached);
-    }
+    let hub = hub(MeshConfig::default());
+    namespaces(&hub, 1, 20);
+    let Answer::View(entry) = hub
+        .answer("ns0", "pod", "a", &|| Mode::None, &[], &|| {})
+        .await
+    else {
+        panic!("no view");
+    };
+    let plain = hub.metrics().cache_bytes.get() as usize;
+    assert_eq!(plain, entry.json.len());
+    hub.compress(&entry);
+    hub.compress(&entry);
+    assert_eq!(
+        hub.metrics().cache_bytes.get() as usize,
+        entry.json.len() + entry.gzip().len(),
+        "counted once"
+    );
+    // Over the budget with its copy: the view is served and dropped from the cache.
+    let small = super::hub::Hub::new(
+        config_with(entry.json.len() as u64 + 1),
+        MeshMetrics::default(),
+    );
+    namespaces(&small, 1, 20);
+    let Answer::View(entry) = small
+        .answer("ns0", "pod", "a", &|| Mode::None, &[], &|| {})
+        .await
+    else {
+        panic!("no view");
+    };
+    small.compress(&entry);
+    assert_eq!(small.metrics().cache_bytes.get(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn msh_26_concurrent_replacement_and_eviction_keep_the_cache_count_exact() {
+async fn msh_26_concurrent_gzip_replacement_and_eviction_keep_the_cache_count_exact() {
     let probe = hub(MeshConfig::default());
     namespaces(&probe, 1, 20);
-    body_of(&probe, "ns0", "a", Mode::None).await;
-    let one = probe.metrics().cache_bytes.get() as u64;
-    // Room for two views, four namespaces competing.
+    let one = body_of(&probe, "ns0", "a", Mode::None).await.1.len() as u64;
+    // Room for about two views with their copies, four namespaces competing.
     let hub = hub(config_with(one * 2));
     namespaces(&hub, 4, 20);
     let tasks: Vec<_> = (0..4)
@@ -737,8 +732,12 @@ async fn msh_26_concurrent_replacement_and_eviction_keep_the_cache_count_exact()
                         hub.publish_now();
                     }
                     let ns = format!("ns{}", (i + round) % 4);
-                    hub.answer(&ns, "pod", "a", &|| Mode::None, &[], &|| {})
-                        .await;
+                    if let Answer::View(entry) = hub
+                        .answer(&ns, "pod", "a", &|| Mode::None, &[], &|| {})
+                        .await
+                    {
+                        hub.compress(&entry);
+                    }
                     assert!(hub.cache_consistent(), "the cache count drifted");
                 }
             })

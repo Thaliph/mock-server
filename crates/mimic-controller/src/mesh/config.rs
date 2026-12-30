@@ -11,10 +11,6 @@ use crate::push_config::{GIB, KIB, MIB, number, size, usize_of};
 /// The least time between two `200` views answered to one pod (spec §7.2).
 pub const MIN_VIEW_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long a request for a view waits for the newest one before it gets one of an older publication
-/// (spec §7.2). It is below the timeout of the listener, `MIMIC_WEBHOOK_REQUEST_TIMEOUT` (5 s).
-const OLDER_VIEW_AFTER: Duration = Duration::from_secs(1);
-
 #[derive(Debug)]
 pub struct MeshConfig {
     /// `MIMIC_MESH`: `off` serves no view and starts no watch.
@@ -31,8 +27,6 @@ pub struct MeshConfig {
     pub debounce: Duration,
     /// `MIN_VIEW_INTERVAL` (spec §7.2): not an environment variable, only tests change it.
     pub min_view_interval: Duration,
-    /// `OLDER_VIEW_AFTER` (spec §7.2): not an environment variable, only tests change it.
-    pub older_view_after: Duration,
     /// `MIMIC_MESH_VIEW_CACHE_BYTES`.
     pub cache_bytes: u64,
     /// `MIMIC_SIDECAR_API_MAX_WATCHES`.
@@ -59,7 +53,6 @@ impl Default for MeshConfig {
             watch_timeout: Duration::from_secs(30),
             debounce: Duration::from_millis(100),
             min_view_interval: MIN_VIEW_INTERVAL,
-            older_view_after: OLDER_VIEW_AFTER,
             cache_bytes: 64 * MIB,
             max_watches: 10_000,
             max_watches_per_pod: 2,
@@ -114,8 +107,6 @@ impl MeshConfig {
             64 * KIB,
             256 * MIB,
         )?;
-        // The cache holds a view with its gzip copy: without that, each request would build it again.
-        let min_cache_bytes = 2 * max_view_bytes.max(defaults.limits.max_view_bytes as u64);
         Ok(MeshConfig {
             enabled,
             tls_mode,
@@ -136,12 +127,11 @@ impl MeshConfig {
                 Duration::from_secs(1),
             )?,
             min_view_interval: defaults.min_view_interval,
-            older_view_after: defaults.older_view_after,
             cache_bytes: size(
                 env,
                 "MIMIC_MESH_VIEW_CACHE_BYTES",
-                defaults.cache_bytes.max(min_cache_bytes),
-                min_cache_bytes,
+                defaults.cache_bytes,
+                max_view_bytes,
                 4 * GIB,
             )?,
             max_watches: number(

@@ -87,29 +87,6 @@ fn msh_18_an_invalid_value_is_refused_naming_the_variable() {
 }
 
 #[test]
-fn msh_18_the_view_cache_holds_a_view_of_the_largest_size_with_its_gzip_copy() {
-    const CACHE: &str = "MIMIC_MESH_VIEW_CACHE_BYTES";
-    const VIEW: &str = "MIMIC_MESH_MAX_VIEW_BYTES";
-    // Never below two views of 4 MiB, the default limit, also when the views are smaller.
-    let refused: [&[(&str, &str)]; 4] = [
-        &[(CACHE, "8191Ki")],
-        &[(CACHE, "8191Ki"), (VIEW, "64Ki")],
-        &[(CACHE, "16383Ki"), (VIEW, "8Mi")],
-        &[(CACHE, "64Mi"), (VIEW, "33Mi")],
-    ];
-    for env in refused {
-        let error = parse(env).expect_err(&format!("{env:?} was accepted"));
-        assert!(error.contains(CACHE), "{env:?}: {error}");
-    }
-    let bytes = |env| parse(env).expect("valid").cache_bytes;
-    assert_eq!(bytes(&[(CACHE, "8Mi")]), 8 << 20);
-    assert_eq!(bytes(&[(CACHE, "16Mi"), (VIEW, "8Mi")]), 16 << 20);
-    // Not set: the default goes up with the largest view.
-    assert_eq!(bytes(&[(VIEW, "32Mi")]), 64 << 20);
-    assert_eq!(bytes(&[(VIEW, "256Mi")]), 512 << 20);
-}
-
-#[test]
 fn mtl_49_the_trust_domain_has_a_default_and_bounds() {
     let read = |name: &str| parse(&[("MIMIC_MESH_TRUST_DOMAIN", name)]);
     assert_eq!(

@@ -24,7 +24,7 @@ use super::{MeshConfig, MeshMetrics};
 
 const NOW: &str = "2026-11-25T10:00:00Z";
 
-pub(crate) fn parent_gateway(ns: &str, name: &str, accepted: bool, port: u16) -> ParentGateway {
+fn parent_gateway(ns: &str, name: &str, accepted: bool, port: u16) -> ParentGateway {
     ParentGateway {
         namespace: ns.into(),
         name: name.into(),
@@ -182,11 +182,11 @@ async fn gw_48_gateway_view_shared_lru_cache_eviction_and_gzip_accounting() {
     put_service(&probe, svc("ns0", "api", "10.96.0.1"));
     probe.set_gateways(vec![parent_gateway("ns0", "web", true, 80)]);
     probe.publish_now();
-    probe
+    let sample = probe
         .gateway_view(&probe.published(), "ns0", "web")
         .await
         .expect("gateway view built");
-    let one = probe.metrics().cache_bytes.get() as u64;
+    let one = sample.json.len() as u64;
     assert_eq!(builds_ok(&probe), 1);
 
     let budget = one * 2 + one / 2;
@@ -209,7 +209,7 @@ async fn gw_48_gateway_view_shared_lru_cache_eviction_and_gzip_accounting() {
     hub.publish_now();
 
     let published = hub.published();
-    let _ = hub.gateway_view(&published, "ns0", "web").await.unwrap();
+    let e0 = hub.gateway_view(&published, "ns0", "web").await.unwrap();
     let _ = hub.gateway_view(&published, "ns1", "web").await.unwrap();
     assert_eq!(builds_ok(&hub), 2);
     // Touch ns0 so ns1 becomes least recently used, then admit ns2.
@@ -223,12 +223,17 @@ async fn gw_48_gateway_view_shared_lru_cache_eviction_and_gzip_accounting() {
     let _ = hub.gateway_view(&published, "ns1", "web").await.unwrap();
     assert_eq!(builds_ok(&hub), 4, "ns1 was evicted and rebuilt");
 
-    // The two kinds of views share one budget.
+    // Gzip copy is counted once under the same cache budget and stays consistent with mesh views.
+    let before = hub.metrics().cache_bytes.get() as usize;
+    hub.compress(&e0);
+    hub.compress(&e0);
+    assert!(hub.cache_consistent());
     let _ = hub
         .answer("ns0", "pod-0", "api", &|| Mode::None, &[], &|| {})
         .await;
     assert!(hub.cache_consistent());
     assert!(hub.metrics().cache_bytes.get() as u64 <= budget);
+    assert!(before > 0);
 
     // Over-budget gateway view is served but not cached.
     let tiny = Hub::new(

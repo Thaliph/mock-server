@@ -40,7 +40,7 @@ struct Zipped(Arc<Entry>);
 
 impl AsRef<[u8]> for Zipped {
     fn as_ref(&self) -> &[u8] {
-        &self.0.gzip
+        self.0.gzip()
     }
 }
 
@@ -146,19 +146,24 @@ impl SidecarApi {
         let answer = hub
             .answer_format(namespace, pod, deployment, format, &mode, &held, &start)
             .await;
-        answer_outcome(answer, headers, caller)
+        answer_outcome(answer, headers, hub, caller)
     }
 }
 
 pub(super) fn answer_outcome(
     answer: Held,
     headers: &HeaderMap,
+    hub: &Arc<Hub>,
     caller: &mut Caller,
 ) -> Result<Answered, Refusal> {
     match answer {
         Held::View(entry) => {
             caller.bytes = Some(entry.json.len());
-            Ok(Answered::View(entry, accepts_gzip(headers)))
+            let gzip = accepts_gzip(headers);
+            if gzip {
+                hub.compress(&entry);
+            }
+            Ok(Answered::View(entry, gzip))
         }
         Held::NotModified(etag) => {
             caller.bytes = Some(0);

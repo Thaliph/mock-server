@@ -59,7 +59,7 @@ mesh:
   watchTimeout: 30s
   # Changes are coalesced for this long, doubled up to 1s while they keep arriving (10ms to 1s).
   debounce: 100ms
-  # Bytes of built views cached per replica (at least twice maxViewBytes and 8Mi, at most 4Gi).
+  # Bytes of built views cached per replica (at least maxViewBytes, at most 4Gi).
   viewCacheBytes: 64Mi
   # Bounds of one view: Services, endpoints, bytes (spec §7.9).
   maxServices: 1024

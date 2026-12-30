@@ -7,9 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use mimic_core::Mode;
@@ -23,11 +21,9 @@ use mimic_core::mesh::policy::Winners;
 use mimic_core::mesh::route::compile;
 #[cfg(test)]
 use mimic_core::mesh::view::FORMAT;
-use mimic_core::mesh::view::{Limits, build_format};
+use mimic_core::mesh::view::build_format;
 use prometheus_client::metrics::gauge::Gauge;
-use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch};
-use tracing::dispatcher::{self, Dispatch};
-use tracing::instrument::WithSubscriber;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::config::MeshConfig;
 use super::convert::{ConfigObserved, Key, RouteObserved};
@@ -37,18 +33,6 @@ use super::table::Table;
 
 /// The longest wait between two publications while changes keep arriving.
 const MAX_DEBOUNCE: Duration = Duration::from_secs(1);
-
-/// The views built at the same time. A build uses one CPU for the whole of it: the webhook, the
-/// sidecar API and the probes need the others.
-const MAX_BUILDS: usize = 2;
-
-/// How long after its build a view of an older publication is still served (spec §7.2).
-const OLDER_VIEW_FOR: Duration = Duration::from_secs(60);
-
-/// The `ETag`s whose last publication the hub remembers, and the longest one: a request can hold any
-/// text.
-const MAX_KNOWN: usize = 8192;
-const MAX_ETAG: usize = 130;
 
 /// What a watch delivers, as `kube::runtime::watcher::Event` does.
 #[derive(Debug, Clone, PartialEq)]
@@ -139,47 +123,32 @@ pub struct Published {
 pub struct Entry {
     pub etag: String,
     pub json: String,
-    /// The gzip copy of `json`: each sidecar asks for it.
-    pub gzip: Vec<u8>,
+    gzip: OnceLock<Vec<u8>>,
+    /// The gzip copy was counted in the cache (see [`Hub::compress`]).
+    charged: std::sync::atomic::AtomicBool,
 }
 
 impl Entry {
-    fn new(etag: String, json: String) -> Entry {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        // Into memory: neither step can fail.
-        let _ = encoder.write_all(json.as_bytes());
-        let gzip = encoder.finish().unwrap_or_default();
-        Entry { etag, json, gzip }
-    }
-
-    /// What it weighs in the cache.
+    /// What it weighs in the cache: the view, and its gzip copy once that is counted.
     fn cost(&self) -> u64 {
-        (self.json.len() + self.gzip.len()) as u64
+        let zipped = if self.charged.load(std::sync::atomic::Ordering::SeqCst) {
+            self.gzip.get().map_or(0, Vec::len)
+        } else {
+            0
+        };
+        (self.json.len() + zipped) as u64
     }
-}
 
-/// What the hub needs of a mesh view or a gateway view that was built.
-struct Built {
-    etag: String,
-    json: String,
-    truncated: usize,
-    identities_truncated: usize,
-    skipped: Vec<String>,
-    skipped_routes: Vec<String>,
-}
-
-macro_rules! built {
-    ($view:expr) => {{
-        let view = $view;
-        Built {
-            etag: view.etag,
-            json: view.json,
-            truncated: view.truncated,
-            identities_truncated: view.identities_truncated,
-            skipped: view.skipped,
-            skipped_routes: view.skipped_routes,
-        }
-    }};
+    /// The view, gzip-compressed; go through [`Hub::compress`] first so that the cache counts it.
+    pub fn gzip(&self) -> &[u8] {
+        self.gzip.get_or_init(|| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            // Into memory: neither step can fail.
+            let _ = encoder.write_all(self.json.as_bytes());
+            encoder.finish().unwrap_or_default()
+        })
+    }
 }
 
 /// What a request for a view is answered with.
@@ -210,34 +179,9 @@ enum CacheKey {
     },
 }
 
-impl CacheKey {
-    fn namespace(&self) -> &str {
-        match self {
-            CacheKey::Mesh { namespace, .. } | CacheKey::Gateway { namespace, .. } => namespace,
-        }
-    }
-
-    /// Written when the cache did not hold a view of this `ETag`.
-    fn log_change(&self, etag: &str) {
-        match self {
-            CacheKey::Mesh {
-                namespace, mode, ..
-            } => {
-                tracing::info!(namespace, mode = mode.as_str(), etag, "mesh view changed");
-            }
-            CacheKey::Gateway {
-                namespace, name, ..
-            } => {
-                tracing::info!(namespace, gateway = name, etag, "gateway view changed");
-            }
-        }
-    }
-}
-
 struct Slot {
     epoch: u64,
     entry: Arc<Entry>,
-    built: tokio::time::Instant,
     used: u64,
 }
 
@@ -246,42 +190,6 @@ struct Cache {
     slots: BTreeMap<CacheKey, Slot>,
     bytes: u64,
     tick: u64,
-    /// The newest publication that each `ETag` can be of ([`Cache::note`]).
-    known: BTreeMap<String, u64>,
-}
-
-impl Cache {
-    fn remove(&mut self, key: &CacheKey) -> Option<Arc<Entry>> {
-        let entry = self.slots.remove(key)?.entry;
-        self.bytes = self.bytes.saturating_sub(entry.cost());
-        Some(entry)
-    }
-
-    /// Notes that the view `etag` is of the publication `epoch`, or of an older one. The oldest ones are
-    /// forgotten first: a request that holds one of them waits for the newest view.
-    fn note(&mut self, etag: &str, epoch: u64) {
-        if let Some(known) = self.known.get_mut(etag) {
-            *known = epoch.max(*known);
-            return;
-        }
-        if self.known.len() >= MAX_KNOWN {
-            let oldest = self.known.values().min().copied();
-            self.known.retain(|_, epoch| Some(*epoch) != oldest);
-        }
-        self.known.insert(etag.to_string(), epoch);
-    }
-
-    /// The view of `key` of an older publication, for a request that holds `held`: only one built a
-    /// short time ago, and never one that is older than the view that the request holds.
-    fn older(&self, key: &CacheKey, held: &[&str]) -> Option<Arc<Entry>> {
-        let slot = self.slots.get(key)?;
-        let newer = match held {
-            [] => true,
-            [held] => self.known.get(*held).is_some_and(|of| *of < slot.epoch),
-            _ => false,
-        };
-        (newer && slot.built.elapsed() < OLDER_VIEW_FOR).then(|| slot.entry.clone())
-    }
 }
 
 /// The held requests of each pod and of each namespace (spec §7.2, MSH-80). Default per-pod cap
@@ -371,108 +279,19 @@ impl Drop for Watch {
     }
 }
 
-/// One turn at a time for each key: the others of that key wait for its end, the other keys do not.
-struct Turns<K>(Mutex<BTreeMap<K, Queue>>);
-
-/// The lock of a key, and how many turns hold it or wait for it: with none left, the key goes.
-#[derive(Default)]
-struct Queue {
+/// A view being built: leaves the map of gates when it ends, nobody else waiting.
+struct Gate<'a> {
+    hub: &'a Hub,
+    key: CacheKey,
     lock: Arc<tokio::sync::Mutex<()>>,
-    turns: usize,
 }
 
-/// A turn, which waits while it holds nothing. It is owned, so that it can go with the work to another
-/// thread.
-struct Turn<K: Ord> {
-    turns: Arc<Turns<K>>,
-    key: K,
-    held: Option<OwnedMutexGuard<()>>,
-}
-
-impl<K: Ord + Clone> Turns<K> {
-    async fn wait(self: &Arc<Self>, key: K) -> Turn<K> {
-        let lock = {
-            let mut queues = lock(&self.0);
-            let queue = queues.entry(key.clone()).or_default();
-            queue.turns += 1;
-            queue.lock.clone()
-        };
-        // Before the wait: a request that ends while it waits leaves too.
-        let mut turn = Turn {
-            turns: self.clone(),
-            key,
-            held: None,
-        };
-        turn.held = Some(lock.lock_owned().await);
-        turn
-    }
-}
-
-impl<K: Ord> Drop for Turn<K> {
+impl Drop for Gate<'_> {
     fn drop(&mut self) {
-        self.held = None;
-        let mut queues = lock(&self.turns.0);
-        if let Some(queue) = queues.get_mut(&self.key) {
-            queue.turns -= 1;
-            if queue.turns == 0 {
-                queues.remove(&self.key);
-            }
-        }
-    }
-}
-
-/// Runs `work` on a blocking thread, with the log subscriber of the caller, and waits for its end.
-/// `work` goes on to its end if the caller is gone.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    let logs = dispatcher::get_default(Clone::clone);
-    let task = tokio::task::spawn_blocking(move || dispatcher::with_default(&logs, work));
-    match task.await {
-        Ok(done) => done,
-        Err(error) => match error.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            // The runtime stops before the work started: the caller ends with it.
-            Err(_) => std::future::pending().await,
-        },
-    }
-}
-
-/// Work that goes on in a task of its own when the request that waits for it ends.
-struct Outlive<T: Send + 'static> {
-    /// `None` after its end.
-    work: Option<Pin<Box<dyn Future<Output = T> + Send>>>,
-    logs: Dispatch,
-}
-
-impl<T: Send + 'static> Outlive<T> {
-    fn new(work: impl Future<Output = T> + Send + 'static) -> Outlive<T> {
-        Outlive {
-            work: Some(Box::pin(work)),
-            logs: dispatcher::get_default(Clone::clone),
-        }
-    }
-}
-
-impl<T: Send + 'static> Future for Outlive<T> {
-    type Output = T;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        // Taken out for the poll: work that panics does not go on.
-        let Some(mut work) = self.work.take() else {
-            return Poll::Pending;
-        };
-        let done = work.as_mut().poll(cx);
-        if done.is_pending() {
-            self.work = Some(work);
-        }
-        done
-    }
-}
-
-impl<T: Send + 'static> Drop for Outlive<T> {
-    fn drop(&mut self) {
-        if let (Some(work), Ok(runtime)) = (self.work.take(), tokio::runtime::Handle::try_current())
-        {
-            runtime.spawn(work.with_subscriber(self.logs.clone()));
+        let mut gates = lock(&self.hub.gates);
+        // The map and this guard hold it: nobody waits.
+        if Arc::strong_count(&self.lock) == 2 {
+            gates.remove(&self.key);
         }
     }
 }
@@ -489,13 +308,8 @@ pub struct Hub {
     /// The same for the configs.
     observed_configs: watch::Sender<u64>,
     cache: Mutex<Cache>,
-    /// One build at a time for each view.
-    views: Arc<Turns<CacheKey>>,
-    /// One build at a time for each namespace: with many views to build, a namespace does not take
-    /// the permits of the others.
-    namespaces: Arc<Turns<String>>,
-    /// A permit for each view being built ([`MAX_BUILDS`]).
-    builds: Arc<Semaphore>,
+    /// One lock per view being built: the others of that key wait for it, the other keys do not.
+    gates: Mutex<BTreeMap<CacheKey, Arc<tokio::sync::Mutex<()>>>>,
     watches: Arc<Semaphore>,
     holds: Arc<Mutex<Holds>>,
     /// When each pod was last answered a `200` view, for the pacing of spec §7.2; the entries older
@@ -549,9 +363,7 @@ impl Hub {
             observed: watch::channel(0).0,
             observed_configs: watch::channel(0).0,
             cache: Mutex::default(),
-            views: Arc::new(Turns(Mutex::default())),
-            namespaces: Arc::new(Turns(Mutex::default())),
-            builds: Arc::new(Semaphore::new(MAX_BUILDS)),
+            gates: Mutex::default(),
             watches,
             holds: Arc::default(),
             answered: Mutex::default(),
@@ -889,52 +701,46 @@ impl Hub {
 
     #[cfg(test)]
     pub async fn gateway_view(
-        self: &Arc<Self>,
-        published: &Arc<Published>,
+        &self,
+        published: &Published,
         namespace: &str,
         name: &str,
     ) -> Option<Arc<Entry>> {
-        self.gateway_view_format(published, namespace, name, FORMAT, None)
+        self.gateway_view_format(published, namespace, name, FORMAT)
             .await
     }
 
     pub async fn gateway_view_format(
-        self: &Arc<Self>,
-        published: &Arc<Published>,
+        &self,
+        published: &Published,
         namespace: &str,
         name: &str,
         format: u32,
-        older_than: Option<&[&str]>,
     ) -> Option<Arc<Entry>> {
         let key = CacheKey::Gateway {
             namespace: namespace.to_string(),
             name: name.to_string(),
             format,
         };
-        let (ns, name) = (namespace.to_string(), name.to_string());
-        self.view_or_build(key, published, older_than, move |published, _| {
-            let (snapshot, attached) = (&published.snapshot, &published.attached);
-            let gateway_id = format!("{ns}/{name}");
-            let view = gateway_view::build_format(snapshot, attached, &gateway_id, format)?;
-            let built = built!(view);
-            if built.truncated > 0 {
-                tracing::warn!(
-                    namespace = ns,
+        self.view_or_build(
+            key,
+            published.epoch,
+            || self.build_gateway_entry(published, namespace, name, format),
+            |entry| {
+                tracing::info!(
+                    namespace,
                     gateway = name,
-                    left_out = built.truncated,
-                    skipped = built.skipped.join(","),
-                    routes = built.skipped_routes.join(","),
-                    "gateway view truncated"
+                    etag = %entry.etag,
+                    "gateway view changed"
                 );
-            }
-            Some(built)
-        })
+            },
+        )
         .await
     }
 
     #[cfg(test)]
     pub async fn answer_gateway(
-        self: &Arc<Self>,
+        &self,
         namespace: &str,
         pod: &str,
         gateway: &str,
@@ -946,7 +752,7 @@ impl Hub {
     }
 
     pub async fn answer_gateway_format(
-        self: &Arc<Self>,
+        &self,
         namespace: &str,
         pod: &str,
         gateway: &str,
@@ -954,18 +760,12 @@ impl Hub {
         held: &[&str],
         on_hold: &(dyn Fn() + Send + Sync),
     ) -> Answer {
-        self.answer_with(
-            namespace,
-            pod,
-            held,
-            on_hold,
-            |published, older| async move {
-                check_gateway(&published, namespace, gateway)?;
-                self.gateway_view_format(&published, namespace, gateway, format, older)
-                    .await
-                    .ok_or(Answer::NotFound)
-            },
-        )
+        self.answer_with(namespace, pod, held, on_hold, |published| async move {
+            check_gateway(&published, namespace, gateway)?;
+            self.gateway_view_format(&published, namespace, gateway, format)
+                .await
+                .ok_or(Answer::NotFound)
+        })
         .await
     }
 
@@ -1009,10 +809,7 @@ impl Hub {
                 tokio::time::sleep(wait).await;
                 let busy = dirty.has_changed().unwrap_or(false);
                 dirty.mark_unchanged();
-                // A large cluster takes long: the workers answer the webhook meanwhile. One
-                // publication at a time, in order.
-                let hub = self.clone();
-                blocking(move || hub.publish_now()).await;
+                self.publish_now();
                 if !busy {
                     break;
                 }
@@ -1030,13 +827,12 @@ impl Hub {
 
     /// The view of `deployment` of `namespace`, built or cached.
     async fn view(
-        self: &Arc<Self>,
-        published: &Arc<Published>,
+        &self,
+        published: &Published,
         namespace: &str,
         deployment: &str,
         mode: Mode,
         format: u32,
-        older_than: Option<&[&str]>,
     ) -> Arc<Entry> {
         let own = published
             .own
@@ -1048,215 +844,269 @@ impl Hub {
             format,
             own,
         };
-        let (ns, name) = (namespace.to_string(), deployment.to_string());
-        self.view_or_build(key, published, older_than, move |published, limits| {
-            let snapshot = &published.snapshot;
-            let view = build_format(snapshot, &ns, &name, mode, limits, format);
-            let built = built!(view);
-            if built.truncated > 0 {
-                tracing::warn!(
-                    namespace = ns,
-                    deployment = name,
-                    left_out = built.truncated,
-                    skipped = built.skipped.join(","),
-                    routes = built.skipped_routes.join(","),
-                    "mesh view truncated"
+        self.view_or_build(
+            key,
+            published.epoch,
+            || Some(self.build_entry(published, namespace, deployment, mode, format)),
+            |entry| {
+                tracing::info!(
+                    namespace,
+                    mode = mode.as_str(),
+                    etag = %entry.etag,
+                    "mesh view changed"
                 );
-            }
-            Some(built)
-        })
+            },
+        )
         .await
         .expect("mesh view always builds")
     }
 
-    /// The view of `key` of `published` or of a newer publication. `None`: there is no such view.
-    ///
-    /// `older_than` holds the `ETag`s of a request that can also get a view of an older publication, when
-    /// the newest one is late (spec §7.2). Without that, a publication during each build and a request
-    /// shorter than a build give no view at all.
     async fn view_or_build(
-        self: &Arc<Self>,
+        &self,
         key: CacheKey,
-        published: &Arc<Published>,
-        older_than: Option<&[&str]>,
-        build: impl FnOnce(&Published, &Limits) -> Option<Built> + Send + 'static,
+        epoch: u64,
+        build: impl FnOnce() -> Option<Arc<Entry>>,
+        on_change: impl FnOnce(&Entry),
     ) -> Option<Arc<Entry>> {
-        if let Some([held]) = older_than
-            && held.len() <= MAX_ETAG
-        {
-            self.note_held(held, published.epoch);
-        }
-        let mut newest = std::pin::pin!(self.newest(key.clone(), published, build));
-        loop {
-            tokio::select! {
-                biased;
-                entry = &mut newest => return entry,
-                () = tokio::time::sleep(self.config.older_view_after), if older_than.is_some() => {
-                    let older = lock(&self.cache).older(&key, older_than.unwrap_or_default());
-                    if older.is_some() {
-                        return older;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Notes the `ETag` that a request holds: no publication after `epoch` is the origin of this view,
-    /// so a view of a later one is newer.
-    fn note_held(&self, etag: &str, epoch: u64) {
-        let mut cache = lock(&self.cache);
-        if !cache.known.contains_key(etag) {
-            cache.note(etag, epoch);
-        }
-    }
-
-    /// The cached view of `key`, else the one that `build` makes from `published`. `None`: there
-    /// is no such view.
-    ///
-    /// The build, the gzip copy and the cache are the work of a blocking thread. A large view takes
-    /// seconds: on a worker, it would stop the requests of the webhook, whose timeout is 2 s. The
-    /// request can also end before the build, or while the build waits: its view is cached for the next
-    /// one.
-    async fn newest(
-        self: &Arc<Self>,
-        key: CacheKey,
-        published: &Arc<Published>,
-        build: impl FnOnce(&Published, &Limits) -> Option<Built> + Send + 'static,
-    ) -> Option<Arc<Entry>> {
-        let epoch = published.epoch;
         if let Some(entry) = self.cached(&key, epoch) {
             return Some(entry);
         }
-        // Each request waits in this order: the view, the namespace, the permit.
-        let view = self.views.wait(key.clone()).await;
+        let gate_lock = self.gate_of(&key);
+        let gate = Gate {
+            hub: self,
+            key: key.clone(),
+            lock: gate_lock,
+        };
+        // Waits without blocking a worker; the gate leaves the map when this ends, also on a panic.
+        let _building = gate.lock.lock().await;
         // Another request may have built it while this one waited.
         if let Some(entry) = self.cached(&key, epoch) {
             return Some(entry);
         }
-        // From here the work holds the turn of the view: there is one at most for each key.
-        let (hub, published) = (self.clone(), published.clone());
-        Outlive::new(async move {
-            let namespace = hub.namespaces.wait(key.namespace().to_string()).await;
-            let permit = hub.builds.clone().acquire_owned().await;
-            blocking(move || {
-                // Until the end of the build.
-                let _turns = (view, namespace, permit);
-                // What the build reads goes first.
-                let published = published;
-                let started = Instant::now();
-                let Some(built) = build(&published, &hub.config.limits) else {
-                    hub.forget(&key);
-                    return None;
-                };
-                let entry = hub.record_built(built, started);
-                hub.admit(key, epoch, &entry);
-                Some(entry)
-            })
-            .await
-        })
-        .await
+        let Some(entry) = build() else {
+            let mut cache = lock(&self.cache);
+            if let Some(old) = cache.slots.remove(&key) {
+                cache.bytes = cache.bytes.saturating_sub(old.entry.cost());
+                self.metrics
+                    .cache_bytes
+                    .set(i64::try_from(cache.bytes).unwrap_or(i64::MAX));
+            }
+            return None;
+        };
+        let changed = {
+            let mut cache = lock(&self.cache);
+            cache.tick += 1;
+            let tick = cache.tick;
+            self.admit(&mut cache, key, epoch, tick, &entry)
+        };
+        if changed {
+            on_change(&entry);
+        }
+        Some(entry)
+    }
+
+    fn gate_of(&self, key: &CacheKey) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.gates).entry(key.clone()).or_default().clone()
     }
 
     fn cached(&self, key: &CacheKey, epoch: u64) -> Option<Arc<Entry>> {
         let mut cache = lock(&self.cache);
         cache.tick += 1;
         let tick = cache.tick;
-        // A request that waited for a build can hold an older publication: it gets the newer view,
-        // and does not put the older one back.
         let slot = cache
             .slots
             .get_mut(key)
-            .filter(|slot| slot.epoch >= epoch)?;
+            .filter(|slot| slot.epoch == epoch)?;
         slot.used = tick;
         Some(slot.entry.clone())
     }
 
-    /// Counts a build that began at `started`, and makes the entry of its view.
-    fn record_built(&self, built: Built, started: Instant) -> Arc<Entry> {
+    /// Builds a view, outside the lock of the cache.
+    fn build_entry(
+        &self,
+        published: &Published,
+        namespace: &str,
+        deployment: &str,
+        mode: Mode,
+        format: u32,
+    ) -> Arc<Entry> {
+        let started = Instant::now();
+        let built = build_format(
+            &published.snapshot,
+            namespace,
+            deployment,
+            mode,
+            &self.config.limits,
+            format,
+        );
+        self.record_built(
+            started,
+            built.truncated as u64,
+            built.identities_truncated as u64,
+            built.etag,
+            built.json,
+            || {
+                tracing::warn!(
+                    namespace,
+                    deployment,
+                    left_out = built.truncated,
+                    skipped = built.skipped.join(","),
+                    routes = built.skipped_routes.join(","),
+                    "mesh view truncated"
+                );
+            },
+        )
+    }
+
+    fn build_gateway_entry(
+        &self,
+        published: &Published,
+        namespace: &str,
+        name: &str,
+        format: u32,
+    ) -> Option<Arc<Entry>> {
+        let started = Instant::now();
+        let gateway_id = format!("{namespace}/{name}");
+        let built = gateway_view::build_format(
+            &published.snapshot,
+            &published.attached,
+            &gateway_id,
+            format,
+        )?;
+        Some(self.record_built(
+            started,
+            built.truncated as u64,
+            built.identities_truncated as u64,
+            built.etag,
+            built.json,
+            || {
+                tracing::warn!(
+                    namespace,
+                    gateway = name,
+                    left_out = built.truncated,
+                    skipped = built.skipped.join(","),
+                    routes = built.skipped_routes.join(","),
+                    "gateway view truncated"
+                );
+            },
+        ))
+    }
+
+    fn record_built(
+        &self,
+        started: Instant,
+        truncated: u64,
+        identities_truncated: u64,
+        etag: String,
+        json: String,
+        warn_truncated: impl FnOnce(),
+    ) -> Arc<Entry> {
         self.metrics
             .build_duration
             .observe(started.elapsed().as_secs_f64());
-        let truncated = built.truncated as u64;
         let result = if truncated > 0 { "truncated" } else { "ok" };
         self.metrics
             .builds
             .get_or_create(&label("result", result))
             .inc();
-        self.metrics.truncated.inc_by(truncated);
-        self.metrics
-            .identities_truncated
-            .inc_by(built.identities_truncated as u64);
-        Arc::new(Entry::new(built.etag, built.json))
+        if truncated > 0 {
+            self.metrics.truncated.inc_by(truncated);
+            warn_truncated();
+        }
+        if identities_truncated > 0 {
+            self.metrics
+                .identities_truncated
+                .inc_by(identities_truncated);
+        }
+        Arc::new(Entry {
+            etag,
+            json,
+            gzip: OnceLock::new(),
+            charged: Default::default(),
+        })
     }
 
     /// Caches a view, least recently used out first; a view over the whole budget is not cached.
-    fn admit(&self, key: CacheKey, epoch: u64, entry: &Arc<Entry>) {
-        let log_key = key.clone();
-        if self.replace(key, epoch, entry) {
-            // Without the lock of the cache: a write of a log line can wait.
-            log_key.log_change(&entry.etag);
-        }
-    }
-
-    /// Whether the cache did not hold a view of this `ETag` for `key`.
-    fn replace(&self, key: CacheKey, epoch: u64, entry: &Arc<Entry>) -> bool {
-        let mut cache = lock(&self.cache);
-        cache.note(&entry.etag, epoch);
-        let old = cache.remove(&key);
-        let changed = old.is_none_or(|old| old.etag != entry.etag);
+    /// Returns true when `entry.etag` differs from the previously cached slot (or none existed).
+    fn admit(
+        &self,
+        cache: &mut Cache,
+        key: CacheKey,
+        epoch: u64,
+        tick: u64,
+        entry: &Arc<Entry>,
+    ) -> bool {
+        let changed = cache.slots.remove(&key).is_none_or(|old| {
+            cache.bytes = cache.bytes.saturating_sub(old.entry.cost());
+            old.entry.etag != entry.etag
+        });
         let size = entry.cost();
         if size <= self.config.cache_bytes {
-            while cache.bytes + size > self.config.cache_bytes {
-                let oldest = cache.slots.iter().min_by_key(|(_, slot)| slot.used);
-                let Some(oldest) = oldest.map(|(key, _)| key.clone()) else {
-                    break;
-                };
-                cache.remove(&oldest);
-            }
+            self.make_room(cache, size, None);
             cache.bytes += size;
-            cache.tick += 1;
-            let slot = Slot {
-                epoch,
-                entry: entry.clone(),
-                built: tokio::time::Instant::now(),
-                used: cache.tick,
-            };
-            cache.slots.insert(key, slot);
+            cache.slots.insert(
+                key,
+                Slot {
+                    epoch,
+                    entry: entry.clone(),
+                    used: tick,
+                },
+            );
         }
-        self.count_cache(&cache);
-        changed
-    }
-
-    /// Drops the view of `key` from the cache: there is no such view any more.
-    fn forget(&self, key: &CacheKey) {
-        let mut cache = lock(&self.cache);
-        cache.remove(key);
-        self.count_cache(&cache);
-    }
-
-    /// `mimic_mesh_view_cache_bytes`.
-    fn count_cache(&self, cache: &Cache) {
         self.metrics
             .cache_bytes
             .set(i64::try_from(cache.bytes).unwrap_or(i64::MAX));
+        changed
     }
 
-    /// Tests: the views and the namespaces that a build holds or that a request waits for.
-    #[cfg(test)]
-    pub fn turns(&self) -> usize {
-        lock(&self.views.0).len() + lock(&self.namespaces.0).len()
+    /// Evicts the least recently used slots (not `keep`) until `size` more bytes fit.
+    fn make_room(&self, cache: &mut Cache, size: u64, keep: Option<&CacheKey>) {
+        while cache.bytes + size > self.config.cache_bytes {
+            let Some(oldest) = cache
+                .slots
+                .iter()
+                .filter(|(key, _)| Some(*key) != keep)
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(slot) = cache.slots.remove(&oldest) {
+                cache.bytes = cache.bytes.saturating_sub(slot.entry.cost());
+            }
+        }
     }
 
-    /// Tests: a build waits while each permit is taken.
-    #[cfg(test)]
-    pub fn builds(&self) -> Arc<Semaphore> {
-        self.builds.clone()
-    }
-
-    /// Tests: no publication while the result lives.
-    #[cfg(test)]
-    pub fn hold_tables(&self) -> impl Drop + '_ {
-        lock(&self.tables)
+    /// Compresses a view for a sidecar that accepts gzip, and counts the copy in the cache budget
+    /// while the view is cached (a copy of a view that is not cached lives with its answer).
+    pub fn compress(&self, entry: &Arc<Entry>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let size = entry.gzip().len() as u64;
+        let mut cache = lock(&self.cache);
+        let Some(key) = cache
+            .slots
+            .iter()
+            .find(|(_, slot)| Arc::ptr_eq(&slot.entry, entry))
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        // Under the lock, with the slot found: the flag and the bytes change together, so that no
+        // admit or eviction subtracts a copy that was not added.
+        if entry.charged.swap(true, SeqCst) {
+            return;
+        }
+        self.make_room(&mut cache, size, Some(&key));
+        cache.bytes += size;
+        if cache.bytes > self.config.cache_bytes
+            && let Some(slot) = cache.slots.remove(&key)
+        {
+            // Alone it is over the budget: the view is served, not kept.
+            cache.bytes = cache.bytes.saturating_sub(slot.entry.cost());
+        }
+        self.metrics
+            .cache_bytes
+            .set(i64::try_from(cache.bytes).unwrap_or(i64::MAX));
     }
 
     /// Tests: the cache holds exactly what its entries weigh.
@@ -1292,7 +1142,7 @@ impl Hub {
     /// `MIMIC_SIDECAR_API_MAX_WATCHES_PER_POD` requests, and its namespace a share of the budget.
     #[cfg(test)]
     pub async fn answer(
-        self: &Arc<Self>,
+        &self,
         namespace: &str,
         pod: &str,
         deployment: &str,
@@ -1306,7 +1156,7 @@ impl Hub {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn answer_format(
-        self: &Arc<Self>,
+        &self,
         namespace: &str,
         pod: &str,
         deployment: &str,
@@ -1315,40 +1165,32 @@ impl Hub {
         held: &[&str],
         on_hold: &(dyn Fn() + Send + Sync),
     ) -> Answer {
-        self.answer_with(
-            namespace,
-            pod,
-            held,
-            on_hold,
-            |published, older| async move {
-                if published.epoch == 0 || !published.synced {
-                    return Err(Answer::NotReady);
-                }
-                Ok(self
-                    .view(&published, namespace, deployment, mode(), format, older)
-                    .await)
-            },
-        )
+        self.answer_with(namespace, pod, held, on_hold, |published| async move {
+            if published.epoch == 0 || !published.synced {
+                return Err(Answer::NotReady);
+            }
+            Ok(self
+                .view(&published, namespace, deployment, mode(), format)
+                .await)
+        })
         .await
     }
 
-    /// `resolve` finds the view in a publication. Its second value is for the first look only, which has
-    /// a limit of time: what [`Hub::view_or_build`] calls `older_than`.
-    async fn answer_with<'h, F, Fut>(
+    async fn answer_with<F, Fut>(
         &self,
         namespace: &str,
         pod: &str,
-        held: &'h [&'h str],
+        held: &[&str],
         on_hold: &(dyn Fn() + Send + Sync),
         resolve: F,
     ) -> Answer
     where
-        F: Fn(Arc<Published>, Option<&'h [&'h str]>) -> Fut,
+        F: Fn(Arc<Published>) -> Fut,
         Fut: std::future::Future<Output = Result<Arc<Entry>, Answer>>,
     {
         let mut changes = self.published.subscribe();
         // The snapshot is not kept while the request waits: a view is all it needs.
-        let mut entry = match resolve(latest(&mut changes), Some(held)).await {
+        let mut entry = match resolve(latest(&mut changes)).await {
             Ok(entry) => entry,
             Err(answer) => return answer,
         };
@@ -1385,7 +1227,7 @@ impl Hub {
             if !woken {
                 return Answer::NotModified(held_etag);
             }
-            entry = match resolve(latest(&mut changes), None).await {
+            entry = match resolve(latest(&mut changes)).await {
                 Ok(entry) => entry,
                 Err(answer) => return answer,
             };
@@ -1402,7 +1244,7 @@ impl Hub {
                 if stop || tokio::time::Instant::now() >= deadline {
                     return Answer::NotModified(held_etag);
                 }
-                entry = match resolve(latest(&mut changes), None).await {
+                entry = match resolve(latest(&mut changes)).await {
                     Ok(entry) => entry,
                     Err(answer) => return answer,
                 };
@@ -1432,25 +1274,4 @@ fn check_gateway(published: &Published, namespace: &str, gateway: &str) -> Resul
         return Err(Answer::NotReady);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn msh_26_the_hub_remembers_a_limited_number_of_etags_the_newest_ones() {
-        let mut cache = Cache::default();
-        for epoch in 1..=MAX_KNOWN as u64 {
-            cache.note(&format!("e{epoch}"), epoch);
-        }
-        // A view can come back: it is as new as its newest publication.
-        cache.note("e1", 9000);
-        cache.note("e9", 3);
-        assert_eq!((cache.known["e1"], cache.known["e9"]), (9000, 9));
-        cache.note("last", 9001);
-        assert_eq!(cache.known.len(), MAX_KNOWN);
-        assert!(!cache.known.contains_key("e2"));
-        assert!(cache.known.contains_key("e1") && cache.known.contains_key("e3"));
-    }
 }

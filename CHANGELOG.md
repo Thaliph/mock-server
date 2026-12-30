@@ -117,11 +117,6 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
-- **Views of the mesh.** The build of large views no longer holds up the other requests of the controller, and a namespace
-  with many of them does not hold up the views of the others. When a view is late, a sidecar gets the one before it.
-- **Cache of the views.** `mesh.viewCacheBytes` (`MIMIC_MESH_VIEW_CACHE_BYTES`) must now hold a view and its gzip copy: at least
-  twice `mesh.maxViewBytes`, and at least `8Mi`. **Check your values** if you changed one of the two: below this minimum, the
-  controller stops at its start. The default values are correct.
 - **Mock.** The sidecar no longer panics at the end of its grace period when a client stopped inside the head of a request,
   after 1 s of silence, with `MIMIC_MOCK_PASSTHROUGH` set. Only this connection was concerned, and it closes as the others do.
 - **Status of `HTTPRoute`, `Gateway` and `GatewayClass` (#1038).** When the two replicas of the controller did not have the
