@@ -5,6 +5,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ RELEASE = 'fixture'
 NAMESPACE = 'fixture-system'
 CONTEXT = 'fixture-context; touch SHOULD-NOT-EXIST'
 CANARY = 'CANARY_DO_NOT_REPORT'
+WEBHOOK_VALUES = 'networkPolicy: {webhookFrom: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: fixture-control}}}]}'
 CRDS = 'customresourcedefinitions.apiextensions.k8s.io/'
 PRIORITIES = 'priorityclasses.scheduling.k8s.io/'
 STORAGE = 'storageclasses.storage.k8s.io'
@@ -87,7 +89,7 @@ def fixture():
         STATEFULSET: resource('StatefulSet', 'fixture-valkey', spec={
             'serviceName': 'fixture-valkey-headless', 'podManagementPolicy': 'Parallel',
         }),
-        'docker': {'rootless': True, 'cgroupVersion': '2', 'cgroupDriver': 'none'},
+        'docker': {'securityOptions': ['name=rootless'], 'cgroupVersion': '2', 'cgroupDriver': 'none'},
         'podman': {'rootless': True, 'idMappings': {
             'uidmap': [{'size': 1}], 'gidmap': [{'size': 1}],
         }},
@@ -125,8 +127,9 @@ class ProductionCheck(unittest.TestCase):
         log = self.work / 'commands'
         log.write_text('')
         site_values = self.work / 'site; values.yaml'
-        site_values.write_text(override or 'networkPolicy:\n  webhookFrom:\n    - ipBlock: {cidr: 10.23.0.0/24}\n')
+        site_values.write_text(override or 'networkPolicy: {webhookFrom: [{ipBlock: {cidr: 10.23.0.0/24}}]}')
         env = os.environ | {'PATH': f'{self.work}:{os.environ["PATH"]}',
+                            'KUBECONFIG': str(self.work / 'offline-test-kubeconfig'),
                             'COMMAND_LOG': str(log), 'CLUSTER_FIXTURE': str(state_file)}
         completed = subprocess.run([
             sys.executable, '-I', str(SCRIPTS / 'check-production.py'),
@@ -135,7 +138,7 @@ class ProductionCheck(unittest.TestCase):
             '--values', str(site_values), '--format', format, *extra,
         ], cwd=self.work, env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(completed.returncode, code, completed.stdout + completed.stderr)
-        for secret in (CANARY, CONTEXT, '10.23.0.0/24', str(self.work), 'fixture.example/csi'):
+        for secret in (CANARY, CONTEXT, 'fixture-control', '10.23.0.0/24', str(self.work), 'fixture.example/csi'):
             self.assertNotIn(secret, completed.stdout + completed.stderr)
         self.assertEqual(completed.stderr, '')
         self.assertFalse((self.work / 'SHOULD-NOT-EXIST').exists())
@@ -151,6 +154,15 @@ class ProductionCheck(unittest.TestCase):
         self.assertEqual(report[identifier]['status'], 'blocked')
         self.assertTrue(report[identifier]['remediation'])
 
+    def chart_with_controller_change(self, original, replacement):
+        destination = self.work / 'changed-chart'
+        shutil.copytree(CHART, destination)
+        path = destination / 'templates/controller.yaml'
+        template = path.read_text()
+        self.assertIn(original, template)
+        path.write_text(template.replace(original, replacement, 1))
+        return str(destination)
+
     def test_ac1_compatible_chart_reports_effective_settings(self):
         checks = self.run_check()
         self.assertEqual(self.report['result'], 'ready')
@@ -158,9 +170,11 @@ class ProductionCheck(unittest.TestCase):
         self.assertEqual(checks['storage']['class'], 'fixture-storage')
         self.assertEqual(checks['storage']['source'], 'default')
         self.assertEqual(checks['storage']['size'], '8Gi')
+        self.assertEqual(checks['storage']['desired_data_claims'], 3)
         self.assertEqual(checks['priority']['classes'], {'controller': 'mimic-critical', 'valkey': 'mimic-critical'})
         self.assertEqual(checks['resources']['requests']['sidecar'], {'cpu': '50m', 'memory': '64Mi'})
         self.assertEqual(checks['resources']['requests']['valkey'], {'cpu': '100m', 'memory': '1536Mi'})
+        self.assertIn('valkey-ha-config', checks['resources']['requests'])
         self.assertEqual(checks['resources']['requests']['controller'], {'cpu': '100m', 'memory': '128Mi'})
         self.assertEqual(checks['images']['digests']['sidecar'],
                          'sha256:f64e80a46f47e0b6c45fc4655fd134386fbcf60cc414afb6ec10ff526043e880')
@@ -174,9 +188,7 @@ class ProductionCheck(unittest.TestCase):
 
     def test_ac1_explicit_class_and_auto_monitors(self):
         self.state[STORAGE] = 'forbidden'
-        checks = self.run_check(override='''
-networkPolicy:
-  webhookFrom: [{namespaceSelector: {}}]
+        checks = self.run_check(override=WEBHOOK_VALUES + '''
 valkey:
   persistence: {storageClass: fixture-explicit}
 metrics:
@@ -211,10 +223,7 @@ metrics:
                 self.assertEqual(checks['monitor-pod']['status'], 'passed')
 
     def test_ac2_disabled_monitors(self):
-        checks = self.run_check(code=1, override='''
-networkPolicy: {webhookFrom: [{namespaceSelector: {}}]}
-metrics: {podMonitor: {enabled: false}}
-''')
+        checks = self.run_check(code=1, override=WEBHOOK_VALUES + '\nmetrics: {podMonitor: {enabled: false}}')
         self.assert_block(checks, 'monitor-pod')
         self.assertEqual(checks['monitor-pod']['api_available'], True)
         self.assertEqual(checks['monitor-pod']['rendered'], False)
@@ -223,6 +232,13 @@ metrics: {podMonitor: {enabled: false}}
         for cidr in ('192.0.2.0/24', '198.51.100.9/32', '2001:db8::/32'):
             with self.subTest(cidr=cidr):
                 checks = self.run_check(code=1, override=f'networkPolicy: {{webhookFrom: [{{ipBlock: {{cidr: {cidr}}}}}]}}')
+                self.assert_block(checks, 'webhook-sources')
+
+    def test_ac2_unrestricted_webhook_sources(self):
+        for peer in ('{ipBlock: {cidr: 0.0.0.0/0}}', '{ipBlock: {cidr: "::/0"}}',
+                     '{}', '{namespaceSelector: {}}', '{namespaceSelector: {matchLabels: {}}}'):
+            with self.subTest(peer=peer):
+                checks = self.run_check(code=1, override=f'networkPolicy: {{webhookFrom: [{peer}]}}')
                 self.assert_block(checks, 'webhook-sources')
 
     def test_ac2_crd_owner_checks_release_namespace_and_managed_by(self):
@@ -268,6 +284,27 @@ metrics: {podMonitor: {enabled: false}}
     def test_ac2_bad_values_do_not_expose_helm_output(self):
         checks = self.run_check(code=2, override=f'metrics: {{podMonitor: {{enabled: {CANARY}}}}}')
         self.assertEqual(checks['render']['status'], 'unknown')
+
+    def test_ac2_invalid_chart_url_never_contacts_cluster(self):
+        checks = self.run_check(code=2, extra=('--chart', 'oci://fixture.example/CANARY_DO_NOT_REPORT'))
+        self.assertEqual(checks['input']['status'], 'unknown')
+        self.assertEqual(self.calls, [])
+
+    def test_ac2_chart_enforces_server_version(self):
+        self.state['version']['serverVersion']['gitVersion'] = 'v1.32.0'
+        checks = self.run_check(code=1)
+        self.assert_block(checks, 'kubernetes')
+
+    def test_ac2_missing_controller_container_reports_unknown(self):
+        chart = self.chart_with_controller_change('- name: controller', '- name: other')
+        checks = self.run_check(code=2, extra=('--chart', chart))
+        self.assertEqual(checks['images']['status'], 'unknown')
+
+    def test_ac2_mismatched_controller_digest(self):
+        chart = self.chart_with_controller_change('image: {{ include "mimic.image" . }}',
+                                                  'image: fixture.example/app@sha256:' + '0' * 64)
+        checks = self.run_check(code=1, extra=('--chart', chart))
+        self.assert_block(checks, 'images')
 
     def test_ac3_kind_docker_and_podman_report_different_host_limits(self):
         docker = self.run_check(code=1, extra=('--kind-runtime', 'docker'))['kind-docker']
