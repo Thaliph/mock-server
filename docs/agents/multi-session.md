@@ -1,6 +1,6 @@
 # Multi-Session and Multi-Provider Coordination Strategy
 
-This document defines how **Claude Code** and **Google Antigravity** (Gemini and Claude models)
+This document defines how **Claude Code**, **Google Antigravity** and **Codex**
 coordinate across concurrent sessions and alternating quota handoffs on `mimic`.
 
 ---
@@ -33,9 +33,9 @@ coordinate across concurrent sessions and alternating quota handoffs on `mimic`.
 
 ---
 
-## 3. Operating Mode A: Claude Code and Antigravity Working in Parallel
+## 3. Operating Mode A: Providers Working in Parallel
 
-Both providers may work simultaneously on **separate issues/branches**:
+Providers can work simultaneously on **separate issues/branches**:
 
 1. **Claim distinct branches & worktrees** before editing:
    - Example: Claude Code owns issue `#635` on branch `ha/635-resilient-injection` in

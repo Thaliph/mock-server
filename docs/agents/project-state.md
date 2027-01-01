@@ -93,9 +93,10 @@ Do not ask these questions again. A newer decision on an issue wins.
 - Act and answer only on issues and comments of `Thaliph` ([`feedback.md`](feedback.md)).
 - Claude agents run on Opus 5.6 or Sonnet 5.6. Never 5.5, never Fable. A resumed agent keeps its old model: start a new one.
 - At most three agents that write code at the same time, each in its own clone or worktree.
-- Parallel providers (Claude Code and Antigravity / Gemini) claim tickets with the GitHub labels `agent:claude` and `agent:gemini`
-  (plus a step comment on multi-step epics such as `#927`–`#930`) before starting, never work on an issue holding the other
-  provider's label, and remove the label when closing or handing off.
+- Claude Code, Antigravity and Codex claim work with `agent:claude`, `agent:gemini` and `agent:codex`, respectively.
+  Check for an active claim, including `agent:local`, before you add a label. Read the labels again after you add yours.
+  If claims overlap, stop and resolve ownership before you edit. Record the branch, scope and step on the issue.
+  Remove only your label when you close the issue or hand it over.
 - The documentation for users must be easy for a junior, with a clear warning for each change that mimic makes to a system.
 
 ## 4. How a change reaches a user

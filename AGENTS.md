@@ -3,6 +3,7 @@
 This file is the single source of truth for all AI engineering agents working on `mimic` (`Thaliph/mock-server`), regardless of provider or model.
 
 Provider-specific instructions live in:
+- [Codex roles and models](docs/agents/model-allocation.md#codex) — task briefs, delegation and review.
 - [`CLAUDE.md`](CLAUDE.md) — Claude Code runtime, `.claude/` layout, and Claude model tiers.
 - [`GEMINI.md`](GEMINI.md) — Google Antigravity runtime (Gemini and Claude models), `.agents/` layout, Orchestrator, and Swarm rules.
 
@@ -52,13 +53,12 @@ mimic shows the HTTP and gRPC APIs of a service and the external calls that it m
 
 ## 1. Multi-Provider Collaboration Contract
 
-This repository is collaboratively developed by **Claude Code** and **Google Antigravity** (using Gemini models and, where available, Claude models).
+Claude Code, Google Antigravity and Codex follow the same architecture, spec-first process, testing gates and security rules.
 
-- Both Claude and Gemini are authorized first-class development participants.
-- Both follow the same architecture, spec-first process, testing gates, security baseline, and sub-agent methodology.
-- Both may work **in parallel** on separate tasks in isolated Git worktrees/branches, or **alternate** on the same task when one provider hits a usage/quota limit:
-  `Claude works -> quota limit -> Gemini continues -> quota limit -> Claude resumes`.
-- Alternating on quota exhaustion is a normal operating mode, not an error.
+- Before work, check the issue owner, latest comments, handover and open PRs. Follow the
+  [claim procedure](docs/agents/project-state.md#3-decisions-of-the-maintainer).
+- Work in parallel on separate tasks in isolated branches and worktrees. Use one writer per branch.
+- When a provider reaches a usage limit, checkpoint the task and hand it over before another provider continues.
 - Never rely on conversation memory across sessions or providers. Reconstruct state from Git, GitHub issues/PRs, `docs/SPEC.md`, and `docs/agents/handovers/`.
 
 ---
@@ -127,7 +127,7 @@ Every agent, at every model tier, must follow these rules without exception:
 - **Sub-agent roles & model allocation**: [`docs/agents/model-allocation.md`](docs/agents/model-allocation.md) — every sub-agent has an explicit, cost-aware model tier; do not default routine work to frontier models.
 - **Multi-session & worktree isolation**: [`docs/agents/multi-session.md`](docs/agents/multi-session.md) — one writer per branch/worktree; never edit shared directories concurrently.
 - **Day-to-day operating procedure**: [`docs/agents/operating-procedure.md`](docs/agents/operating-procedure.md).
-- **Persistent session handovers**: [`docs/agents/handovers/README.md`](docs/agents/handovers/README.md) — required before pausing, hitting quota limits, or handing off between Claude and Gemini.
+- **Persistent session handovers**: [`docs/agents/handovers/README.md`](docs/agents/handovers/README.md) — required before pausing, hitting quota limits, or handing off between providers.
 - **Common rules for each sub-agent**: [`docs/agents/sub-agent-brief.md`](docs/agents/sub-agent-brief.md).
 - **Known traps**: [`docs/agents/lessons.md`](docs/agents/lessons.md).
 - **Continuous improvement feedback loop**: [`docs/agents/feedback-loop.md`](docs/agents/feedback-loop.md) — run an evidence-based retrospective after every substantial task; separate observations from approved policy changes.
