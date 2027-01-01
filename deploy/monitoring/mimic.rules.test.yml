@@ -1,0 +1,88 @@
+# AC1–AC3 (#1079). All times are minutes. No optional exporter is present.
+rule_files:
+  - mimic.rules.yml
+evaluation_interval: 1m
+tests:
+  - name: HA-02 controller target failure and independent storage loss
+    interval: 1m
+    input_series:
+      # First a short failure, then a sustained one. A failed scrape hides the gauge.
+      - series: 'up{cluster="pilot",namespace="mimic-system",job="mimic-controller",instance="first"}'
+        values: '1 0 1 0 0 0 1 1 1 1 1 1'
+      - series: 'mimic_valkey_up{cluster="pilot",namespace="mimic-system",job="mimic-controller",instance="first"}'
+        values: '1 0 1 0 0 0 0 1 0 0 0 1'
+      - series: 'up{cluster="control",namespace="mimic-system",job="mimic-controller",instance="first"}'
+        values: '1+0x11'
+      - series: 'mimic_valkey_up{cluster="control",namespace="mimic-system",job="mimic-controller",instance="first"}'
+        values: '1+0x11'
+    alert_rule_test:
+      - {eval_time: 0m, alertname: MimicControllerDown, exp_alerts: []}
+      - {eval_time: 2m, alertname: MimicControllerDown, exp_alerts: []}
+      - {eval_time: 4m, alertname: MimicControllerDown, exp_alerts: []}
+      - eval_time: 5m
+        alertname: MimicControllerDown
+        exp_alerts:
+          - exp_labels: &controller {cluster: pilot, namespace: mimic-system, job: mimic-controller}
+      - {eval_time: 5m, alertname: MimicControllerMissing, exp_alerts: []}
+      - {eval_time: 5m, alertname: MimicValkeyDown, exp_alerts: []}
+      - {eval_time: 6m, alertname: MimicControllerDown, exp_alerts: []}
+      - {eval_time: 7m, alertname: MimicValkeyDown, exp_alerts: []}
+      - {eval_time: 9m, alertname: MimicValkeyDown, exp_alerts: []}
+      - eval_time: 10m
+        alertname: MimicValkeyDown
+        exp_alerts:
+          - exp_labels: *controller
+      - {eval_time: 11m, alertname: MimicValkeyDown, exp_alerts: []}
+
+  - name: MON-17 controller disappears from discovery in only one cluster
+    interval: 1m
+    input_series:
+      - series: 'up{cluster="pilot",namespace="mimic-system",job="mimic-controller"}'
+        values: '1 stale 1 stale _ _ 1'
+      - series: 'up{cluster="control",namespace="mimic-system",job="mimic-controller"}'
+        values: '1+0x6'
+    alert_rule_test:
+      - {eval_time: 0m, alertname: MimicControllerMissing, exp_alerts: []}
+      - {eval_time: 2m, alertname: MimicControllerMissing, exp_alerts: []}
+      - {eval_time: 4m, alertname: MimicControllerMissing, exp_alerts: []}
+      - eval_time: 5m
+        alertname: MimicControllerMissing
+        exp_alerts:
+          - exp_labels: *controller
+      - {eval_time: 5m, alertname: MimicControllerDown, exp_alerts: []}
+      - {eval_time: 6m, alertname: MimicControllerMissing, exp_alerts: []}
+
+  - name: TLS-23 and MTC-05 counters reset and recover without mixing clusters or ports
+    interval: 1m
+    input_series:
+      - series: 'mimic_tls_connections_total{cluster="pilot",namespace="demo",job="mimic-sidecar",deployment="cart",interception="no_ca"}'
+        values: '0 4 4 0 4 8 12 12 12'
+      - series: 'mimic_tls_connections_total{cluster="control",namespace="demo",job="mimic-sidecar",deployment="cart",interception="no_ca"}'
+        values: '0+1x8'
+      - series: 'mimic_tls_connections_total{cluster="pilot",namespace="demo",job="mimic-sidecar",deployment="cart",interception="intercepted"}'
+        values: '0+8x8'
+      - series: 'mimic_mock_relayed_total{cluster="pilot",namespace="demo",job="mimic-sidecar",deployment="cart",port="9000",isolation="strict"}'
+        values: '0 1 1 0 1 2 3 3 3'
+      - series: 'mimic_mock_relayed_total{cluster="control",namespace="demo",job="mimic-sidecar",deployment="cart",port="9000"}'
+        values: '0+5x8'
+      - series: 'mimic_mock_relayed_total{cluster="pilot",namespace="demo",job="mimic-sidecar",deployment="live",port="other",isolation="off"}'
+        values: '0+5x8'
+    alert_rule_test:
+      - {eval_time: 0m, alertname: MimicNoCA, exp_alerts: []}
+      - {eval_time: 0m, alertname: MimicUnexpectedRelay, exp_alerts: []}
+      - {eval_time: 2m, alertname: MimicNoCA, exp_alerts: []}
+      - {eval_time: 2m, alertname: MimicUnexpectedRelay, exp_alerts: []}
+      - {eval_time: 3m, alertname: MimicNoCA, exp_alerts: []}
+      - {eval_time: 3m, alertname: MimicUnexpectedRelay, exp_alerts: []}
+      - {eval_time: 5m, alertname: MimicNoCA, exp_alerts: []}
+      - {eval_time: 5m, alertname: MimicUnexpectedRelay, exp_alerts: []}
+      - eval_time: 6m
+        alertname: MimicNoCA
+        exp_alerts:
+          - exp_labels: &workload {cluster: pilot, namespace: demo, job: mimic-sidecar, deployment: cart}
+      - eval_time: 6m
+        alertname: MimicUnexpectedRelay
+        exp_alerts:
+          - exp_labels: *workload
+      - {eval_time: 8m, alertname: MimicNoCA, exp_alerts: []}
+      - {eval_time: 8m, alertname: MimicUnexpectedRelay, exp_alerts: []}
