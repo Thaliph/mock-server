@@ -272,7 +272,15 @@ helm install mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.
 - All three webhooks use `failurePolicy: Ignore` and `timeoutSeconds: 2`. If a call fails or takes more than two seconds,
   the API server can admit the pod without a proxy. Its calls can reach real services even in `mock`.
 
-**Stop promotion** if any command fails, the annotation is empty or the native sidecar is missing.
+Before each campaign, compare the current source ranges of all API servers with `networkPolicy.webhookFrom`.
+Use the provider configuration or flow logs. Check the live rule for TCP port 8443 in the selected cluster.
+
+```bash
+kubectl -n mimic-system get networkpolicy mimic-controller -o yaml
+```
+
+**Stop promotion** if you cannot verify the ranges or if the rule differs from the approved ranges.
+Stop if any command fails, the annotation is empty or the native sidecar is missing.
 Use an empty, dedicated sandbox namespace named `mimic-canary` that permits the two capabilities.
 Check your cluster context first. Never relax the policy of a shared namespace.
 This test uses Bash, `jq` and a new Deployment with one idle container. Only its pod requests injection.
@@ -326,6 +334,7 @@ kubectl -n mimic-canary delete deployment/injection-check
 
 If the check fails, see [Pods without a sidecar](Operations#pods-without-a-sidecar).
 Check the source ranges again and [restore injection](Operations#restore-injection).
+Keep the replica count from your overlay when you follow the recovery procedure.
 Repeat the check with a new canary. The webhook runs only when Kubernetes creates a pod.
 After the check succeeds, replace the affected pods with a rollout restart and verify each replacement before promotion.
 
