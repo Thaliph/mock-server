@@ -13,7 +13,7 @@ from pathlib import Path
 REPO = "Thaliph/mock-server"
 ROOT = f"repos/{REPO}"
 LEGACY = 5
-DOC_ROOT = f"https://github.com/{REPO}/blob/docs/mimic-operator-review-2027-01-01/docs/agents/reviews/operator-review-2027-01-01/milestones"
+DOC_ROOT = f"https://github.com/{REPO}/blob/main/docs/agents/reviews/operator-review-2027-01-01/milestones"
 GOALS = {
     "m0-ci-candidate": "Trust candidate integrity, image provenance and actionable CI evidence.",
     "m1-install-coverage": "Prove installation, actual injection, current-generation coverage and strict containment.",

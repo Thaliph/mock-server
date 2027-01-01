@@ -81,4 +81,4 @@ Complete the new bounded ACs and actual gate evidence on the reviewed candidate,
 
 Strict scope requires zero unexpected real upstream receipts, with independent containment and positive control. External destination declaration/allowlisting (ServiceEntry-like intent, no required Istio CRD) and approved passthrough must be explicit; unknown destination and stale/removed policy/coverage do not authorize live fallback. Normal config convergence P99 <10s does not relax security isolation.
 
-[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v1.json).
+[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v2.json).

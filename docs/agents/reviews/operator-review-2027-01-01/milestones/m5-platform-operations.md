@@ -78,4 +78,4 @@ Complete the new bounded ACs and actual gate evidence on the reviewed candidate,
 
 Valkey is not the source of mesh endpoint selection (Kubernetes watched views); cache/sample loss acceptable by default, pinned assets only explicitly retained/exported. Verify optional persistent/HA restoration, TLS authorities distinct and safe rollback. Measure actual RTO/loss, no numeric failover SLA set yet; maintain live-path security and no hidden mock→live switch. Distinguish supported actual platform tests from simulated/unverified.
 
-[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v1.json).
+[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v2.json).

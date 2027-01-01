@@ -60,4 +60,4 @@ This diagram is the target control/evidence flow, not a claim about a running en
 
 Approved partner/service destination intent: explicit registry/contract for authority/host, IP/resolution, port, protocol/TLS, identity/namespace authorization, route and permitted passthrough. Reuse existing Mimic fields/gateway as suitable; no implicit Istio ServiceEntry API compatibility. Strict scope with enforcing network boundary must refuse unknown/unapproved real paths and yield zero forbidden receiver receipts during transitions.
 
-[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v1.json).
+[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v2.json).

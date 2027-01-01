@@ -77,4 +77,4 @@ The `--create-only --apply` variant provisions just the objects and prints their
 Offline guard tests: **21 passed** (frozen manifest, 13-issue addendum, two-record M8 correction, negatives for invalid scope, protected claims and M8 exclusion). Actual API dry-run/create not executed in the unauthenticated cloud environment. Verify the resulting milestone IDs and counts after execution.
 
 
-**Initial qualification targets:** [dated target contract](QUALIFICATION_TARGETS.md) and [machine-readable values](qualification-targets-v1.json). These supersede the pending questionnaire and longer soak suggestion; actual test and RTO evidence remain pending.
+**Initial qualification targets:** [dated target contract](QUALIFICATION_TARGETS.md) and [machine-readable values](qualification-targets-v2.json). These supersede the pending questionnaire and longer soak suggestion; actual test and RTO evidence remain pending.
