@@ -63,7 +63,8 @@ These names apply only to Codex. Record the model actually selected in the repor
 
 Give each worker the [common brief](sub-agent-brief.md) and the [policy](../../.claude/skills/deliver-feature/references/policy.md).
 Include the branch, allowed files, checks and stop conditions. Use a fresh reviewer who did not write the change.
-The coordinator checks the definition of ready and the definition of done on the issue.
+Check the scope, acceptance criteria and verification plan in the issue. Apply the pilot definitions of ready and done
+only to [enrolled IMP-016 tasks](../../.agents/workflow.md#applicability-and-pilot-enrollment).
 A role assessment cannot replace maintainer approval. Only the coordinator runs the shared cluster suites and
 [merge gate](../../.claude/skills/deliver-feature/ship.sh). If a check fails, keep the PR open and record the blocker.
 Use the [handover](handovers/README.md) to transfer ownership.

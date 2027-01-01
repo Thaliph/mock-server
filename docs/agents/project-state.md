@@ -94,9 +94,11 @@ Do not ask these questions again. A newer decision on an issue wins.
 - Claude agents run on Opus 5.6 or Sonnet 5.6. Never 5.5, never Fable. A resumed agent keeps its old model: start a new one.
 - At most three agents that write code at the same time, each in its own clone or worktree.
 - Claude Code, Antigravity and Codex claim work with `agent:claude`, `agent:gemini` and `agent:codex`, respectively.
-  Check for an active claim, including `agent:local`, before you add a label. Read the labels again after you add yours.
-  If claims overlap, stop and resolve ownership before you edit. Record the branch, scope and step on the issue.
-  Remove only your label when you close the issue or hand it over.
+  Check the labels, comments and open PRs first. Leave active claims, including `agent:local`, to their owners.
+  Post a claim with a distinct session alias, branch, scope and step. Add your label.
+  Read the labels and claim comments again before you edit. The first active claim has priority.
+  If ownership is unclear, stop and resolve it. Two Codex sessions share a label. The later session must
+  leave the first session's label in place. Only the active owner removes its label at closure or handover.
 - The documentation for users must be easy for a junior, with a clear warning for each change that mimic makes to a system.
 
 ## 4. How a change reaches a user
