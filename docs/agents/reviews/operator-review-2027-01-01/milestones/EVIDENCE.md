@@ -1,5 +1,7 @@
 # Durable evidence contract for milestone delivery
 
+> **Agent cold-start handoff:** [Agent guide](AGENT_HANDOFF.md) → [issue-by-issue decision trail](DECISION_TRAIL.md) → [qualification matrix and pending maintainer targets](QUALIFICATION_MATRIX.md). Orchestrator calls architect before claiming/executing; exact unresolved DoR is not ready. Existing active claims remain untouched.
+
 This is a task-level coordination/checklist supplement to [AGENTS](../../../../../AGENTS.md), [.agents workflow](../../../../../.agents/workflow.md), the existing [task form](../../../../../.agents/templates/agent-task-body.md), #1071's register and #1091. It is not a CI implementation, a change to the repository's policies or an IMP-016 enrollment.
 
 ## Required at refinement
