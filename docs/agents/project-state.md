@@ -1,5 +1,7 @@
 # State of the project and decisions of the maintainer
 
+> Agent-first task context: [cold-start guide](reviews/operator-review-2027-01-01/milestones/AGENT_HANDOFF.md), [issue decision trail](reviews/operator-review-2027-01-01/milestones/DECISION_TRAIL.md), [qualification matrix](reviews/operator-review-2027-01-01/milestones/QUALIFICATION_MATRIX.md). The orchestrator calls the architect to validate each task's DoR before execution; pending quantitative targets and exact tests are not ready. Existing claim and release rules continue. See also the [product positioning and audience map](reviews/operator-review-2027-01-01/product/PRODUCT_POSITIONING.md), [CTO presentation](reviews/operator-review-2027-01-01/product/CTO_PITCH.md) and [demo evidence checklist](reviews/operator-review-2027-01-01/product/CTO_DEMO.md); measure usage, ease and performance locally, and defer actual cost/ROI to a real pilot.
+
 Read this page after [`AGENTS.md`](../../AGENTS.md). It replaces the memory of the long session that built mimic from
 2026-10-31 to 2026-12-24. Correct it in the pull request that makes a line wrong. GitHub is the truth for the state of an
 issue or a pull request: check it before you act.
@@ -42,7 +44,7 @@ One session for one line of this table. Start with the issue, not with this page
 | 6 | Shorter and more independent e2e suites | #875 (P1) | |
 | 7 | The other P1 to P3 issues, in one bundle | labels `P1`, `P2`, `P3` | Not one release for each |
 
-Not scheduled: the security guard (#581), the egress gateway (#877), many clusters, SaaS and serverless members of the mesh.
+Planning correction (2027-01-01): bounded Guard v0 (#581) and controlled egress gateway (#877) are V1 target tracks, requiring reviewed SPEC and proof. M8 is empty of delivery issues: ambient, multicluster, hybrid VM/Compose federation, serverless and agent-to-agent research are future. See [milestone decisions](reviews/operator-review-2027-01-01/milestones/M8_SCOPE_CORRECTION.md).
 
 **Dependabot:** do not let its pull requests pile up. Review them like the others, after the 14-day cooldown.
 
@@ -71,8 +73,8 @@ Do not ask these questions again. A newer decision on an issue wins.
   6. Each application has its own identity, a SPIFFE ID that the controller of mimic signs. The name comes from the
      Deployment or the Argo Rollout, or from a label. Kubernetes service accounts are not the scope of mimic. Thus two
      applications with the account `default` have two identities.
-- mimic writes no trace spans in v1. Say it clearly in each comparison with another mesh.
-- After v1: many clusters, virtual machines in the mesh, the egress gateway, limits per client and JWT checks.
+- The current released contract has no native mimic trace spans. The maintainer plans optional native proxy spans (#959) for the final V1 target after reviewed SPEC and validation; do not claim they are delivered.
+- Planned final V1: controlled egress, bounded JWT and optional Wasm, bounded Guard v0; see [scope addendum](reviews/operator-review-2027-01-01/milestones/V1_SCOPE_ADDENDUM.md). No new runtime behavior until its reviewed SPEC. After V1: multicluster, hybrid VM/Compose discovery and mesh membership, ambient, serverless, agent-to-agent research; general-purpose per-client limits remain unscheduled unless separately approved.
 - Retries only for a failure of the proxy or of the connection, never for a `5xx` of the application.
 - Docker Compose: one replica of an intercepted service, and one project with its own controller for each developer.
 - Virtual machine: a signed archive with systemd units. The installation fails closed.
