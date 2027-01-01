@@ -48,6 +48,10 @@ def container(name, image, image_id=None, **extra):
     return dict(name=name, image=image, image_id=image_id, **extra)
 
 
+def trust_mount():
+    return {"trust_volume": True, "path": "/mimic"}
+
+
 def fixture():
     return {
         "deployment": {
@@ -66,11 +70,14 @@ def fixture():
             "name": "app-ffbb-pod",
             "revision": "ffbb",
             "phase": "Running",
+            "trust_volume": True,
             "containers": [container("app", APP, "containerd://" + digest("7"))],
             "init_containers": [
                 container("mimic-init", ref(INIT, "5"), ref(INIT, "6")),
-                container("mimic-sidecar", ref(MIMIC, "1"), "containerd://" + digest("4")),
-                container("mimic-trust-0", APP, "containerd://" + digest("7"), trust_command=True),
+                container("mimic-sidecar", ref(MIMIC, "1"), "containerd://" + digest("4"),
+                          mounts=[trust_mount()]),
+                container("mimic-trust-0", APP, "containerd://" + digest("7"), trust_command=True,
+                          mounts=[trust_mount()]),
             ],
         }],
     }
@@ -102,6 +109,7 @@ else:
     assert resource == "pods"
     assert ".imageID" in projection and ".initContainers" in projection
     assert ".env" not in projection
+    assert all(field in projection for field in ("rollouts-pod-template-hash", ".volumeMounts", ".subPathExpr", "emptyDir"))
     if namespace == "--namespace=mimic-system":
         assert args == ["--selector=app.kubernetes.io/instance=mimic,app.kubernetes.io/name=mimic-controller"]
         key = "controller_pods"
@@ -116,6 +124,9 @@ if key == os.environ.get("MIMIC_TEST_DENY"):
     sys.exit("Forbidden: NONPROVENANCE-SENTINEL")
 if key != "deployment":
     for pod in data[key]:
+        if "argo_revision" in pod:
+            assert "rollouts-pod-template-hash" in projection
+            pod["revision"] = pod.pop("argo_revision")
         for spec, status in (("containers", "container_statuses"), ("init_containers", "init_statuses")):
             pod[status] = [{"name": item["name"], "image_id": item.pop("image_id")}
                            for item in reversed(pod.get(spec, []))]
@@ -240,6 +251,17 @@ class BuildProvenance(unittest.TestCase):
         data["workload_pods"].append(old)
         self.assertTrue(self.report(data, 1)["groups"]["workload"]["mixed"])
 
+    def test_ac3_live_mixed_argo_revisions_with_same_images(self):
+        data = fixture()
+        current = data["workload_pods"][0]
+        current["argo_revision"] = current.pop("revision")
+        old = copy.deepcopy(current)
+        old.update(name="app-aaaa-old", argo_revision="aaaa")
+        data["workload_pods"].append(old)
+        group = self.report(data, 1, live=True)["groups"]["workload"]
+        self.assertTrue(group["mixed"])
+        self.assertEqual(group["revisions"], ["aaaa", "ffbb"])
+
     def test_ac3_workload_mixed_images_in_one_revision(self):
         data = fixture()
         old = copy.deepcopy(data["workload_pods"][0])
@@ -265,6 +287,14 @@ class BuildProvenance(unittest.TestCase):
                 pod["init_containers"][0]["image_id"] = None
                 self.report(data, 2)
 
+    def test_ac3_pending_pod_with_runtime_ids_is_unknown(self):
+        data = fixture()
+        data["workload_pods"][0]["phase"] = "Pending"
+        report = self.report(data, 2)
+        proxy = self.check(report, "workload", "mimic-sidecar", "app-ffbb-pod")
+        self.assertEqual(proxy["reason"], "pod_not_running")
+        self.assertNotIn("commit", proxy)
+
     def test_ac3_uninjected_or_wrong_trust_base_is_mismatch(self):
         data = fixture()
         data["workload_pods"][0]["init_containers"] = []
@@ -287,13 +317,50 @@ class BuildProvenance(unittest.TestCase):
                 self.assertEqual(self.check(report, "workload", "mimic-trust-0", "app-ffbb-pod")["reason"],
                                  reason)
 
+    def test_ac3_trust_requires_shared_volume(self):
+        data = fixture()
+        del data["workload_pods"][0]["trust_volume"]
+        report = self.report(data, 1)
+        trust = self.check(report, "workload", "mimic-trust-0", "app-ffbb-pod")
+        self.assertEqual(trust["reason"], "trust_volume_unavailable")
+        self.assertNotIn("commit", trust)
+
+    def test_ac3_proxy_and_trust_require_the_full_shared_mount(self):
+        for component in (1, 2):
+            for mount in (None, {"trust_volume": False, "path": "/mimic"},
+                          {"trust_volume": True, "path": "/elsewhere"},
+                          {**trust_mount(), "sub_path": True}, {**trust_mount(), "read_only": True}):
+                with self.subTest(component=component, mount=mount):
+                    data = fixture()
+                    data["workload_pods"][0]["init_containers"][component]["mounts"] = [mount] if mount else []
+                    report = self.report(data, 1)
+                    trust = self.check(report, "workload", "mimic-trust-0", "app-ffbb-pod")
+                    self.assertEqual(trust["reason"], "trust_mount_mismatch")
+                    self.assertNotIn("commit", trust)
+
+    def test_ac3_trust_executable_mount_shadow_and_path_redaction(self):
+        mounts = ((1, "/usr/local/bin"), (1, "/mimic/bin"),
+                  (2, "/mimic/bin/../bin/mimic-trust"), (2, "/mimic/bin/"))
+        for component, path in mounts:
+            with self.subTest(component=component, path=path):
+                data = fixture()
+                data["workload_pods"][0]["init_containers"][component]["mounts"].extend([
+                    {"trust_volume": False, "path": path},
+                    {"trust_volume": False, "path": "/NONPROVENANCE-SENTINEL"},
+                ])
+                report = self.report(data, 1, live=True)
+                trust = self.check(report, "workload", "mimic-trust-0", "app-ffbb-pod")
+                self.assertEqual(trust["reason"], "trust_binary_shadowed")
+                self.assertNotIn("commit", trust)
+
     def test_ac1_trust_follows_distinct_application_init_and_app_images(self):
         data = fixture()
         pod = data["workload_pods"][0]
         migration = "registry.example/migrate:2"
         migration_id = "containerd://" + digest("8")
         pod["init_containers"][2]["name"] = "mimic-trust-1"
-        pod["init_containers"].extend([container("mimic-trust-0", migration, migration_id, trust_command=True),
+        pod["init_containers"].extend([container("mimic-trust-0", migration, migration_id, trust_command=True,
+                                                mounts=[trust_mount()]),
                                        container("migrate", migration, migration_id)])
         report = self.report(data, live=True)
         self.assertEqual(self.check(report, "workload", "mimic-trust-1", pod["name"])["result"], "verified")
