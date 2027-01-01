@@ -12,12 +12,12 @@ class InstallGuidance(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         page = (WIKI / "Install.md").read_text(encoding="utf-8")
-        cls.production = re.split(r"^#{1,3} ", page.split("### Production install\n", 1)[1],
+        cls.production = re.split(r"^#{2,3} ", page.split("### Production install\n", 1)[1],
                                   maxsplit=1, flags=re.MULTILINE)[0]
         cls.text = " ".join(cls.production.split())
 
     def test_ha_01_webhook_outage(self):
-        row = next(line for line in self.production.splitlines() if "| `networkPolicy.webhookFrom`" in line)
+        row = next((line for line in self.production.splitlines() if "| `networkPolicy.webhookFrom`" in line), "")
         self.assertNotRegex(self.text, r"(?i)(refuses|blocks|prevents|rejects) pod creation")
         self.assertIn("without a sidecar", row)
         for setting in ("failurePolicy: Ignore", "timeoutSeconds: 2", "192.0.2.0/24"):
