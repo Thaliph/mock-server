@@ -114,6 +114,11 @@ data = json.loads(Path(os.environ["MIMIC_TEST_LIVE_DATA"]).read_text())
 if key == os.environ.get("MIMIC_TEST_DENY"):
     print("NONPROVENANCE-SENTINEL")
     sys.exit("Forbidden: NONPROVENANCE-SENTINEL")
+if key != "deployment":
+    for pod in data[key]:
+        for spec, status in (("containers", "container_statuses"), ("init_containers", "init_statuses")):
+            pod[status] = [{"name": item["name"], "image_id": item.pop("image_id")}
+                           for item in reversed(pod.get(spec, []))]
 print(json.dumps(data[key]))
 '''
 
@@ -184,6 +189,14 @@ class BuildProvenance(unittest.TestCase):
         self.assertEqual(check["reason"], "unmapped_runtime_id")
         self.assertNotIn("commit", check)
 
+    def test_ac2_unbound_registry_digest_is_unknown(self):
+        data = fixture()
+        data["controller_pods"][0]["containers"][0]["image_id"] = ref(MIMIC, "9")
+        report = self.report(data, 2)
+        check = self.check(report, "controller", "controller", "mimic-controller-bbdc-pod")
+        self.assertEqual(check["reason"], "unmapped_runtime_id")
+        self.assertNotIn("commit", check)
+
     def test_ac2_tag_only_is_unknown_even_with_mapped_runtime(self):
         data = fixture()
         data["deployment"]["proxy"] = f"{MIMIC}:{VERSION}"
@@ -227,6 +240,14 @@ class BuildProvenance(unittest.TestCase):
         data["workload_pods"].append(old)
         self.assertTrue(self.report(data, 1)["groups"]["workload"]["mixed"])
 
+    def test_ac3_workload_mixed_images_in_one_revision(self):
+        data = fixture()
+        old = copy.deepcopy(data["workload_pods"][0])
+        old["name"] = "app-ffbb-old"
+        old["init_containers"][1]["image"] = ref(MIMIC, "9")
+        data["workload_pods"].append(old)
+        self.assertTrue(self.report(data, 1)["groups"]["workload"]["mixed"])
+
     def test_ac3_wrong_init_digest_does_not_match_expected(self):
         data = fixture()
         data["workload_pods"][0]["init_containers"][0]["image"] = ref(INIT, "8")
@@ -265,6 +286,18 @@ class BuildProvenance(unittest.TestCase):
                 report = self.report(data, 1)
                 self.assertEqual(self.check(report, "workload", "mimic-trust-0", "app-ffbb-pod")["reason"],
                                  reason)
+
+    def test_ac1_trust_follows_distinct_application_init_and_app_images(self):
+        data = fixture()
+        pod = data["workload_pods"][0]
+        migration = "registry.example/migrate:2"
+        migration_id = "containerd://" + digest("8")
+        pod["init_containers"][2]["name"] = "mimic-trust-1"
+        pod["init_containers"].extend([container("mimic-trust-0", migration, migration_id, trust_command=True),
+                                       container("migrate", migration, migration_id)])
+        report = self.report(data, live=True)
+        self.assertEqual(self.check(report, "workload", "mimic-trust-1", pod["name"])["result"], "verified")
+        self.assertNotIn(migration, json.dumps(report))
 
     def test_ac3_empty_scope_fails_closed(self):
         data = fixture()
