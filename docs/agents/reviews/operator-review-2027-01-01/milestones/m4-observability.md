@@ -64,3 +64,15 @@ This diagram is the target control/evidence flow, not a claim about a running en
 - [ ] Coordinator checks complete baseline rows and explicit exclusions, independent reviewers accept current heads and applicable security audit; only the repository ship and release processes apply. No automatic release/deploy.
 
 [Roadmap index](README.md) · [Frozen manifest](baseline.json)
+
+
+## Approved V1 scope addendum (2027-01-01)
+
+Initial baseline count above is unchanged; +2 approved execution records, target 13 issue records in this milestone. [Addendum scope, dependency diagrams and proof](V1_SCOPE_ADDENDUM.md) and [machine-readable IDs](scope-addendum-v1.json). No active claim moved.
+
+| Issue | Outcome | Preferred owner | New prerequisite |
+|---|---|---|---|
+| [#1121](https://github.com/Thaliph/mock-server/issues/1121) | ui(operations): secure read-only operator console and scoped diagnostic access | `claude` | See issue / original gate |
+| [#1123](https://github.com/Thaliph/mock-server/issues/1123) | observability(metrics): stable RED and saturation contract, route cardinality and completion | `codex` | See issue / original gate |
+
+Complete the new bounded ACs and actual gate evidence on the reviewed candidate, without bypassing the existing next-RC P0 freeze or release authority. For JWT/Wasm in M3 use the separate spec/implementation/evidence ordering and security boundaries in the addendum. Ambient, multicluster and serverless are out of V1.

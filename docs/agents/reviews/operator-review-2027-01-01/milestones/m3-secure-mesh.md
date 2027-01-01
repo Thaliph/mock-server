@@ -74,3 +74,19 @@ This diagram is the target control/evidence flow, not a claim about a running en
 - [ ] Coordinator checks complete baseline rows and explicit exclusions, independent reviewers accept current heads and applicable security audit; only the repository ship and release processes apply. No automatic release/deploy.
 
 [Roadmap index](README.md) · [Frozen manifest](baseline.json)
+
+
+## Approved V1 scope addendum (2027-01-01)
+
+Initial baseline count above is unchanged; +6 approved execution records, target 21 issue records in this milestone. [Addendum scope, dependency diagrams and proof](V1_SCOPE_ADDENDUM.md) and [machine-readable IDs](scope-addendum-v1.json). No active claim moved.
+
+| Issue | Outcome | Preferred owner | New prerequisite |
+|---|---|---|---|
+| [#1122](https://github.com/Thaliph/mock-server/issues/1122) | qualification(gateway-api): publish supported conformance profile and reproducible results | `gemini` | See issue / original gate |
+| [#1126](https://github.com/Thaliph/mock-server/issues/1126) | mesh(jwt): define request authentication and explicit authorization contract | `claude` | See issue / original gate |
+| [#1127](https://github.com/Thaliph/mock-server/issues/1127) | mesh(jwt): implement bounded opt-in validation and policy integration | `claude` | #1126 |
+| [#1128](https://github.com/Thaliph/mock-server/issues/1128) | qualification(jwt): prove request identity, policy, key rotation and failure behavior | `codex` | #1127 |
+| [#1129](https://github.com/Thaliph/mock-server/issues/1129) | mesh(wasm): bounded V1 extension feasibility and sandbox contract | `claude` | See issue / original gate |
+| [#1130](https://github.com/Thaliph/mock-server/issues/1130) | mesh(wasm): implement and qualify one opt-in bounded non-security extension hook | `claude` | #1129 |
+
+Complete the new bounded ACs and actual gate evidence on the reviewed candidate, without bypassing the existing next-RC P0 freeze or release authority. For JWT/Wasm in M3 use the separate spec/implementation/evidence ordering and security boundaries in the addendum. Ambient, multicluster and serverless are out of V1.

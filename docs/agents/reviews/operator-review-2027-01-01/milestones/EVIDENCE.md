@@ -45,3 +45,7 @@ Use counters/deltas with a positive receiver control and negative forbidden-rece
 
 ## Gate summary for project reporting
 Use frozen baseline IDs and count delivered/remaining independently of new incoming issues. An evidence record can be complete even if outcome is failure; final production/release eligibility is separate. Publish meaningful changes and blockers, never invent a time-to-completion percentage from the number of open issues.
+
+## Expanded V1 scope: production and extension evidence
+
+The approved [V1 addendum](V1_SCOPE_ADDENDUM.md) adds control-plane scale/fairness, continuous containment, safe mixed-version upgrade, secure console, official Gateway API conformance, metrics semantics/cardinality, data isolation and compatibility, JWT and bounded Wasm. Integrate their measurable evidence with #1117; repeat long synthetic soak 24–72 h if approved and feasible, record actual duration, rate, resource trends, churn, failure and key/policy changes. Declare thresholds and stop conditions before run; no live dependency, uncontrolled spend or fabricated results. JWT negative signature/issuer/audience/time/permission and key outage/rotation must be real and sanitized; Wasm default-off, approved hook, timeout/trap/resource limit, no unsafe access/bypass and measured off/on cost must be verified before supporting it. A feasibility rejection is explicit blocked/scope review, not a feature pass.

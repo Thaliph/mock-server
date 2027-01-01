@@ -102,13 +102,39 @@ def load_manifest(path):
         raise ValueError("Unknown milestone")
     return d
 
+def load_scope(base_path, addendum_path):
+    """Keep initial denominator immutable; validate one explicit approved addendum."""
+    base = load_manifest(base_path)
+    extra = json.loads(addendum_path.read_text())
+    rows = extra["issues"]
+    base_ids = {r["issue"] for r in base["issues"]}
+    added_ids = {r["issue"] for r in rows}
+    if (extra["schema"] != 1 or extra["base_main_sha"] != base["main_sha"] or
+            extra["baseline_open_issues"] != base["baseline_open_issues"] or
+            extra["baseline_execution_issues"] != base["execution_issues"] or
+            extra["approved_added_issues"] != len(rows) or
+            len(added_ids) != len(rows) or base_ids & added_ids or
+            extra["target_total"] != len(base_ids) + len(added_ids) or
+            extra["target_execution"] != base["execution_issues"] + sum(r["kind"] == "execution" for r in rows)):
+        raise ValueError("Invalid approved scope addendum")
+    if any(r["milestone"] not in GOALS or r["protected_claim"] or
+           not r["owner_label_present"] or not r["milestone_label_present"] for r in rows):
+        raise ValueError("Unexpected added issue metadata; recheck scope")
+    combined = dict(base)
+    combined["issues"] = sorted(base["issues"] + rows, key=lambda row: row["issue"])
+    combined["target_total"] = extra["target_total"]
+    combined["target_execution"] = extra["target_execution"]
+    return combined
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=Path(__file__).with_name("baseline.json"))
+    parser.add_argument("--addendum", type=Path, default=Path(__file__).with_name("scope-addendum-v1.json"))
     parser.add_argument("--apply", action="store_true", help="Create missing milestones and migrate eligible open issues.")
     parser.add_argument("--create-only", action="store_true", help="Create native milestones but do not move ANY issue.")
     args = parser.parse_args()
-    d = load_manifest(args.manifest)
+    d = load_scope(args.manifest, args.addendum)
     # Check target repository and permissions using the already authenticated CLI.
     repo = api("GET", ROOT)
     if repo.get("full_name", "").lower() != REPO.lower():
@@ -163,7 +189,8 @@ def main():
     if args.apply:
         verify = pages(f"{ROOT}/milestones?state=all")
         for m in d["milestones"]:
-            assert find_native(verify, m["name"]) == by_id[m["id"]]
+            if find_native(verify, m["name"]) != by_id[m["id"]]:
+                raise RuntimeError(f"Native milestone mapping not confirmed for {m['id']}")
     print(json.dumps({"mode": "apply" if args.apply else "dry-run", "milestones": by_id, "counts": counts}, indent=2))
 
 if __name__ == "__main__":

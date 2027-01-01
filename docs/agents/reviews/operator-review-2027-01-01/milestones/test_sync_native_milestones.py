@@ -1,5 +1,7 @@
 import importlib.util
 import pathlib
+import json
+import tempfile
 import unittest
 
 p = pathlib.Path(__file__).with_name("sync_native_milestones.py")
@@ -68,6 +70,39 @@ class Guards(unittest.TestCase):
         self.assertEqual(len(manifest["issues"]), 64)
         self.assertEqual(len(manifest["milestones"]), 9)
         self.assertEqual(sum(r["protected_claim"] for r in manifest["issues"]), 15)
+
+    def test_approved_scope(self):
+        combined = sync.load_scope(p.with_name("baseline.json"), p.with_name("scope-addendum-v1.json"))
+        self.assertEqual(len(combined["issues"]), 77)
+        self.assertEqual(combined["target_execution"], 67)
+        self.assertEqual(sum(r["protected_claim"] for r in combined["issues"]), 15)
+
+    def test_duplicate_scope_rejected(self):
+        extra = json.loads(p.with_name("scope-addendum-v1.json").read_text())
+        extra["issues"][0]["issue"] = 874
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "extra.json"
+            path.write_text(json.dumps(extra))
+            with self.assertRaises(ValueError):
+                sync.load_scope(p.with_name("baseline.json"), path)
+
+    def test_wrong_milestone_rejected(self):
+        extra = json.loads(p.with_name("scope-addendum-v1.json").read_text())
+        extra["issues"][0]["milestone"] = "alien"
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "extra.json"
+            path.write_text(json.dumps(extra))
+            with self.assertRaises(ValueError):
+                sync.load_scope(p.with_name("baseline.json"), path)
+
+    def test_wrong_total_rejected(self):
+        extra = json.loads(p.with_name("scope-addendum-v1.json").read_text())
+        extra["target_total"] = 76
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "extra.json"
+            path.write_text(json.dumps(extra))
+            with self.assertRaises(ValueError):
+                sync.load_scope(p.with_name("baseline.json"), path)
 
 if __name__ == "__main__":
     unittest.main()
