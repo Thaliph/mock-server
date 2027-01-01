@@ -88,6 +88,11 @@ def fixture():
         STORAGE + '/fixture-explicit': storage_class('fixture-explicit', default=False),
         STATEFULSET: resource('StatefulSet', 'fixture-valkey', spec={
             'serviceName': 'fixture-valkey-headless', 'podManagementPolicy': 'Parallel',
+            'volumeClaimTemplates': [{
+                'metadata': {'name': 'data', 'creationTimestamp': None},
+                'spec': {'accessModes': ['ReadWriteOnce'], 'volumeMode': 'Filesystem',
+                         'resources': {'requests': {'storage': '8Gi'}}},
+            }],
         }),
         'docker': {'securityOptions': ['name=rootless'], 'cgroupVersion': '2', 'cgroupDriver': 'none'},
         'podman': {'rootless': True, 'idMappings': {
@@ -188,6 +193,7 @@ class ProductionCheck(unittest.TestCase):
 
     def test_ac1_explicit_class_and_auto_monitors(self):
         self.state[STORAGE] = 'forbidden'
+        self.state[STATEFULSET]['spec']['volumeClaimTemplates'][0]['spec']['storageClassName'] = 'fixture-explicit'
         checks = self.run_check(override=WEBHOOK_VALUES + '''
 valkey:
   persistence: {storageClass: fixture-explicit}
@@ -281,8 +287,53 @@ metrics:
                 self.state[STATEFULSET]['spec'][field] = single
                 self.assert_block(self.run_check(code=1), 'valkey-upgrade')
 
+    def test_ac2_immutable_valkey_claim_size(self):
+        checks = self.run_check(code=1, override=WEBHOOK_VALUES + '\nvalkey: {persistence: {size: 12Gi}}')
+        self.assert_block(checks, 'valkey-upgrade')
+        self.assertEqual(checks['valkey-upgrade']['fields'], ['volumeClaimTemplates.data.storage'])
+
+    def test_ac2_immutable_valkey_class_includes_default_vs_explicit(self):
+        for live_class, desired_class in (('fixture-explicit', 'fixture-storage'), ('fixture-storage', None),
+                                          (None, 'fixture-storage'), ('', None)):
+            with self.subTest(live_class=live_class, desired_class=desired_class):
+                self.state = fixture()
+                self.state[STORAGE + '/fixture-storage'] = storage_class('fixture-storage')
+                claim = self.state[STATEFULSET]['spec']['volumeClaimTemplates'][0]['spec']
+                if live_class is not None:
+                    claim['storageClassName'] = live_class
+                override = WEBHOOK_VALUES
+                if desired_class is not None:
+                    override += f'\nvalkey: {{persistence: {{storageClass: {desired_class}}}}}'
+                checks = self.run_check(code=1, override=override)
+                self.assert_block(checks, 'valkey-upgrade')
+                self.assertEqual(checks['valkey-upgrade']['fields'], ['volumeClaimTemplates.data.storageClassName'])
+
+    def test_ac2_immutable_valkey_claim_addition(self):
+        del self.state[STATEFULSET]['spec']['volumeClaimTemplates']
+        checks = self.run_check(code=1)
+        self.assert_block(checks, 'valkey-upgrade')
+        self.assertEqual(checks['valkey-upgrade']['fields'], ['volumeClaimTemplates.data'])
+
+    def test_ac1_equivalent_valkey_claim_sizes(self):
+        claim = self.state[STATEFULSET]['spec']['volumeClaimTemplates'][0]['spec']
+        claim['resources']['requests']['storage'] = '8192Mi'
+        self.assertEqual(self.run_check()['valkey-upgrade']['status'], 'passed')
+
+    def test_ac2_missing_live_valkey_claim_size_is_incomplete(self):
+        claim = self.state[STATEFULSET]['spec']['volumeClaimTemplates'][0]['spec']
+        del claim['resources']['requests']['storage']
+        self.assertEqual(self.run_check(code=2)['valkey-upgrade']['status'], 'unknown')
+
     def test_ac2_bad_values_do_not_expose_helm_output(self):
         checks = self.run_check(code=2, override=f'metrics: {{podMonitor: {{enabled: {CANARY}}}}}')
+        self.assertEqual(checks['render']['status'], 'unknown')
+
+    def test_ac2_malformed_render_without_kind_or_service_monitor(self):
+        chart = self.work / 'changed-chart'
+        shutil.copytree(CHART, chart)
+        (chart / 'templates/malformed.yaml').write_text(f'apiVersion: v1\nmetadata: {{name: {CANARY}}}\n')
+        checks = self.run_check(code=2, extra=('--chart', str(chart)),
+                                override=WEBHOOK_VALUES + '\nmetrics: {serviceMonitor: {enabled: false}}')
         self.assertEqual(checks['render']['status'], 'unknown')
 
     def test_ac2_invalid_chart_url_never_contacts_cluster(self):
