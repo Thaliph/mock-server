@@ -290,7 +290,7 @@ metrics:
     def test_ac2_immutable_valkey_claim_size(self):
         checks = self.run_check(code=1, override=WEBHOOK_VALUES + '\nvalkey: {persistence: {size: 12Gi}}')
         self.assert_block(checks, 'valkey-upgrade')
-        self.assertEqual(checks['valkey-upgrade']['fields'], ['volumeClaimTemplates.data.storage'])
+        self.assertEqual(checks['valkey-upgrade']['fields'], ['volumeClaimTemplates[data].spec.resources.requests.storage'])
 
     def test_ac2_immutable_valkey_class_includes_default_vs_explicit(self):
         for live_class, desired_class in (('fixture-explicit', 'fixture-storage'), ('fixture-storage', None),
@@ -306,13 +306,13 @@ metrics:
                     override += f'\nvalkey: {{persistence: {{storageClass: {desired_class}}}}}'
                 checks = self.run_check(code=1, override=override)
                 self.assert_block(checks, 'valkey-upgrade')
-                self.assertEqual(checks['valkey-upgrade']['fields'], ['volumeClaimTemplates.data.storageClassName'])
+                self.assertEqual(checks['valkey-upgrade']['fields'], ['volumeClaimTemplates[data].spec.storageClassName'])
 
     def test_ac2_immutable_valkey_claim_addition(self):
         del self.state[STATEFULSET]['spec']['volumeClaimTemplates']
         checks = self.run_check(code=1)
         self.assert_block(checks, 'valkey-upgrade')
-        self.assertEqual(checks['valkey-upgrade']['fields'], ['volumeClaimTemplates.data'])
+        self.assertEqual(checks['valkey-upgrade']['fields'], ['volumeClaimTemplates[data]'])
 
     def test_ac1_equivalent_valkey_claim_sizes(self):
         claim = self.state[STATEFULSET]['spec']['volumeClaimTemplates'][0]['spec']

@@ -2,6 +2,7 @@
 """Check mimic production prerequisites without writing to the cluster."""
 
 import argparse
+from decimal import Decimal, DecimalException
 import ipaddress
 import json
 from pathlib import Path
@@ -18,7 +19,9 @@ DNS_LABEL = r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?'
 DNS_NAME = rf'{DNS_LABEL}(?:\.{DNS_LABEL})*'
 VERSION = re.compile(r'(v[0-9]+\.[0-9]+\.[0-9]+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?')
 DIGEST = re.compile(r'[^\s@]+@(sha256:[0-9a-f]{64})')
-QUANTITY = re.compile(r'[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[numkMGTPE]|[KMGTPE]i)?')
+QUANTITY = re.compile(r'([+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))([eE][+-]?[0-9]+|[numkMGTPE]|[KMGTPE]i)?')
+DECIMAL_SCALES = {'n': -9, 'u': -6, 'm': -3, 'k': 3, 'M': 6, 'G': 9, 'T': 12, 'P': 15, 'E': 18}
+BINARY_SCALES = {f'{unit}i': power for power, unit in enumerate('KMGTPE', start=1)}
 PLACEHOLDERS = tuple(ipaddress.ip_network(cidr) for cidr in (
     '192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24', '2001:db8::/32',
 ))
@@ -43,7 +46,7 @@ class Parser(argparse.ArgumentParser):
         raise CheckError from None
 
 
-READ_ERRORS = (CheckError, ValueError, TypeError, KeyError, AttributeError)
+READ_ERRORS = (CheckError, ValueError, TypeError, KeyError, AttributeError, DecimalException)
 
 
 def run(command, data=None):
@@ -122,8 +125,15 @@ def render(args, git_version, monitor_apis):
     for values in args.values:
         command.extend(['--values', str(values)])
     yaml = run(command)
-    return json.loads(run(['yq', 'eval-all', '-o=json', '-I=0',
-                           '[.] | map(select(tag == "!!map" and .kind != "Secret"))', '-'], yaml))
+    objects = json.loads(run(['yq', 'eval-all', '-o=json', '-I=0',
+                              '[.] | map(select(. != null and .kind != "Secret"))', '-'], yaml))
+    if not isinstance(objects, list):
+        raise CheckError
+    for item in objects:
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key]
+                                                for key in ('apiVersion', 'kind')):
+            raise CheckError
+    return objects
 
 
 def monitor_check(kind, available, objects):
@@ -207,22 +217,46 @@ def quantity_value(value):
     return value if QUANTITY.fullmatch(value) else None
 
 
+def storage_quantity(value):
+    match = QUANTITY.fullmatch(str(value))
+    if match is None:
+        raise CheckError
+    amount, suffix = match.groups()
+    if suffix in BINARY_SCALES:
+        return Decimal(amount) * 1024 ** BINARY_SCALES[suffix]
+    if suffix in DECIMAL_SCALES:
+        suffix = f'e{DECIMAL_SCALES[suffix]}'
+    return Decimal(amount + (suffix or ''))
+
+
+def data_claim_spec(valkey):
+    for claim in valkey['spec'].get('volumeClaimTemplates', []):
+        if claim['metadata']['name'] == 'data':
+            if not isinstance(claim['spec'], dict):
+                raise CheckError
+            return claim['spec']
+    return None
+
+
+def claim_class(claim):
+    storage_name = claim.get('storageClassName')
+    if storage_name is not None and storage_name != '' and not re.fullmatch(DNS_NAME, storage_name):
+        raise CheckError
+    return storage_name
+
+
 def storage(cluster, valkey):
     remedy = 'Set valkey.persistence to use a StorageClass that can provision volumes.'
-    template = next((claim for claim in valkey['spec'].get('volumeClaimTemplates', [])
-                     if claim['metadata']['name'] == 'data'), None)
-    if template is None:
+    claim = data_claim_spec(valkey)
+    if claim is None:
         return finding('blocked', 'The rendered Valkey StatefulSet has no data claim.', remedy)
-    claim = template['spec']
     size = quantity_value(claim['resources']['requests']['storage'])
-    storage_name = claim.get('storageClassName')
+    storage_name = claim_class(claim)
     if storage_name is None:
         source = 'default'
         selected = default_storage(cluster)
     else:
         source = 'explicit'
-        if storage_name and not re.fullmatch(DNS_NAME, storage_name):
-            raise CheckError
         selected = cluster.get(STORAGE, storage_name, 'StorageClass') if storage_name else None
     if selected is None or selected['provisioner'] in ('', 'kubernetes.io/no-provisioner'):
         return finding('blocked', 'The Valkey data claim has no class for dynamic provisioning.', remedy, source=source)
@@ -316,10 +350,26 @@ def valkey_upgrade(cluster, valkey):
         return finding('passed', 'There is no existing Valkey StatefulSet.')
     differences = [field for field, default in (('serviceName', ''), ('podManagementPolicy', 'OrderedReady'))
                    if live['spec'].get(field, default) != valkey['spec'].get(field, default)]
+    live_claim = data_claim_spec(live)
+    desired_claim = data_claim_spec(valkey)
+    claim_differences = []
+    if (live_claim is None) != (desired_claim is None):
+        claim_differences.append('volumeClaimTemplates[data]')
+    elif live_claim is not None:
+        if storage_quantity(live_claim['resources']['requests']['storage']) != storage_quantity(
+                desired_claim['resources']['requests']['storage']):
+            claim_differences.append('volumeClaimTemplates[data].spec.resources.requests.storage')
+        # Compare the template field. The default class chosen for a new PVC is separate.
+        if claim_class(live_claim) != claim_class(desired_claim):
+            claim_differences.append('volumeClaimTemplates[data].spec.storageClassName')
+    if claim_differences:
+        return finding('blocked', 'Valkey cannot change these StatefulSet fields in place.',
+                       'Plan a separate Valkey migration for the requested immutable changes.',
+                       fields=differences + claim_differences)
     if differences:
         return finding('blocked', 'Valkey cannot change these StatefulSet fields in place.',
                        'Plan the Valkey transition in the maintenance window described in Operations.', fields=differences)
-    return finding('passed', 'The existing Valkey service name and pod management policy match.')
+    return finding('passed', 'The existing Valkey immutable settings checked here match.')
 
 
 def kind_docker():

@@ -20,6 +20,7 @@
 - [Virtual machines](VM)
 
 **Run**
+- [Production checks](Production-checks)
 - [Configuration](Configuration)
 - [Operations](Operations)
 - [Access logs](Access-logs)

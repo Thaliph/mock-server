@@ -65,6 +65,8 @@ The report gives the server version, priority classes, effective storage, monito
 image digests, and the Helm owner of existing chart CRDs that match the release.
 The storage check requires Valkey persistence and a class for dynamic provisioning.
 A cluster that uses pre-provisioned volumes needs a separate storage check.
+For an upgrade, the check compares the size and storage class in the installed Valkey data claim template.
+Keep the class setting unchanged, even if an explicit class would match the cluster default.
 The production check expects both Prometheus Operator monitor types.
 The check gives a blocker if a monitor type is disabled or its CRD does not serve the established `v1` API.
 
@@ -83,6 +85,9 @@ Use an active kind test to confirm that the host provides the required features.
 Active tests must verify CNI NetworkPolicy enforcement, actual pod injection, and topology.
 Use a new pod to verify injection. The webhook fails open, so a pod can start without a sidecar.
 Read the [beta limits](Home#release-status) and the [install requirements](Install#requirements) before an install.
+The checker supports the production overlay with the optional Gateway disabled.
+For a Gateway install, follow the [Gateway prerequisites](Gateway).
 
 For the immutable Valkey service name or pod policy, see [Upgrade from single Valkey to Valkey HA](Operations#upgrade-from-single-valkey-to-valkey-ha).
+For a Valkey storage change, see [Upgrade](Install#upgrade).
 The checker uses read-only Kubernetes API operations. To remove an installed release, follow [Uninstall](Install#uninstall).
