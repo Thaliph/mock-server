@@ -25,13 +25,22 @@ class InstallGuidance(unittest.TestCase):
         self.assertRegex(self.text, r"Pod Security.{0,80}reject")
 
     def test_cht_09_canary_requires_both_markers(self):
-        for guard in ('mimic.platform.io/inject: enabled', 'kind: Deployment', 'jq -e',
-                      '.metadata.annotations["mimic.platform.io/injected"]',
-                      '.spec.initContainers', '.name == "mimic-sidecar"',
-                      '.restartPolicy == "Always"'):
+        canary = self.text.split("#### Check injection before each campaign", 1)[-1]
+        for guard in ("Before each campaign, compare", "get networkpolicy mimic-controller",
+                      "mimic.platform.io/inject: enabled", "kind: Deployment", "Stop promotion"):
             with self.subTest(guard=guard):
-                self.assertIn(guard, self.production)
-        self.assertIn("Stop promotion", self.text)
+                self.assertIn(guard, canary)
+
+        # Pin the complete predicate. Checking individual names would accept an OR or an empty
+        # annotation. Keep this check offline without executing code from the wiki.
+        predicate = re.search(r"jq -e '([^']+)'", canary)
+        self.assertIsNotNone(predicate)
+        self.assertEqual(predicate.group(1).strip(), (
+            '(.items | length) == 1 and (.items[0] | '
+            '(.metadata.deletionTimestamp == null) and '
+            '((.metadata.annotations["mimic.platform.io/injected"] // "") | length > 0) and '
+            'any(.spec.initContainers[]?; .name == "mimic-sidecar" and .restartPolicy == "Always"))'
+        ))
 
     def test_ha_09_operations_links(self):
         operations = (WIKI / "Operations.md").read_text(encoding="utf-8")
