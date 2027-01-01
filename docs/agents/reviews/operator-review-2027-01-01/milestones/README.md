@@ -1,0 +1,53 @@
+# Mimic — release milestone map and owner routing
+
+Baseline frozen 2027-01-01 at commit [47f276ef](https://github.com/Thaliph/mock-server/tree/47f276ef4093322e3685e292a98b68759f0200dc): **64 open issue records**, including **54 execution work items, 7 rollups, 1 maintainer release decision, and 2 historical/deferred records**. 19 new bounded tasks #1099–1117 were added to cover existing large tracker steps and explicitly planned gaps. 15 existing provider claims were left unchanged; 49 records have an exact single `owner:*` and `milestone:*` label. The native First stable release milestone #5 remains in place (22 open records at the snapshot). Creating additional native milestones and native dependency links is not exposed by the current GitHub connector, so the versioned milestone docs, label filters and baseline below are the durable fallback. Existing native dependencies remain authoritative. Do not pretend these labels are native milestone objects.
+
+## Work map, not dates
+
+```mermaid
+flowchart TD
+ M0[M0 candidate and CI] --> M1[M1 install and coverage]
+ M1 --> M2[M2 mock fidelity]
+ M1 --> M3[M3 secure mesh and resilience]
+ M2 --> M5[M5 supported platform operations]
+ M3 --> M6[M6 controlled egress gateway]
+ M0 --> M4[M4 explorer and telemetry]
+ M3 --> M7[M7 qualification and release]
+ M5 --> M7
+ M2 --> M7
+ M4 -. planned final scope .-> M7
+ M6 -. planned final scope .-> M7
+ M7 --> GO[Maintainer GO and signed tag]
+ M8[M8 unscheduled and historical] -. only explicit decision .-> M7
+```
+
+Overlapping design, fixtures and independent proof are allowed. Integration follows the actual SPEC dependencies. No calendar or quota is a product dependency. The currently approved release path (#874) remains bound to its no-open-P0 rule, signed artifacts and maintainer GO. M4 native spans/map and M6 egress are now planned final-product tracks; they do not bypass the P0 freeze or automatically change the next beta/RC or production decision. Exact supported feature scopes must be recorded through spec-first reviewed changes. M8 does not count towards execution completion.
+
+| Milestone | Coordination owner | Total / execution | Protected claim count | Filter |
+|---|---|---:|---:|---|
+| [M0 — Candidate integrity and CI](m0-ci-candidate.md) | `codex` | 6 / 6 | 4 | [Open label filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am0-ci-candidate%22) |
+| [M1 — Install, injection and strict coverage](m1-install-coverage.md) | `codex` | 7 / 7 | 2 | [Open label filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am1-install-coverage%22) |
+| [M2 — Discovery, canonical endpoints and replay fidelity](m2-mock-fidelity.md) | `claude` | 6 / 6 | 3 | [Open label filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am2-mock-fidelity%22) |
+| [M3 — Secure mesh, policy and resilience](m3-secure-mesh.md) | `claude` | 15 / 12 | 2 | [Open label filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am3-secure-mesh%22) |
+| [M4 — Explorer, service graph and observability](m4-observability.md) | `gemini` | 11 / 9 | 2 | [Open label filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am4-observability%22) |
+| [M5 — Kubernetes, Compose and VM operability](m5-platform-operations.md) | `codex` | 7 / 7 | 1 | [Open label filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am5-platform-operations%22) |
+| [M6 — Controlled egress gateway](m6-egress-gateway.md) | `claude` | 4 / 3 | 0 | [Open label filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am6-egress-gateway%22) |
+| [M7 — Repeatable qualification and release decision](m7-release-qualification.md) | `codex` | 6 / 4 | 1 | [Open label filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am7-release-qualification%22) |
+| [M8 — Unscheduled and historical work](m8-deferred.md) | `chef` | 2 / 0 | 0 | [Open label filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am8-deferred%22) |
+
+## Preferred owner vs actual claim
+One preferred owner per issue: `owner:claude`, `owner:gemini`, `owner:codex`, `owner:chef` for coordination, or `owner:maintainer` for release decision. Existing `agent:*` labels are actual live claims; never use them as permanent assignments. The baseline lists preferred owners for protected issues only as planning context, **do not mutate them while active**. On a free task, the milestone coordinator checks DoR and the actual available provider: use the preferred capability first; a different qualified provider can claim and hand over cleanly without lowering security review. One writer per branch, at most three writers overall, independent reviewer and required audit. A milestone coordinator is not a second issue owner.
+
+A useful executor prompt is: "Work on milestone `m3-secure-mesh`. Read its document and baseline, check live issues and claims, pick the first dependency-ready free task with your preferred label (or another free qualified task if quota/provider unavailable). Refine incomplete DoR with the architect, implement spec-first with red/green tests, publish durable evidence, request independent review, then proceed to the next eligible task. Do not touch active branches, modify project scope or skip review. Stop on product ambiguity, evidence blocker or release authorization. Report completed issue IDs and next eligible task." Replace milestone ID and provider as needed. Do not tell the executor to open multiple writers on an active task.
+
+## Progress metric that does not move the goalposts
+
+[baseline.json](baseline.json) is a frozen denominator of 64 issue IDs. Count **54 execution tasks** independently from parent/rollup and release decision; report delivered only with required evidence and actual closed/reviewed state, verified-but-open separately, active/blocked/ready separately. Count all 64 in inventory and maintain explicit tracking of the remaining 7 rollups, 1 release decision and 2 deferred records. A new defect discovered after freeze gets a separate change-control line (reason, effect on gate, new issue, owner, evidence), not silently included in the denominator or hidden. An owner changing does not change scope. Do not automatically close parent based on label count: check child proof and original parent acceptance. Report exact head, CI status and availability as observed.
+
+## Durable evidence as the unit of completion
+
+Read [EVIDENCE.md](EVIDENCE.md) before assigning a task. The source of truth is the repository's existing SPEC, policy, [task form](../../../../../.agents/templates/agent-task-body.md) and qualification register (#1071/#1091). The new #1117 adds repeatable cross-candidate evidence verification after those lanes land. Architect fills missing exact allowlist/commands/security decisions: no issue with pending fields is READY. There is no implicit IMP-016 enrollment.
+
+## Existing assets
+
+[Operator experience review](../README.md), [earlier snapshot map](../DELIVERY_MAP.md), [service map](../Mimic-01-Service-Map.png), [endpoint review](../Mimic-02-Endpoint-Review.png), [trace investigation](../Mimic-03-Trace-Investigation.png), [deployment gate](../Mimic-04-Deployment-Gate.png), [ZIP](../Mimic-operator-review.zip). These visuals are illustrative design references, not executed product screenshots.
