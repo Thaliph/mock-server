@@ -51,3 +51,19 @@ Read [EVIDENCE.md](EVIDENCE.md) before assigning a task. The source of truth is 
 ## Existing assets
 
 [Operator experience review](../README.md), [earlier snapshot map](../DELIVERY_MAP.md), [service map](../Mimic-01-Service-Map.png), [endpoint review](../Mimic-02-Endpoint-Review.png), [trace investigation](../Mimic-03-Trace-Investigation.png), [deployment gate](../Mimic-04-Deployment-Gate.png), [ZIP](../Mimic-operator-review.zip). These visuals are illustrative design references, not executed product screenshots.
+
+## Provision the actual GitHub milestones (authenticated gh CLI)
+
+The milestone labels are a connector fallback, not the native GitHub objects shown under the repository's Milestones tab. The authorized repository maintainer or an agent with an already authenticated, appropriately scoped `gh` session can provision all nine native objects from the frozen baseline. Review the script and run in an isolated checkout of this docs branch; no login or token transfer is performed by it. No due date is set.
+
+```sh
+cd docs/agents/reviews/operator-review-2027-01-01/milestones
+python3 -I test_sync_native_milestones.py
+python3 -I sync_native_milestones.py
+# Review the dry-run. Then, only as authorized by the maintainer:
+python3 -I sync_native_milestones.py --apply
+```
+
+The `--create-only --apply` variant provisions just the objects and prints their IDs for connector-based membership assignment. The normal `--apply` creates only missing objects, then assigns eligible **open** issues from the frozen manifest. It keeps existing labels, issue content, status, claims, branches and release rules intact. It skips all 15 frozen active claims, any new live claim, direct open PR, closed issue, conflicting label or unrelated existing milestone. GitHub allows one native milestone per issue: a free issue currently in First stable release (#5) migrates to its assigned native thematic milestone, so #5 is not a roll-up of the thematic milestones afterwards. The legacy object and all closed historical memberships remain intact. #874, the baseline and reviewed evidence remain the release gate rather than a misleading native progress percentage. Protected work can be assigned later after its claim safely ends.
+
+Offline guard tests: **13 passed** on the exact frozen manifest. Actual API dry-run/create not executed in the unauthenticated cloud environment. Verify the resulting milestone IDs and counts after execution.
