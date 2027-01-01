@@ -1,5 +1,7 @@
 # Mimic delivery map — January 1, 2027
 
+> **Delivery roadmap updated on 2027-01-01:** The owner-approved [milestone index](milestones/README.md), [frozen issue denominator](milestones/baseline.json) and [evidence contract](milestones/EVIDENCE.md) supersede the earlier 44-issue assignment proposal below. The interactive graph, opt-in proxy spans and controlled egress gateway are now planned final-product tracks; current SPEC, P0 freeze and release authority remain unchanged. The original source review and mockups are historical evidence/design context, not revised runtime claims.
+
 Snapshot: main `47f276ef4093322e3685e292a98b68759f0200dc`, 44 open issues and 18 open PRs. This is a proposed routing map, not a new backlog or a claim. GitHub issue state and the latest handover always win. Follow [project state](../../project-state.md), [model allocation](../../model-allocation.md), [AGENTS.md](../../../../AGENTS.md), and [policy](../../../../.claude/skills/deliver-feature/references/policy.md). Existing native sub-issues and dependencies in #1071 are authoritative. Re-read all active claims before changing ownership. This map does not replace the numbered mesh SPEC sequence or the maintainer's release decision.
 
 ## Outcome

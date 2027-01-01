@@ -1,5 +1,7 @@
 # Mimic — operator experience and delivery review
 
+> **Delivery roadmap updated on 2027-01-01:** The owner-approved [milestone index](milestones/README.md), [frozen issue denominator](milestones/baseline.json) and [evidence contract](milestones/EVIDENCE.md) supersede the earlier 44-issue assignment proposal below. The interactive graph, opt-in proxy spans and controlled egress gateway are now planned final-product tracks; current SPEC, P0 freeze and release authority remain unchanged. The original source review and mockups are historical evidence/design context, not revised runtime claims.
+
 **Source:** [main at 3fdf228d](https://github.com/Thaliph/mock-server/tree/3fdf228d6d703295be3ed3f58d867eba0bee6bb8), Jan 1, 2027. Delivery map refreshed at [47f276ef](https://github.com/Thaliph/mock-server/tree/47f276ef4093322e3685e292a98b68759f0200dc). This is a supplemental source review and target-design proposal. It is not normative specification, independent runtime qualification or release authorization. No production traffic, credentials or user data are included. All four mockups show **fictional example data**, not screenshots from a running product.
 
 ## Recommendation
