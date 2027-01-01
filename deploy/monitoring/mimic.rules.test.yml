@@ -11,6 +11,11 @@ tests:
         values: '1 0 1 0 0 0 1 1 1 1 1 1'
       - series: 'mimic_valkey_up{cluster="pilot",namespace="mimic-system",job="mimic-controller",instance="first"}'
         values: '1 0 1 0 0 0 0 1 0 0 0 1'
+      # A healthy replica must not mask a failed scrape or qualify its stale gauge.
+      - series: 'up{cluster="pilot",namespace="mimic-system",job="mimic-controller",instance="second"}'
+        values: '1+0x11'
+      - series: 'mimic_valkey_up{cluster="pilot",namespace="mimic-system",job="mimic-controller",instance="second"}'
+        values: '1+0x11'
       - series: 'up{cluster="control",namespace="mimic-system",job="mimic-controller",instance="first"}'
         values: '1+0x11'
       - series: 'mimic_valkey_up{cluster="control",namespace="mimic-system",job="mimic-controller",instance="first"}'
@@ -56,13 +61,13 @@ tests:
     interval: 1m
     input_series:
       - series: 'mimic_tls_connections_total{cluster="pilot",namespace="demo",job="mimic-sidecar",deployment="cart",interception="no_ca"}'
-        values: '0 4 4 0 4 8 12 12 12'
+        values: '16 20 20 20 4 8 12 12 12'
       - series: 'mimic_tls_connections_total{cluster="control",namespace="demo",job="mimic-sidecar",deployment="cart",interception="no_ca"}'
         values: '0+1x8'
       - series: 'mimic_tls_connections_total{cluster="pilot",namespace="demo",job="mimic-sidecar",deployment="cart",interception="intercepted"}'
         values: '0+8x8'
       - series: 'mimic_mock_relayed_total{cluster="pilot",namespace="demo",job="mimic-sidecar",deployment="cart",port="9000",isolation="strict"}'
-        values: '0 1 1 0 1 2 3 3 3'
+        values: '9 10 10 10 1 2 3 3 3'
       - series: 'mimic_mock_relayed_total{cluster="control",namespace="demo",job="mimic-sidecar",deployment="cart",port="9000"}'
         values: '0+5x8'
       - series: 'mimic_mock_relayed_total{cluster="pilot",namespace="demo",job="mimic-sidecar",deployment="live",port="other",isolation="off"}'
