@@ -74,6 +74,8 @@ Complete the new bounded ACs and actual gate evidence on the reviewed candidate,
 
 ## Qualification inputs — 2027-01-01
 
-Approved initial targets: P99 added E2E <=10ms nominal, 50ms diagnostic; production architectural scale 3,000–4,000 pods/5,000 useful RPS not yet tested, lab aims up to ~100 or actual capacity; 52m/64Mi per-proxy target, stages and controls. #844/#1089/#1119 distinguish vendor/data/control-plane axes. #1117 sustained one-hour reference, longer optional. Record queue/pool/worker actual configuration, throughput, retries, useful/error rates and case-bound resource evidence.
+Approved initial targets: P99 added E2E <=10ms nominal, 50ms diagnostic; **WARNING: production architectural scale 3,000–4,000 pods/5,000 useful RPS is unqualified and not a V1 lab gate**; lab nominal 100 useful RPS and aim up to ~100 actual meshed pods within safe host capacity, report independent axes; 52m/64Mi per-proxy target, stages and controls. #844/#1089/#1119 distinguish vendor/data/control-plane axes. #1117 sustained one-hour reference, longer optional. Record queue/pool/worker actual configuration, throughput, retries, useful/error rates and case-bound resource evidence.
 
-[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v1.json).
+[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v2.json).
+
+[Proposed independent persona trials](PERSONA_TRIALS.md) assess cold-start workflows against existing milestone evidence; no new issue, no invented results.

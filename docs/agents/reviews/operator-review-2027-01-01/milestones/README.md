@@ -6,6 +6,8 @@
 
 Baseline frozen 2027-01-01 at commit [47f276ef](https://github.com/Thaliph/mock-server/tree/47f276ef4093322e3685e292a98b68759f0200dc): **64 open issue records**, including **54 execution work items, 7 rollups, 1 maintainer release decision, and 2 historical/deferred records**. 19 new bounded tasks #1099–1117 were added to cover existing large tracker steps and explicitly planned gaps. 15 existing provider claims were left unchanged; 49 records have an exact single `owner:*` and `milestone:*` label. The native First stable release milestone #5 remains in place (22 open records at the snapshot). Creating additional native milestones and native dependency links is not exposed by the current GitHub connector, so the versioned milestone docs, label filters and baseline below are the durable fallback. Existing native dependencies remain authoritative. Do not pretend these labels are native milestone objects.
 
+> **Qualification boundary:** [current measurement targets](QUALIFICATION_TARGETS.md): 100 useful RPS nominal, aim 100 meshed pods within safe lab resources. **3,000–4,000 pods / 5,000 RPS is an unqualified design aspiration, NOT a lab acceptance gate.** [Persona trials](PERSONA_TRIALS.md) exercise existing tasks independently.
+
 ## Work map, not dates
 
 ```mermaid
