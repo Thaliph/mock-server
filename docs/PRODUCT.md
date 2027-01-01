@@ -104,13 +104,18 @@ The design of the items 2 and 3 is [`design/mesh-security.md`](design/mesh-secur
 The design of the item 5 is [`design/mesh-namespaces.md`](design/mesh-namespaces.md), and its contract is §7.15.
 None of the items 2 to 5 exists today. Until they are delivered, the documentation must say that mimic has no mTLS.
 
-## Later (roadmap, not scheduled)
+## Refined V1 target (maintainer planning decisions, 2027-01-01)
 
-1. Many clusters and many clouds in one mesh.
-2. SaaS, serverless and black-box infrastructure between our services, as members of the mesh.
-3. An egress gateway: one controlled exit for the calls that leave the cluster (#877).
-4. A security guard on the traffic the mesh sees. A first version with deterministic pattern rules
-   is in #581. The Laya model was measured and is not usable on CPU (#580).
+The [V1 scope addendum](agents/reviews/operator-review-2027-01-01/milestones/V1_SCOPE_ADDENDUM.md) and [M8 correction](agents/reviews/operator-review-2027-01-01/milestones/M8_SCOPE_CORRECTION.md) define the planned final sidecar mesh. Add the secure operator console and production qualification, native opt-in spans, interactive topology, the controlled egress gateway (#877), bounded JWT and Wasm, and deterministic Guard v0 (#581). For Guard v0 the optional sampled classifier is detect-only and conditioned on measured feasibility; #580 remains historical no-go evidence, not proof of production efficacy. Existing released features, SPEC contracts, next-candidate P0 gate and release authority remain unchanged until the relevant reviewed implementation steps.
+
+## Later (M8 exploration only, no scheduled delivery issues)
+
+1. Multicluster and multicloud mesh — next major research goal after the V1 sidecar foundation.
+2. Hybrid VM and Docker Compose discovery and possible secure mesh federation. V1 supports their existing separate workflows; cross-world membership is not promised.
+3. Ambient dataplane exploration and serverless/black-box workload adapters (sidecar, explicit proxy, or framework integration as supported).
+4. Agent-to-agent mesh, protocol discovery and stateful dependency mocking, quality and regression evaluation, safe tool effects, queuing, on-demand sessions, checkpoint/resume and idle lifecycle. Investigate integration boundaries with existing orchestrators rather than making mimic a general-purpose scheduler by default.
+
+See the [future architecture research notebook](agents/reviews/operator-review-2027-01-01/milestones/m8-deferred.md). M8 intentionally has zero implementation issues; these are neither accepted designs nor V1 obligations.
 
 **Not goals now:** replacing Istio, Linkerd or Envoy; a general gateway for every protocol;
 perfect automatic anonymisation of personal data; a full environment simulation from stateless

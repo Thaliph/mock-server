@@ -13,17 +13,17 @@ from pathlib import Path
 REPO = "Thaliph/mock-server"
 ROOT = f"repos/{REPO}"
 LEGACY = 5
-DOC_ROOT = f"https://github.com/{REPO}/blob/e0c99c0076aefe2cef50b43a15e09299817fab43/docs/agents/reviews/operator-review-2027-01-01/milestones"
+DOC_ROOT = f"https://github.com/{REPO}/blob/docs/mimic-operator-review-2027-01-01/docs/agents/reviews/operator-review-2027-01-01/milestones"
 GOALS = {
     "m0-ci-candidate": "Trust candidate integrity, image provenance and actionable CI evidence.",
     "m1-install-coverage": "Prove installation, actual injection, current-generation coverage and strict containment.",
     "m2-mock-fidelity": "Prove canonical endpoints, redaction and exact/lenient replay fidelity.",
-    "m3-secure-mesh": "Finish specified workload identity, mTLS, authorization, namespace consent and resilience.",
+    "m3-secure-mesh": "Finish specified workload identity, mTLS, authorization, namespace consent, resilience and bounded Guard v0.",
     "m4-observability": "Deliver truthful explorer topology, tested dashboards and opt-in proxy traces.",
     "m5-platform-operations": "Qualify supported Kubernetes, Compose and VM use, asset portability and recovery.",
     "m6-egress-gateway": "Define and qualify a controlled egress path with explicit boundaries.",
     "m7-release-qualification": "Collect reproducible qualification, benchmark and exact candidate release evidence.",
-    "m8-deferred": "Unscheduled and historical records; explicitly not a release gate.",
+    "m8-deferred": "Empty future architecture research milestone: multicluster, hybrid mesh, ambient, serverless and agent-to-agent; not a V1 delivery gate.",
 }
 
 def api(method, endpoint, payload=None):
@@ -67,6 +67,8 @@ def pr_issue_numbers(prs):
     return result
 
 def decide(row, issue, target, pr_ids):
+    if row.get("excluded_from_native"):
+        return "skip historical record outside milestones"
     if row["protected_claim"]:
         return "skip frozen active claim"
     if issue.get("state") != "open":
@@ -127,14 +129,57 @@ def load_scope(base_path, addendum_path):
     return combined
 
 
+def apply_reclassification(scope, path):
+    change = json.loads(path.read_text())
+    rows = {r["issue"]: dict(r) for r in scope["issues"]}
+    if (change["schema"] != 1 or change["base_main_sha"] != scope["main_sha"] or
+            change["target_total"] != len(rows) or change["previous_execution"] != scope["target_execution"]):
+        raise ValueError("Invalid reclassification context")
+    seen = set()
+    allowed = {"title", "preferred_owner", "milestone", "kind", "priority",
+               "owner_label_present", "milestone_label_present", "excluded_from_native"}
+    for c in change["changes"]:
+        n = c["issue"]
+        if n in seen or n not in rows or rows[n]["protected_claim"]:
+            raise ValueError("Duplicate, absent, or protected reclassification")
+        row = rows[n]
+        if any(row.get(k) != v for k, v in c["previous"].items()):
+            raise ValueError("Wrong previous issue metadata")
+        if not set(c["updated"]).issubset(allowed):
+            raise ValueError("Invalid correction fields")
+        row.update(c["updated"])
+        seen.add(n)
+    if sum(r["kind"] == "execution" for r in rows.values()) != change["target_execution"]:
+        raise ValueError("Reclassified execution count mismatch")
+    if len([r for r in rows.values() if r.get("milestone") == "m8-deferred"]) != change["m8_open_implementation_issues"] or change["m8_open_implementation_issues"] != 0:
+        raise ValueError("M8 must contain no implementation issues")
+    for row in rows.values():
+        if row.get("excluded_from_native"):
+            if row["kind"] != "historical_outside_milestones" or row["milestone"] is not None or row["preferred_owner"] is not None:
+                raise ValueError("Invalid historical exclusion")
+        elif row["milestone"] not in GOALS or not row["preferred_owner"]:
+            raise ValueError("Invalid thematic assignment")
+    overrides = change.get("milestone_title_overrides", {})
+    if not set(overrides).issubset(GOALS):
+        raise ValueError("Unknown milestone title correction")
+    result = dict(scope)
+    result["issues"] = sorted(rows.values(), key=lambda row: row["issue"])
+    result["milestones"] = [dict(m, name=overrides.get(m["id"], m["name"]),
+                                  prior_name=m["name"], issues=[n for n, r in sorted(rows.items()) if r.get("milestone") == m["id"]])
+                             for m in scope["milestones"]]
+    result["target_execution"] = change["target_execution"]
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=Path(__file__).with_name("baseline.json"))
     parser.add_argument("--addendum", type=Path, default=Path(__file__).with_name("scope-addendum-v1.json"))
+    parser.add_argument("--reclassification", type=Path, default=Path(__file__).with_name("scope-reclassification-m8.json"))
     parser.add_argument("--apply", action="store_true", help="Create missing milestones and migrate eligible open issues.")
     parser.add_argument("--create-only", action="store_true", help="Create native milestones but do not move ANY issue.")
     args = parser.parse_args()
-    d = load_scope(args.manifest, args.addendum)
+    d = apply_reclassification(load_scope(args.manifest, args.addendum), args.reclassification)
     # Check target repository and permissions using the already authenticated CLI.
     repo = api("GET", ROOT)
     if repo.get("full_name", "").lower() != REPO.lower():
@@ -147,6 +192,9 @@ def main():
     for milestone in d["milestones"]:
         key, title = milestone["id"], milestone["name"]
         found = find_native(current, title)
+        prior = milestone.get("prior_name", title)
+        if found is None and prior != title and find_native(current, prior) is not None:
+            raise RuntimeError(f"Old native title exists for {key}; review rename explicitly to avoid duplicate.")
         if found is None:
             print(f"{'CREATE' if args.apply else 'WOULD CREATE'} {key}: {title}")
             if args.apply:
@@ -164,7 +212,9 @@ def main():
         open_prs = pr_issue_numbers(pages(f"{ROOT}/pulls?state=open"))
         for row in d["issues"]:
             n = row["issue"]
-            if row["protected_claim"]:
+            if row.get("excluded_from_native"):
+                action = "skip historical record outside milestones"
+            elif row["protected_claim"]:
                 action = "skip frozen active claim"
             else:
                 issue = api("GET", f"{ROOT}/issues/{n}")

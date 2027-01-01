@@ -104,5 +104,44 @@ class Guards(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sync.load_scope(p.with_name("baseline.json"), path)
 
+    def test_corrected_m8_empty_guard_promoted(self):
+        combined = sync.load_scope(p.with_name("baseline.json"), p.with_name("scope-addendum-v1.json"))
+        fixed = sync.apply_reclassification(combined, p.with_name("scope-reclassification-m8.json"))
+        rows = {r["issue"]: r for r in fixed["issues"]}
+        self.assertEqual(len(rows), 77)
+        self.assertEqual(fixed["target_execution"], 68)
+        self.assertEqual(rows[581]["milestone"], "m3-secure-mesh")
+        self.assertEqual(rows[581]["preferred_owner"], "claude")
+        self.assertTrue(rows[763]["excluded_from_native"])
+        self.assertIsNone(rows[763]["milestone"])
+        self.assertFalse(any(r["milestone"] == "m8-deferred" for r in rows.values()))
+        self.assertEqual(sum(r["protected_claim"] for r in rows.values()), 15)
+        self.assertEqual(next(m for m in fixed["milestones"] if m["id"] == "m8-deferred")["issues"], [])
+
+    def test_historical_exclusion(self):
+        self.row["excluded_from_native"] = True
+        self.check("skip historical record outside milestones")
+
+    def test_wrong_previous_rejected(self):
+        combined = sync.load_scope(p.with_name("baseline.json"), p.with_name("scope-addendum-v1.json"))
+        change = json.loads(p.with_name("scope-reclassification-m8.json").read_text())
+        change["changes"][0]["previous"]["preferred_owner"] = "gemini"
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "correction.json"
+            path.write_text(json.dumps(change))
+            with self.assertRaises(ValueError):
+                sync.apply_reclassification(combined, path)
+
+    def test_protected_reclassification_rejected(self):
+        combined = sync.load_scope(p.with_name("baseline.json"), p.with_name("scope-addendum-v1.json"))
+        change = json.loads(p.with_name("scope-reclassification-m8.json").read_text())
+        change["changes"][0]["issue"] = 927
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "correction.json"
+            path.write_text(json.dumps(change))
+            with self.assertRaises(ValueError):
+                sync.apply_reclassification(combined, path)
+
+
 if __name__ == "__main__":
     unittest.main()

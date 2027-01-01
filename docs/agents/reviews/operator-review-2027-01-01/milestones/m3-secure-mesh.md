@@ -90,3 +90,8 @@ Initial baseline count above is unchanged; +6 approved execution records, target
 | [#1130](https://github.com/Thaliph/mock-server/issues/1130) | mesh(wasm): implement and qualify one opt-in bounded non-security extension hook | `claude` | #1129 |
 
 Complete the new bounded ACs and actual gate evidence on the reviewed candidate, without bypassing the existing next-RC P0 freeze or release authority. For JWT/Wasm in M3 use the separate spec/implementation/evidence ordering and security boundaries in the addendum. Ambient, multicluster and serverless are out of V1.
+
+
+## Approved M8 reclassification — V1 Guard v0
+
+[Scope correction](M8_SCOPE_CORRECTION.md): existing [#581](https://github.com/Thaliph/mock-server/issues/581) is now M3, priority P1, preferred `owner:claude`, execution work; no duplicate ticket. M3 current target count is 22 records (19 execution). Deterministic bounded normalized detection is the foundation, optional sampled classifier detect-only and gated on independent accuracy/resource/privacy evidence; no generic AI firewall or future agent protocol support claimed. Historical #579/#580 spike is context, not production proof. Guard cannot bypass mTLS/JWT/authorization/strict mock. Exact rule grammar, default-off/detect behavior, held-out corpus, false-positive/negative counts, resource budget and rollback must be refined; no adaptive inline blocking without reviewed explicit scope/failure policy. Coordinate #1123/#1124, #1089 and #1117; existing active mTLS/CRD claims untouched.

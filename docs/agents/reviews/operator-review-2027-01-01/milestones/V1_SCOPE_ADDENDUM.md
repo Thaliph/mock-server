@@ -1,5 +1,7 @@
 # V1 target extension — production sidecar mesh (approved 2027-01-01)
 
+> **Later correction:** [M8 scope correction](M8_SCOPE_CORRECTION.md) promotes the existing #581 to V1/M3 and excludes historical #763 from all milestones. Current total remains 77, with 68 execution tasks. This approved 13-issue addendum and its original counts below are retained as history; M8 is now empty of issues.
+
 ## Change control
 
 The maintainer approved the production gaps and bounded JWT/Wasm tracks. The original [64-record baseline](baseline.json) is immutable. This [machine-readable addendum](scope-addendum-v1.json) adds **13 execution tasks (#1118–1130)**. Combined target inventory: **77 issues at this snapshot; 67 execution tasks, 7 rollups, 1 maintainer release decision, 2 historical/deferred**. Keep changes separate from actual defect intake. No claims/PRs of active work transferred. Owners remain preferred, not live claims; exact architect paths/tests pending in new tasks before ready. This is a roadmap decision, not a normative SPEC or an authorization to merge, release or deploy.
