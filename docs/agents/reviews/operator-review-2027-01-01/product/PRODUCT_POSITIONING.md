@@ -68,7 +68,7 @@ The same logical dependency, policy intent and mock asset can be mapped to suppo
 
 A simple, transparent ROI worksheet: gross monthly capacity value = (manual engineering hours avoided × loaded hourly cost) + verified avoided infrastructure and external testing costs. Net = gross minus incremental data/control-plane resource cost, operations, storage, training and maintenance. One-time adoption effort is separate; payback = one-time cost / positive recurring net benefit. Do not count elapsed waiting as engineer-hours without evidence, double-count saved time as cash, or treat speculative avoided incidents as booked savings.
 
-**Illustration only, not a Mimic benchmark or a pricing proposal:** four teams each save three active hours on two comparable test preparations per month => 24 hours/month. At an illustrative €60 loaded/hour this is €1,440/month gross capacity value. If operating/adoption effort offsets all 24 hours, there is no labour saving. Use actual pilot inputs. The measured lab performance targets are not savings claims, and architectural fleet scale is unqualified.
+**Current phase: no financial result or estimate.** There is no customer production baseline. Measure usability, active setup effort, reproducibility, test coverage, latency, throughput, resource use and operational friction on controlled lab scenarios. Collect actual commercial inputs only when a real pilot is available. The worksheet above is a future measurement method, not a pricing or savings claim. Lab performance targets are not savings claims, and architectural fleet scale is unqualified.
 
 ## Strategy and market entry
 

@@ -43,7 +43,7 @@ Populate once the exact candidate has been exercised; do not infer pass from mer
 | Policy convergence | P99 <10s normal, zero forbidden strict transitions | Not measured |
 | Recovery/rollback | actual measured failure and restore; no numerical RTO yet | Not measured |
 | Cross-runtime | actual supported environment combinations and logical fixture mapping | Not measured |
-| Product value | repeated paired pilot, actual effort/cost; no projected benefits as proof | Not measured |
+| Product value | lab usage, repeatability and setup effort; future pilot for actual cost, no monetary claim today | Lab results not measured; financial baseline not available |
 
 **WARNING:** 3,000–4,000 meshed pods and 5,000 RPS is an unqualified architecture goal. Not a demo or lab pass criterion. Report actual lab cap and explicit gaps. [Qualification](../milestones/QUALIFICATION_TARGETS.md), [support matrix issue #1125](https://github.com/Thaliph/mock-server/issues/1125), [release issue #874](https://github.com/Thaliph/mock-server/issues/874), [persona trials](../milestones/PERSONA_TRIALS.md).
 

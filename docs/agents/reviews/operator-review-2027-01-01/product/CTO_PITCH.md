@@ -69,7 +69,7 @@ The planned operator console makes ingress/egress, service relationships, route 
 | Keep live traffic fast | Added P99 latency, useful throughput, sidecar resource usage |
 | Release with evidence | Candidate qualification, rollback and supported environments |
 
-Illustrative economics only: 24 engineering hours avoided/month × €60/hour = €1,440/month gross capacity value before costs. Validate with pilot data, not marketing estimates. [ROI method and audience map](PRODUCT_POSITIONING.md).
+No financial claim at this stage: we do not have a production baseline. Demonstrate ease of use, setup effort, reproducibility and measured lab performance. Validate monetary value only with a real pilot. [Future ROI method and audience map](PRODUCT_POSITIONING.md).
 
 **Qualification goals, not results:** +10 ms or less added E2E P99 at nominal load; 52 mCPU / 64 MiB per sidecar nominal; 100 useful RPS for one hour, target 100 meshed pods if lab permits. Architectural 3–4k pods / 5k RPS is explicitly unqualified.
 
