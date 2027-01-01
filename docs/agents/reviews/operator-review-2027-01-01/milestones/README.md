@@ -8,6 +8,8 @@ Baseline frozen 2027-01-01 at commit [47f276ef](https://github.com/Thaliph/mock-
 
 > **Qualification boundary:** [current measurement targets](QUALIFICATION_TARGETS.md): 100 useful RPS nominal, aim 100 meshed pods within safe lab resources. **3,000–4,000 pods / 5,000 RPS is an unqualified design aspiration, NOT a lab acceptance gate.** [Persona trials](PERSONA_TRIALS.md) exercise existing tasks independently.
 
+> **Product and adoption:** [Positioning and customer map](../product/PRODUCT_POSITIONING.md) · [CTO pitch](../product/CTO_PITCH.md) · [Demo and proof checklist](../product/CTO_DEMO.md). These are product and presentation work, not new execution tickets or a release authorization.
+
 ## Work map, not dates
 
 ```mermaid

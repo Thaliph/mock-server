@@ -14,7 +14,7 @@ With mimic, an SRE can do these four things:
 1. See the APIs that each workload exposes (HTTP and gRPC).
 2. See the external services that each workload calls, and how it calls them.
 3. Mock those external services, from the recorded calls, for tests and load tests.
-4. Do these things in production, with no change to the application and no impact on its traffic.
+4. Enable those capabilities on qualified supported paths, without application-code changes and with measured, bounded live-path overhead. Critical production use requires actual release qualification.
 
 The application code does not change. A sidecar observes the traffic, and the controller merges what
 the sidecars see.
@@ -51,6 +51,14 @@ scope.
   explicit, narrow policy. Today, opaque TCP still goes to the real destination, and the spec's
   fallback answer differs from this rule: the gap analysis (#598) lists both.
 - A controller outage or a sidecar restart must never change a workload from mock to live.
+
+## Product value and adoption (maintainer direction, January 2027)
+
+Mimic should be a controllable network foundation on which applications can run: incoming and outgoing API discovery, reusable network-native mocks, explicit traffic policies and interoperable telemetry. The platform supplies the mechanism; developer and QA teams supply the scenarios and test intent. The same logical assets and policy model should travel across supported Linux Compose, VM and Kubernetes workflows, with explicit mappings and measured platform coverage, not an identical network or hybrid federation promise.
+
+The first adoption goal is a repeatable isolated dependency test, with demonstrably lower coordination effort and no unauthorized real calls in the protected scope. Future agent-to-agent and tool testing belongs to M8 research. Existing test runners remain user-supplied; native scenario imports and orchestration are exploration, not V1 delivery requirements.
+
+See the [product narrative, customer roles and ROI hypotheses](agents/reviews/operator-review-2027-01-01/product/PRODUCT_POSITIONING.md), [CTO presentation](agents/reviews/operator-review-2027-01-01/product/CTO_PITCH.md) and [demo evidence checklist](agents/reviews/operator-review-2027-01-01/product/CTO_DEMO.md). Illustrative savings and concept art are not measured results; use actual pilot evidence before business claims.
 
 ## What is delivered
 
