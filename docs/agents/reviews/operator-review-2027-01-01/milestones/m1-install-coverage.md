@@ -76,3 +76,9 @@ Initial baseline count above is unchanged; +1 approved execution records, target
 | [#1118](https://github.com/Thaliph/mock-server/issues/1118) | security(install): define opt-in protected enrollment and continuous containment | `claude` | See issue / original gate |
 
 Complete the new bounded ACs and actual gate evidence on the reviewed candidate, without bypassing the existing next-RC P0 freeze or release authority. For JWT/Wasm in M3 use the separate spec/implementation/evidence ordering and security boundaries in the addendum. Ambient, multicluster and serverless are out of V1.
+
+## Qualification inputs — 2027-01-01
+
+Strict scope requires zero unexpected real upstream receipts, with independent containment and positive control. External destination declaration/allowlisting (ServiceEntry-like intent, no required Istio CRD) and approved passthrough must be explicit; unknown destination and stale/removed policy/coverage do not authorize live fallback. Normal config convergence P99 <10s does not relax security isolation.
+
+[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v1.json).

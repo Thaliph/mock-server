@@ -73,3 +73,9 @@ Initial baseline count above is unchanged; +2 approved execution records, target
 | [#1125](https://github.com/Thaliph/mock-server/issues/1125) | qualification(platform): versioned supported runtime and compatibility matrix | `codex` | See issue / original gate |
 
 Complete the new bounded ACs and actual gate evidence on the reviewed candidate, without bypassing the existing next-RC P0 freeze or release authority. For JWT/Wasm in M3 use the separate spec/implementation/evidence ordering and security boundaries in the addendum. Ambient, multicluster and serverless are out of V1.
+
+## Qualification inputs — 2027-01-01
+
+Valkey is not the source of mesh endpoint selection (Kubernetes watched views); cache/sample loss acceptable by default, pinned assets only explicitly retained/exported. Verify optional persistent/HA restoration, TLS authorities distinct and safe rollback. Measure actual RTO/loss, no numeric failover SLA set yet; maintain live-path security and no hidden mock→live switch. Distinguish supported actual platform tests from simulated/unverified.
+
+[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v1.json).

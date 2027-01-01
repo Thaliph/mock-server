@@ -33,7 +33,7 @@ flowchart TD
 
 ## Evidence first
 
-The outcome is not "PR open" or "CI green." Use actual, versioned candidate, artifacts (controller/init/sidecar/gateway as applicable), observed test count and runtime, expected/actual measured values, negative controls and sanitized evidence link. Quantitative limits are finalized by the maintainer; [qualification matrix](QUALIFICATION_MATRIX.md) records definitions and pending answers, not invented measurements or performance guarantees. Baseline 77 records / 68 execution work items; only validated release criteria and reviewer checks advance the release. When new work appears, record approved scope change separately instead of moving the denominator.
+The outcome is not "PR open" or "CI green." Use actual, versioned candidate, artifacts (controller/init/sidecar/gateway as applicable), observed test count and runtime, expected/actual measured values, negative controls and sanitized evidence link. Use the [approved initial quantitative targets](QUALIFICATION_TARGETS.md) and [qualification matrix](QUALIFICATION_MATRIX.md). Some thresholds remain pending (measured failover RTO, supported matrix and actual lab envelope); do not invent performance or production guarantees. Baseline 77 records / 68 execution work items; only validated release criteria and reviewer checks advance the release. When new work appears, record approved scope change separately instead of moving the denominator.
 
 ## Quick copyable orchestration prompt
 

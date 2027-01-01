@@ -11,6 +11,8 @@ This record explains why each tracked issue is in the roadmap, the bounded alter
 5. **Current V1 target:** sidecars only; secure mesh, truthful operator console, tracing, controlled egress, reproducible upgrades, scale, strict safety, tenant privacy, support matrix, bounded JWT and Wasm; Guard v0 #581 was promoted to M3 (deterministic detection, sampled classifier conditional and detect-only). Ambient, multicluster, hybrid federation, serverless and A2A/MCP/session research stay in empty implementation M8. Status #763 is historical outside the delivery plan. Current 77 records / 68 execution tasks.
 6. **Agent-first handoff:** orchestrator picks eligible issue, calls architect for verification, asks only for unresolved product thresholds or capability choices. Exact allowlist/test commands are pending on some issues; never pretend they are validated. Documentation must serve cold-start agents and humans. See [Qualification matrix](QUALIFICATION_MATRIX.md) and [Agent start guide](AGENT_HANDOFF.md).
 
+7. **Initial qualification decisions, 2027-01-01:** [versioned target record](QUALIFICATION_TARGETS.md) supplies 10 ms added E2E P99, 50 ms diagnostic threshold, fleet design target vs limited measured lab, 52m/64Mi per sidecar under declared workload, P99 config convergence <10s, one-hour sustained reference, explicit external destinations and zero forbidden real receipts. Valkey reports/mock loss tolerated by default; exact retained assets/authority/recovery distinct; no hidden live fallback. This supersedes earlier pending quantities and longer-soak proposal. Actual thresholds requiring evidence and support outcomes remain pending.
+
 ## Per-issue context
 
 ### Issue 470

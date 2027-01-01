@@ -1,6 +1,6 @@
 # Mimic — release milestone map and owner routing
 
-> **Agent cold-start handoff:** [Agent guide](AGENT_HANDOFF.md) → [issue-by-issue decision trail](DECISION_TRAIL.md) → [qualification matrix and pending maintainer targets](QUALIFICATION_MATRIX.md). Orchestrator calls architect before claiming/executing; exact unresolved DoR is not ready. Existing active claims remain untouched.
+> **Agent cold-start handoff:** [Agent guide](AGENT_HANDOFF.md) → [issue-by-issue decision trail](DECISION_TRAIL.md) → [qualification matrix and initial maintainer targets](QUALIFICATION_MATRIX.md). Orchestrator calls architect before claiming/executing; exact unresolved DoR is not ready. Existing active claims remain untouched.
 
 > **Current approved V1:** [V1 scope addendum](V1_SCOPE_ADDENDUM.md) added 13 bounded tasks; [latest M8 correction](M8_SCOPE_CORRECTION.md) promotes #581 Guard v0 to M3 and removes historical #763 from all milestones. Current inventory **77 records / 68 execution tasks / 7 rollups / 1 release decision / 1 historical status outside**. M8 has **0 tasks**; ambient, multicluster, hybrid VM/Compose federation, serverless and agent-to-agent research remain future. No release authorization.
 
@@ -71,3 +71,6 @@ python3 -I sync_native_milestones.py --apply
 The `--create-only --apply` variant provisions just the objects and prints their IDs for connector-based membership assignment. The normal `--apply` creates only missing objects, then assigns eligible **open** issues from the frozen manifest plus approved [V1 scope addendum](scope-addendum-v1.json) and [M8 reclassification](scope-reclassification-m8.json). M8 receives no issues; #763 remains outside and #581 routes to M3. It keeps existing labels, issue content, status, claims, branches and release rules intact. It skips all 15 frozen active claims, any new live claim, direct open PR, closed issue, conflicting label or unrelated existing milestone. GitHub allows one native milestone per issue: a free issue currently in First stable release (#5) migrates to its assigned native thematic milestone, so #5 is not a roll-up of the thematic milestones afterwards. The legacy object and all closed historical memberships remain intact. #874, the baseline and reviewed evidence remain the release gate rather than a misleading native progress percentage. Protected work can be assigned later after its claim safely ends.
 
 Offline guard tests: **21 passed** (frozen manifest, 13-issue addendum, two-record M8 correction, negatives for invalid scope, protected claims and M8 exclusion). Actual API dry-run/create not executed in the unauthenticated cloud environment. Verify the resulting milestone IDs and counts after execution.
+
+
+**Initial qualification targets:** [dated target contract](QUALIFICATION_TARGETS.md) and [machine-readable values](qualification-targets-v1.json). These supersede the pending questionnaire and longer soak suggestion; actual test and RTO evidence remain pending.

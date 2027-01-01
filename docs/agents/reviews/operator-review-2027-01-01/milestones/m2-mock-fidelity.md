@@ -71,3 +71,9 @@ Initial baseline count above is unchanged; +1 approved execution records, target
 | [#1124](https://github.com/Thaliph/mock-server/issues/1124) | security(data): tenant-scoped capture quotas, retention and storage isolation | `claude` | See issue / original gate |
 
 Complete the new bounded ACs and actual gate evidence on the reviewed candidate, without bypassing the existing next-RC P0 freeze or release authority. For JWT/Wasm in M3 use the separate spec/implementation/evidence ordering and security boundaries in the addendum. Ambient, multicluster and serverless are out of V1.
+
+## Qualification inputs — 2027-01-01
+
+Data policy: ephemeral discovery/report/mock records reconstructible and loss tolerated; no automatic recovery of deleted pinned digest from traffic. Explicitly retained/exported redacted assets can be restored. In strict mock, missing data or Valkey reset results in visible fail-closed miss, never live fallback. Tenant isolation/retention and independent receiver evidence still required.
+
+[Approved initial targets and pending limits](QUALIFICATION_TARGETS.md) · [machine-readable target](qualification-targets-v1.json).

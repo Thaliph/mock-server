@@ -47,7 +47,7 @@ The maintainer approved the production gaps and bounded JWT/Wasm tracks. The ori
 - #1089/#844: data-plane capacity and cross-vendor benchmark stay distinct; #1119 adds control-plane scale/fairness and reconnect storm evidence.
 - #1098/#1108/#1109/#1076/#1077/#1090: visual/operational views consume truthful existing data; #1121 secures console and #1123 supplies stable metric semantics. Active #1007/#1079 remain protected.
 - #1087/#1088/#1113: privacy, store and asset evidence remain; #1124 adds multi-tenant fairness/storage governance, #1125 documents supported-platform matrix with evidence from #1080/#1084/#1085/#1086.
-- #1117: qualification runner includes repeated 24–72-hour synthetic soak when the environment, thresholds, time budget and stop conditions are approved; record blocked/not-run if unavailable; no actual customer load or unbounded expenditure.
+- #1117: qualification runner includes a repeatable one-hour sustained synthetic soak baseline (later approved target) when the environment, time budget and stop conditions are approved; record blocked/not-run if unavailable; no actual customer load or unbounded expenditure.
 
 ## Target delivery sequence (no dates)
 
@@ -113,3 +113,6 @@ flowchart LR
 Use [EVIDENCE.md](EVIDENCE.md), #1091 existing register, and #1117 recurring regression gate. Predeclare quantitative criteria before actual performance, upgrade, soaks and qualification runs. Control-plane scale is separate from application traffic: watchers, API/TokenReview, Valkey/cache fairness, config convergence and actual sidecar/mTLS version identities as applicable. A representative target is thousands of proxies; actual exercised scale and limitations are mandatory. Never extrapolate a benchmark beyond the measured configuration. Secure UI proof includes cross-namespace refusal and auth expiration, Gateway API proof includes official supported profile results, metrics proof includes true window data and bounded labels, storage proof includes multi-tenant fairness and purge/backup limits, and platform proof identifies supported vs not tested and explicitly unsupported. Repeated evidence remains durable and sanitized. No secret, raw traffic or live customer target.
 
 The original #874 release decision remains the next candidate gate, not authority to claim stable expanded V1 or tag. No new issue becomes an implementation claim merely from this roadmap.
+
+
+[Initial qualification targets](QUALIFICATION_TARGETS.md) define numeric objectives and lab/design separation, external destination control and Valkey recovery boundary; they do not represent measured performance.
