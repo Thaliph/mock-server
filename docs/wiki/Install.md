@@ -203,15 +203,21 @@ helm install mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.
 
 ### Production install
 
-*Ops.* `values-production.yaml` is the reviewed overlay for a shared cluster. It ships with the chart, so it
-matches the release you install: download it with the chart, edit the placeholders, then install with it:
+*Ops.* Use the production values from the same chart version as the release.
+For an existing single Valkey instance, first read
+[Upgrade from single Valkey to Valkey HA](Operations#upgrade-from-single-valkey-to-valkey-ha).
+The overlay enables HA. Kubernetes cannot change the service name of an existing StatefulSet in place.
+
+Before a new install, get the overlay and replace each placeholder in the table below.
 
 ```bash
-helm pull oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 --untar   # leaves mimic/values-production.yaml
-# edit mimic/values-production.yaml: the PLACEHOLDER entries below
-helm install mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system --create-namespace \
-  -f mimic/values-production.yaml
+helm pull oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 --untar
 ```
+
+Ask the cluster operator for the source ranges of all API servers as the controller sees them.
+Check these ranges against the network flow logs or the network configuration of the provider.
+In `mimic/values-production.yaml`, replace `192.0.2.0/24` in `networkPolicy.webhookFrom` with only these ranges.
+Do not open port 8443 to all sources. Stop if you cannot verify the ranges.
 
 Before the install, create the PriorityClass that the overlay names (the chart does not create it):
 
@@ -236,7 +242,7 @@ What the overlay sets, and why:
 | `controller.resources`, `valkey.resources`, `valkey.metrics.resources`, `inject.sidecarResources` | requests and limits, CPU limits as ceilings | Every container has requests and a memory limit (the chart's `valkey-acl` init container included). Valkey's memory request equals its `maxmemory` (75 % of the limit). |
 | `valkey.persistence.size` | `8Gi` | AOF rewrites need about twice the data. Immutable after install (see the [upgrade note](#known-issue-upgrading-a-chart-installed-from-an-earlier-main-build-293)): keep the size of an existing release. |
 | `valkey.persistence.storageClass` | PLACEHOLDER, empty | Empty uses the cluster default. Set it to a StorageClass whose reclaim policy keeps the data when a claim is deleted. |
-| `networkPolicy.webhookFrom` | PLACEHOLDER: one `ipBlock` | The source range of the API server's webhook calls (the control-plane nodes on most self-managed clusters; ask your provider on a managed one). The overlay carries a documentation range that admits no real source, so an unedited copy refuses pod creation in injected namespaces instead of admitting any source. The sidecar API port stays open to any source, because injected pods can be in any namespace (`networkPolicy.sidecarApiFrom` narrows it). |
+| `networkPolicy.webhookFrom` | PLACEHOLDER, one `ipBlock` | The example range can block webhook calls from the API server. The API server can then admit pods without a sidecar. Use `networkPolicy.sidecarApiFrom` to limit the separate sidecar API, which accepts all sources by default. |
 | `valkey.metrics.enabled` | `true` | The Valkey exporter (`redis_up`, memory, clients), read as `mimic-exporter`. Enabling it on an existing release restarts Valkey once. |
 | `metrics.serviceMonitor.enabled`, `metrics.podMonitor.enabled` | `true` (default chart value: `auto`) | The controller, the sidecars, the load generators and Valkey are scraped by your Prometheus Operator. The overlay forces `true`, so the CRDs `ServiceMonitor` and `PodMonitor` must exist (or set both to `false` / `auto`). |
 | `monitoring.prometheus.enabled`, `monitoring.grafana.enabled`, `monitoring.dashboards.enabled` | `false` (default chart value: `true` for Prometheus and Grafana) | The bundled Prometheus and Grafana are enabled by default for demo and dev clusters. A production cluster disables both and uses its own stack. |
@@ -248,6 +254,89 @@ requirements above); the release namespace stays at Pod Security `restricted`.
 
 The load generator `mimic-load` has no chart value for its requests and limits: they come from the default of the
 controller (`MIMIC_LOAD_RESOURCES`).
+
+Install the chart with the edited values.
+
+```bash
+helm install mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system --create-namespace \
+  -f mimic/values-production.yaml
+```
+
+#### Check injection before each campaign
+
+**A successful install does not prove that pods have a proxy.** Check which of these cases applies.
+
+- If the webhook injects a selected pod and admission succeeds, the pod has an injection annotation and a native sidecar.
+- Pod Security can independently reject the pod after injection. At `baseline` or `restricted`, the capabilities
+  `NET_ADMIN` and `NET_RAW` of `mimic-init` cause a `FailedCreate` event on the ReplicaSet.
+- All three webhooks use `failurePolicy: Ignore` and `timeoutSeconds: 2`. If a call fails or takes more than two seconds,
+  the API server can admit the pod without a proxy. Its calls can reach real services even in `mock`.
+
+Before each campaign, compare the current source ranges of all API servers with `networkPolicy.webhookFrom`.
+Use the provider configuration or flow logs. Check the live rule for TCP port 8443 in the selected cluster.
+
+```bash
+kubectl -n mimic-system get networkpolicy mimic-controller -o yaml
+```
+
+**Stop promotion** if you cannot verify the ranges or if the rule differs from the approved ranges.
+Stop if any command fails, the annotation is empty or the native sidecar is missing.
+Use an empty, dedicated sandbox namespace named `mimic-canary` that permits the two capabilities.
+Check your cluster context first. Never relax the policy of a shared namespace.
+This test uses Bash, `jq` and a new Deployment with one idle container. Only its pod requests injection.
+
+```bash
+(
+  set -euo pipefail
+  kubectl -n mimic-canary create -f - <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: injection-check
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: injection-check}
+  template:
+    metadata:
+      labels:
+        app: injection-check
+        mimic.platform.io/inject: enabled
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: idle
+          image: busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6
+          command: ["sleep", "3600"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+YAML
+  kubectl -n mimic-canary rollout status deployment/injection-check --timeout=120s
+  kubectl -n mimic-canary get pods -l app=injection-check -o json | jq -e '
+    (.items | length) == 1 and
+    (.items[0] |
+      (.metadata.deletionTimestamp == null) and
+      ((.metadata.annotations["mimic.platform.io/injected"] // "") | length > 0) and
+      any(.spec.initContainers[]?; .name == "mimic-sidecar" and .restartPolicy == "Always"))'
+)
+```
+
+Expect `true`. This checks injection for one pod. Test CNI enforcement and coverage of the target pods separately.
+After the check, remove only the test Deployment you created.
+
+```bash
+kubectl -n mimic-canary delete deployment/injection-check
+```
+
+If the check fails, see [Pods without a sidecar](Operations#pods-without-a-sidecar).
+Check the source ranges again and [restore injection](Operations#restore-injection).
+Keep the replica count from your overlay when you follow the recovery procedure.
+Repeat the check with a new canary. The webhook runs only when Kubernetes creates a pod.
+After the check succeeds, replace the affected pods with a rollout restart and verify each replacement before promotion.
 
 ### Autoscaling (optional)
 
