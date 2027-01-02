@@ -292,6 +292,8 @@ impl Reconciler {
             timeout_ms: test.spec.timeout_ms,
             max_refusal_percent: test.spec.max_refusal_percent,
             max_error_percent: test.spec.max_error_percent,
+            max_approximate_percent: test.spec.max_approximate_percent,
+            max_fallback_percent: test.spec.max_fallback_percent,
             max_consecutive_refusals: test.spec.max_consecutive_refusals,
         };
         if let Err(invalid) = validate(&params, &cfg.limits) {
@@ -985,6 +987,52 @@ impl Reconciler {
             && let Some(breach) = thresholds.check(&summary.total)
         {
             ("Failed", "ThresholdExceeded", breach.message())
+        } else if phase == "Succeeded"
+            && reason == "Completed"
+            && (test.spec.max_approximate_percent.is_some()
+                || test.spec.max_fallback_percent.is_some())
+        {
+            let pods = self
+                .store
+                .match_breakdown(ns, dep)
+                .await
+                .unwrap_or_default();
+            let (merged, _truncated) = mimic_core::mock::merge_pod_breakdowns(pods);
+            let match_thresholds = mimic_core::mock::MatchThresholds {
+                max_approximate_permille: test
+                    .spec
+                    .max_approximate_percent
+                    .and_then(|p| u16::try_from(p).ok())
+                    .map(|p| p.saturating_mul(10)),
+                max_fallback_permille: test
+                    .spec
+                    .max_fallback_percent
+                    .and_then(|p| u16::try_from(p).ok())
+                    .map(|p| p.saturating_mul(10)),
+                max_miss_permille: None,
+            };
+            match mimic_core::mock::evaluate_match_breakdown(merged, match_thresholds) {
+                Ok(report) if !report.passed => {
+                    let first = report.violations.first();
+                    let msg = match first {
+                        Some(v) if v.metric == "approximate" => format!(
+                            "spec.thresholds.maxApproximatePercent exceeded: {} permille > {} permille",
+                            v.observed_permille, v.limit_permille
+                        ),
+                        Some(v) if v.metric == "fallback" => format!(
+                            "spec.thresholds.maxFallbackPercent exceeded: {} permille > {} permille",
+                            v.observed_permille, v.limit_permille
+                        ),
+                        Some(v) => format!(
+                            "match breakdown threshold {} exceeded: {} permille > {} permille",
+                            v.metric, v.observed_permille, v.limit_permille
+                        ),
+                        None => "match breakdown threshold exceeded".to_string(),
+                    };
+                    ("Failed", "ThresholdExceeded", msg)
+                }
+                _ => (phase, reason, message.to_string()),
+            }
         } else {
             (phase, reason, message.to_string())
         };

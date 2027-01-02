@@ -9,12 +9,13 @@ use std::io::Write;
 use std::process::{Command, ExitCode, Output, Stdio};
 
 use mimic_core::redirect::{
-    Family, HostRedirectConfig, RedirectConfig, host_rules, netns_rules, rules,
+    Family, HostRedirectConfig, RedirectConfig, evaluate_netns_preflight, host_rules, netns_rules,
+    parse_cap_eff_net_admin, rules,
 };
 use mimic_runtime::config::{ConfigError, Env};
 use nix::sys::signal::{SigSet, Signal};
 use rustix::thread::{
-    CapabilitySet, CapabilitySets, clear_ambient_capability_set, set_capabilities,
+    CapabilitySet, CapabilitySets, capabilities, clear_ambient_capability_set, set_capabilities,
 };
 
 const BINARY: &str = "mimic-init";
@@ -32,6 +33,7 @@ enum Mode {
         redirect: RedirectConfig,
         hold: bool,
     },
+    NetnsCheck(RedirectConfig),
 }
 
 struct Config {
@@ -70,14 +72,14 @@ fn parse_target_action(env: &Env) -> Result<(&str, &str), ConfigError> {
     }
     let action = env.optional("MIMIC_REDIRECT_ACTION").unwrap_or("install");
     match (target, action) {
-        (_, "install") | ("host", "remove") | ("netns", "hold") => Ok((target, action)),
-        (_, "remove" | "hold") => Err(rejected(
+        (_, "install") | ("host", "remove") | ("netns", "hold" | "check") => Ok((target, action)),
+        (_, "remove" | "hold" | "check") => Err(rejected(
             "MIMIC_REDIRECT_ACTION",
             "action not allowed with this target",
         )),
         _ => Err(rejected(
             "MIMIC_REDIRECT_ACTION",
-            "expected install, remove or hold",
+            "expected install, remove, hold or check",
         )),
     }
 }
@@ -202,6 +204,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
                 app_uids,
             })
         }
+        ("netns", "check") => Mode::NetnsCheck(parse_netns(env)?),
         ("netns", action) => Mode::Netns {
             redirect: parse_netns(env)?,
             hold: action == "hold",
@@ -362,6 +365,86 @@ fn netns(log: &str, redirect: &RedirectConfig, hold: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn has_net_admin() -> Option<bool> {
+    if let Ok(caps) = capabilities(None) {
+        return Some(caps.effective.contains(CapabilitySet::NET_ADMIN));
+    }
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| parse_cap_eff_net_admin(&s))
+}
+
+fn run_nft_check(input: &str) -> (bool, bool, String) {
+    let mut child = match Command::new("nft")
+        .args(["-c", "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => return (false, false, format!("cannot run nft: {}", e.kind())),
+    };
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| String::from("nft: no stdin"))
+        .and_then(|mut stdin| {
+            stdin
+                .write_all(input.as_bytes())
+                .map_err(|e| format!("nft: cannot write rules: {}", e.kind()))
+        });
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(e) => return (true, false, format!("nft: wait failed: {}", e.kind())),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let detail = if stderr.trim().is_empty() {
+            format!("nft failed: {}", output.status)
+        } else {
+            stderr
+        };
+        return (true, false, detail);
+    }
+    if let Err(e) = written {
+        return (true, false, e);
+    }
+    (true, true, String::new())
+}
+
+/// Runs a read-only `nft -c -f -` preflight check for compose mode (spec §7.12, `DCP-27`).
+fn netns_check(log: &str, redirect: &RedirectConfig) -> ExitCode {
+    let _log = mimic_runtime::logging::init(log);
+    let cap_net_admin = has_net_admin();
+    let (nft_found, nft_ok, stderr) = run_nft_check(&netns_rules(redirect));
+    let report = evaluate_netns_preflight(cap_net_admin, nft_found, nft_ok, &stderr);
+    if report.ok {
+        tracing::info!(
+            target: "netns",
+            check = "preflight",
+            nft_mode = "check",
+            cap_net_admin = ?report.cap_net_admin,
+            "preflight passed"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let cause = report
+        .cause
+        .unwrap_or(mimic_core::redirect::PreflightCause::NftCheckFailed);
+    let detail = report.detail.unwrap_or_default();
+    tracing::error!(
+        target: "netns",
+        check = "preflight",
+        cause = cause.as_str(),
+        hint = cause.hint(),
+        cap_net_admin = ?report.cap_net_admin,
+        error = %detail,
+        "preflight failed"
+    );
+    ExitCode::FAILURE
+}
+
 fn join<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
     let items: Vec<String> = items.into_iter().map(|i| i.to_string()).collect();
     items.join(",")
@@ -377,6 +460,7 @@ fn main() -> ExitCode {
     };
     match config.mode {
         Mode::Netns { redirect, hold } => netns(&config.log, &redirect, hold),
+        Mode::NetnsCheck(redirect) => netns_check(&config.log, &redirect),
         Mode::HostInstall(host) => {
             let _log = mimic_runtime::logging::init(&config.log);
             if let Err(e) = run_nft_install(&host_rules(&host)) {

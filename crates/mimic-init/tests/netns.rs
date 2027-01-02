@@ -218,3 +218,234 @@ fn dcp_02_invalid_variables_exit_2_before_nft_and_name_the_variable() {
         assert!(!dir.path().join("nft.args").exists(), "{case}");
     }
 }
+
+#[test]
+fn dcp_27_check_runs_nft_in_check_mode_and_exits_0_without_holding() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_nft(dir.path(), "", 0);
+    let path = path_env(dir.path());
+    let (status, stdout, stderr) = run(BIN, &[], &netns(&path, "check"));
+    assert_eq!(status.code(), Some(0), "stdout={stdout} stderr={stderr}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("nft.args")).unwrap(),
+        "-c -f -\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("nft.stdin")).unwrap(),
+        netns_rules(&RedirectConfig {
+            inbound_port: 15006,
+            outbound_port: 15001,
+            proxy_uid: 2000,
+            exclude_inbound_ports: [8081, 9090].into(),
+        })
+    );
+    let entries = logs(&stdout);
+    assert_eq!(entries.len(), 1, "{stdout}");
+    assert_eq!(entries[0]["level"], "INFO");
+    assert_eq!(entries[0]["target"], "netns");
+    assert_eq!(entries[0]["check"], "preflight");
+    assert_eq!(entries[0]["nft_mode"], "check");
+    assert_eq!(entries[0]["message"], "preflight passed");
+}
+
+#[test]
+fn dcp_27_check_reports_missing_kernel_support_and_permissions_clearly() {
+    let cases = [
+        (
+            "kernel",
+            false,
+            "netlink: Error: No such file or directory",
+            "missing_nftables_kernel_support",
+        ),
+        (
+            "perm",
+            false,
+            "Error: Operation not permitted",
+            "missing_net_admin",
+        ),
+        ("missing_nft", true, "", "missing_nft_binary"),
+    ];
+    for (name, missing, stderr_text, expected_cause) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = if missing {
+            dir.path().display().to_string()
+        } else {
+            fake_nft(
+                dir.path(),
+                &format!("printf '%s\\n' '{stderr_text}' >&2"),
+                1,
+            );
+            path_env(dir.path())
+        };
+        let (status, stdout, _) = run(BIN, &[], &netns(&path, "check"));
+        assert_eq!(status.code(), Some(1), "{name}: {stdout}");
+        let entries = logs(&stdout);
+        assert_eq!(entries.len(), 1, "{name}: {stdout}");
+        assert_eq!(entries[0]["level"], "ERROR", "{name}: {stdout}");
+        assert_eq!(entries[0]["target"], "netns", "{name}: {stdout}");
+        assert_eq!(entries[0]["check"], "preflight", "{name}: {stdout}");
+        assert_eq!(
+            entries[0]["message"], "preflight failed",
+            "{name}: {stdout}"
+        );
+        assert_eq!(entries[0]["cause"], expected_cause, "{name}: {stdout}");
+        assert!(
+            entries[0]["hint"].as_str().is_some_and(|h| !h.is_empty()),
+            "{name}: missing hint"
+        );
+        assert!(
+            entries[0]["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{name}: missing error"
+        );
+    }
+}
+
+#[test]
+fn dcp_27_check_rejects_pod_and_host_targets_with_exit_2() {
+    for target in ["pod", "host"] {
+        let dir = tempfile::tempdir().unwrap();
+        fake_nft(dir.path(), "", 0);
+        let path = path_env(dir.path());
+        let mut env = vec![
+            ("PATH", path.as_str()),
+            ("MIMIC_REDIRECT_TARGET", target),
+            ("MIMIC_REDIRECT_ACTION", "check"),
+        ];
+        if target == "host" {
+            env.extend([("MIMIC_PROXY_UID", "1337"), ("MIMIC_APP_UIDS", "1000")]);
+        }
+        let (status, stdout, stderr) = run(BIN, &[], &env);
+        assert_eq!(status.code(), Some(2), "{target}: {stderr}");
+        assert!(
+            stderr.contains("configuration: MIMIC_REDIRECT_ACTION"),
+            "{target}: {stderr}"
+        );
+        assert!(stdout.is_empty(), "{target}: {stdout}");
+        assert!(!dir.path().join("nft.args").exists(), "{target}");
+    }
+}
+
+#[test]
+fn dcp_27_compose_preflight_script_validates_runtime_and_runs_readonly_check() {
+    use std::path::PathBuf;
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/docker-compose/preflight.sh");
+    let make_stub = |dir: &Path, os_type: &str, compose_ok: bool, run_code: i32, run_out: &str| {
+        let stub = dir.join("fake-docker");
+        let log = dir.join("docker.log");
+        let compose_block = if compose_ok {
+            "echo 2.30.0; exit 0"
+        } else {
+            "echo 'unknown shorthand flag' >&2; exit 1"
+        };
+        let body = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+case "$1" in
+  info) echo "{os_type}"; exit 0 ;;
+  compose) {compose_block} ;;
+  run)
+    printf '%s\n' '{run_out}'
+    exit {run_code}
+    ;;
+esac
+exit 1
+"#,
+            log = log.display(),
+            os_type = os_type,
+            compose_block = compose_block,
+            run_out = run_out.replace('\'', "'\\''"),
+            run_code = run_code,
+        );
+        fs::write(&stub, body).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        (stub, log)
+    };
+
+    // 1. Pass case.
+    let dir = tempfile::tempdir().unwrap();
+    let (stub, log) = make_stub(
+        dir.path(),
+        "linux",
+        true,
+        0,
+        r#"{"level":"INFO","message":"preflight passed"}"#,
+    );
+    let out = std::process::Command::new("bash")
+        .arg(&script)
+        .env("DOCKER_CMD", &stub)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = fs::read_to_string(&log).unwrap();
+    let run_line = calls
+        .lines()
+        .find(|l| l.starts_with("run "))
+        .expect("docker run called");
+    for required in [
+        "--rm",
+        "--read-only",
+        "--security-opt no-new-privileges:true",
+        "--cap-drop ALL",
+        "--cap-add NET_ADMIN",
+        "MIMIC_REDIRECT_TARGET=netns",
+        "MIMIC_REDIRECT_ACTION=check",
+    ] {
+        assert!(
+            run_line.contains(required),
+            "missing {required} in {run_line}"
+        );
+    }
+    assert!(!run_line.contains("--privileged"));
+    assert!(!run_line.contains("--network host"));
+
+    // 2. Non-Linux runtime exits 1 before docker run.
+    let dir2 = tempfile::tempdir().unwrap();
+    let (stub2, log2) = make_stub(dir2.path(), "darwin", true, 0, "");
+    let out2 = std::process::Command::new("bash")
+        .arg(&script)
+        .env("DOCKER_CMD", &stub2)
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(1));
+    assert!(!fs::read_to_string(&log2).unwrap().contains("\nrun "));
+
+    // 3. Missing docker compose exits 1 before docker run.
+    let dir3 = tempfile::tempdir().unwrap();
+    let (stub3, log3) = make_stub(dir3.path(), "linux", false, 0, "");
+    let out3 = std::process::Command::new("bash")
+        .arg(&script)
+        .env("DOCKER_CMD", &stub3)
+        .output()
+        .unwrap();
+    assert_eq!(out3.status.code(), Some(1));
+    assert!(!fs::read_to_string(&log3).unwrap().contains("\nrun "));
+
+    // 4. Failing mimic-init check exits 1 and surfaces diagnostic.
+    let dir4 = tempfile::tempdir().unwrap();
+    let (stub4, _) = make_stub(
+        dir4.path(),
+        "linux",
+        true,
+        1,
+        r#"{"level":"ERROR","message":"preflight failed","cause":"missing_nftables_kernel_support"}"#,
+    );
+    let out4 = std::process::Command::new("bash")
+        .arg(&script)
+        .env("DOCKER_CMD", &stub4)
+        .output()
+        .unwrap();
+    assert_eq!(out4.status.code(), Some(1));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out4.stdout),
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    assert!(combined.contains("missing_nftables_kernel_support"));
+}

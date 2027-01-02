@@ -120,7 +120,7 @@ pub(crate) struct TlsState {
 
 impl TlsState {
     pub(crate) fn new() -> TlsState {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(mimic_mesh_tls::ring_provider());
         let sessions = ServerSessionMemoryCache::new(SESSION_CACHE_CAPACITY);
         let mut no_cert = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -546,7 +546,7 @@ pub async fn run_mutant_handshake_check(
     if let Some(ca) = cert.cert.last() {
         roots.add(ca.clone()).map_err(|e| e.to_string())?;
     }
-    let mut client_provider = rustls::crypto::ring::default_provider();
+    let mut client_provider = mimic_mesh_tls::ring_provider();
     if hrr {
         client_provider.kx_groups = vec![
             hrr_trigger_kx_group(),

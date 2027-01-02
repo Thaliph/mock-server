@@ -242,7 +242,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [core, discovery, mesh-ha]
+        suite: [core, discovery, mock, mesh, resilience]
         k8s:
           - name: kubernetes-1.33
             node_image: kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4

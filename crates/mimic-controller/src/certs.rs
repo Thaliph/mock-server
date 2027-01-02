@@ -66,7 +66,8 @@ pub fn issue(
 ) -> Result<Stored, String> {
     let mut next = stored.clone();
     if decision == Decision::NewCa {
-        let key = KeyPair::generate().map_err(|e| format!("CA key: {e}"))?;
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| format!("CA key: {e}"))?;
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -84,7 +85,8 @@ pub fn issue(
         let ca_key = KeyPair::from_pem(&text(&next.ca_key)).map_err(|e| format!("CA key: {e}"))?;
         let issuer = Issuer::from_ca_cert_pem(&text(&next.ca_crt), ca_key)
             .map_err(|e| format!("CA certificate: {e}"))?;
-        let key = KeyPair::generate().map_err(|e| format!("serving key: {e}"))?;
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| format!("serving key: {e}"))?;
         let mut params = CertificateParams::new(vec![dns_name.to_string()])
             .map_err(|e| format!("serving certificate: {e}"))?;
         params

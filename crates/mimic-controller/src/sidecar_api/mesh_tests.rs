@@ -482,7 +482,7 @@ async fn msh_23_a_full_watch_budget_answers_503_and_pushes_and_certificates_are_
         200
     );
     // A certificate request goes through while the budget is full.
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let body = serde_json::to_vec(&json!({
         "deployment": "cart",
         "public_key": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key.subject_public_key_info()),
@@ -727,7 +727,7 @@ async fn msh_81_a_namespace_holds_at_most_its_share_of_the_budget() {
     let risk = hold_as(&s, "risk", "cart-7d9f8b6c4d-bbbbb", &risk_etag);
     held_now(&s, 3).await;
     // A push-side route is served meanwhile: a certificate request.
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let body = serde_json::to_vec(&json!({
         "deployment": "cart",
         "public_key": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key.subject_public_key_info()),

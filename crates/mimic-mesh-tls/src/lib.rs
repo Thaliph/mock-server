@@ -21,3 +21,14 @@ pub use reason::failure_reason;
 
 /// The ALPN protocol name of a mesh connection.
 pub const ALPN: &[u8] = b"mimic-mesh/1";
+
+/// Returns the `ring` crypto provider used across mimic TLS configs.
+///
+/// `rustls` 0.23.49 deprecated `ring::default_provider()` because `ring` does not provide
+/// post-quantum key exchange. mimic intentionally stays on `ring` to avoid `aws-lc-rs`'s
+/// C/assembly build surface.
+#[must_use]
+#[allow(deprecated)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}

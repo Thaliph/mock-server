@@ -63,7 +63,7 @@ pub fn client_config(
 ) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.add(ca_der).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(mimic_mesh_tls::ring_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .unwrap()

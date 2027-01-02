@@ -43,6 +43,7 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
             ),
         )
         .route(super::missing::ENDPOINT, post(super::missing::route))
+        .route(super::breakdown::ENDPOINT, post(super::breakdown::route))
         .route(
             super::egress::ENDPOINT,
             any(
