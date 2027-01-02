@@ -285,6 +285,60 @@ class E2eBaselineAndReportingTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2)
 
+    def test_875_shared_helpers_defined_before_sections(self):
+        lines = self.e2e_text.splitlines()
+        first_sec = next(i for i, l in enumerate(lines, 1) if re.match(r"^sec_[a-z0-9_]+\(\)\s*\{", l))
+        valkey_def = next(
+            (i for i, l in enumerate(lines, 1) if re.match(r"^valkey_dump\(\)\s*\{", l)),
+            None,
+        )
+        self.assertIsNotNone(valkey_def, "valkey_dump() not found in scripts/e2e.sh")
+        self.assertLess(valkey_def, first_sec, "valkey_dump() must be defined before the first sec_* function")
+
+        sec_starts = [
+            (i, m.group(1))
+            for i, l in enumerate(lines, 1)
+            if (m := re.match(r"^(sec_[a-z0-9_]+|run_suite)\(\)\s*\{", l))
+        ]
+        spans = {}
+        for idx, (start, name) in enumerate(sec_starts):
+            if not name.startswith("sec_"):
+                continue
+            end = sec_starts[idx + 1][0] - 1 if idx + 1 < len(sec_starts) else len(lines)
+            spans[name] = (start, end)
+
+        # Ignore words that happen to be sub-test/helper names used only in text or as non-command names.
+        ignore = {"probe", "sidecar_api"}
+        # Collect function definitions that live inside a sec_* block (after the first sec_*).
+        scoped_fns = []
+        for i, line in enumerate(lines, 1):
+            m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{", line)
+            if not m:
+                continue
+            name = m.group(1)
+            if name.startswith("sec_") or name in ignore:
+                continue
+            for sname, (s, e) in spans.items():
+                if s < i <= e:
+                    scoped_fns.append((name, sname, i))
+                    break
+
+        cross_calls = []
+        for fn, owner, def_line in scoped_fns:
+            for sname, (s, e) in spans.items():
+                if sname == owner:
+                    continue
+                for j in range(s, e + 1):
+                    code = lines[j - 1].split("#", 1)[0]
+                    # Match command-position calls (start of line, after ; && || ( | $()).
+                    if re.search(rf"(?:^|[;&|(\s]){re.escape(fn)}(?:$|[;&|)\s])", code):
+                        # Ignore bare words inside double/single-quoted log/fail strings.
+                        stripped = re.sub(r'"[^"]*"|\'[^\']*\'', '""', code)
+                        if re.search(rf"(?:^|[;&|(\s]){re.escape(fn)}(?:$|[;&|)\s])", stripped):
+                            cross_calls.append((fn, owner, def_line, sname, j))
+                            break
+        self.assertEqual(cross_calls, [], f"cross-section calls to section-scoped helpers: {cross_calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -626,6 +626,50 @@ rty_count() {
   echo "$total"
 }
 
+# valkey_dump: every value of the store as text, whatever the type of the key.
+valkey_dump() {
+  local key kind
+  for key in $(kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw --scan --pattern 'mimic:v1:*'); do
+    kind=$(kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw TYPE "$key")
+    case $kind in
+      string) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw GET "$key" ;;
+      hash) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw HGETALL "$key" ;;
+      *) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw DUMP "$key" ;;
+    esac
+  done
+}
+
+# mtl_59_identities: each application has its own identity, also when all the pods use the service account `default`.
+mtl_59_identities() {
+  local d p want mode
+  ns_fresh mtl-59 mimic.platform.io/inject=enabled
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $d}
+spec:
+  selector: {matchLabels: {app: $d}}
+  template:
+    metadata: {labels: {app: $d$([[ $d != pay-canary ]] || printf ', %s' "$MTL_36_KEY/application: pay")}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+YAML
+  done
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 rollout status "deployment/$d" --timeout=3m >/dev/null || fail "mtl_59: $d is not ready"
+    p=$(live_pods mtl-59 app=$d)
+    want="spiffe://cluster.local/ns/mtl-59/app/${d%-canary}"
+    tls_line mtl-59 "$p" ".message == \"mesh certificate loaded\" and .identity == \"$want\"" || fail "mtl_59: the pod of $d has no certificate of $want"
+    # The mode is off: no pod waits for its certificate.
+    mode=$(sidecar_get mtl-59 "$p" /readyz/mesh) && [[ $mode == ready ]] || fail "mtl_59: /readyz/mesh of $d answers: $mode"
+  done
+  [[ $(kubectl -n mtl-59 get serviceaccounts -o jsonpath='{.items[*].metadata.name}') == default ]] || fail "mtl_59: mimic changed the service accounts"
+  kubectl delete namespace mtl-59 --wait=false >/dev/null
+  echo "mtl_59: three Deployments with one service account have the identities of two applications"
+}
+
 e2e_bootstrap() {
 WORK=$(mktemp -d)
 bash scripts/e2e/test_lib.sh >/dev/null
@@ -1883,37 +1927,6 @@ echo "ha_08: meshed and plain pods called each other in both directions; $((SECO
 
 }
 
-# mtl_59_identities: each application has its own identity, also when all the pods use the service account `default`.
-mtl_59_identities() {
-  local d p want mode
-  ns_fresh mtl-59 mimic.platform.io/inject=enabled
-  for d in cart pay pay-canary; do
-    kubectl -n mtl-59 apply -f - >/dev/null <<YAML
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: $d}
-spec:
-  selector: {matchLabels: {app: $d}}
-  template:
-    metadata: {labels: {app: $d$([[ $d != pay-canary ]] || printf ', %s' "$MTL_36_KEY/application: pay")}}
-    spec:
-      terminationGracePeriodSeconds: 1
-      containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
-YAML
-  done
-  for d in cart pay pay-canary; do
-    kubectl -n mtl-59 rollout status "deployment/$d" --timeout=3m >/dev/null || fail "mtl_59: $d is not ready"
-    p=$(live_pods mtl-59 app=$d)
-    want="spiffe://cluster.local/ns/mtl-59/app/${d%-canary}"
-    tls_line mtl-59 "$p" ".message == \"mesh certificate loaded\" and .identity == \"$want\"" || fail "mtl_59: the pod of $d has no certificate of $want"
-    # The mode is off: no pod waits for its certificate.
-    mode=$(sidecar_get mtl-59 "$p" /readyz/mesh) && [[ $mode == ready ]] || fail "mtl_59: /readyz/mesh of $d answers: $mode"
-  done
-  [[ $(kubectl -n mtl-59 get serviceaccounts -o jsonpath='{.items[*].metadata.name}') == default ]] || fail "mtl_59: mimic changed the service accounts"
-  kubectl delete namespace mtl-59 --wait=false >/dev/null
-  echo "mtl_59: three Deployments with one service account have the identities of two applications"
-}
-
 sec_mesh_marks() {
 # --- Marks of the mesh (spec §7.13 "Marks", §12.55 MTL-36, MTL-59) -------------------------------------------------------
 # The policy admits mimic.platform.io/mesh-tls: "1" only alongside a valid application mark and mimic-sidecar. The functions of
@@ -2462,18 +2475,6 @@ wait_merged() {
     sleep 3
   done
   return 1
-}
-# valkey_dump: every value of the store as text, whatever the type of the key.
-valkey_dump() {
-  local key kind
-  for key in $(kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw --scan --pattern 'mimic:v1:*'); do
-    kind=$(kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw TYPE "$key")
-    case $kind in
-      string) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw GET "$key" ;;
-      hash) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw HGETALL "$key" ;;
-      *) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw DUMP "$key" ;;
-    esac
-  done
 }
 
 # The e2e apps (scripts/e2e/apps): B, the users API with two replicas behind the Service users, in an
