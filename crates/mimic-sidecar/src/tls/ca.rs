@@ -142,7 +142,8 @@ impl CaState {
 
     #[doc(hidden)]
     pub fn with_clock(metrics: CaMetrics, clock: ClockFn) -> Result<CaState, String> {
-        let leaf_key = KeyPair::generate().map_err(|e| e.to_string())?;
+        let leaf_key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
         let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
         let leaf_signer = any_ecdsa_type(&der).map_err(|e| e.to_string())?;
         Ok(CaState {
@@ -351,7 +352,7 @@ pub(crate) fn api_client(
     timeout: Duration,
 ) -> Result<reqwest::Client, String> {
     // Already installed by an earlier call: the existing provider is the same one.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = mimic_mesh_tls::ring_provider().install_default();
     let builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
@@ -368,7 +369,7 @@ pub(crate) fn api_client(
         if roots.is_empty() {
             return Err("controller CA has no PEM certificate".into());
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(mimic_mesh_tls::ring_provider());
         let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
             provider.clone(),
@@ -556,7 +557,8 @@ async fn request_intermediate(
     token_file: &std::path::Path,
     deployment: &str,
 ) -> Result<(KeyPair, Answer), Failure> {
-    let key = KeyPair::generate().map_err(|e| Failure::Error(e.to_string()))?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| Failure::Error(e.to_string()))?;
     // Read for every request: the operator/kubelet rotates the credential file.
     let token = tokio::fs::read_to_string(token_file)
         .await

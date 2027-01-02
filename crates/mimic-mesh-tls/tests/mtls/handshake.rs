@@ -228,9 +228,9 @@ fn mtl_20_a_leaf_below_another_leaf_or_ca_is_untrusted() {
         both_refuse("a chain", Reason::Untrusted, |authority, id| {
             let mut middle = ca();
             middle.is_ca = is_ca;
-            let middle_key = KeyPair::generate().unwrap();
+            let middle_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             let middle_cert = middle.signed_by(&middle_key, &authority.issuer).unwrap();
-            let key = KeyPair::generate().unwrap();
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             let cert = leaf(id)
                 .signed_by(&key, &Issuer::new(middle, middle_key))
                 .unwrap();
@@ -284,7 +284,10 @@ fn mtl_20_a_peer_that_does_not_hold_the_key_of_its_certificate_is_untrusted() {
         Reason::Untrusted,
         |authority, id| {
             let copied = authority.certify(&leaf(id));
-            certified(copied.cert, &KeyPair::generate().unwrap())
+            certified(
+                copied.cert,
+                &KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+            )
         },
     );
 }

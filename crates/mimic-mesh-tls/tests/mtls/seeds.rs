@@ -34,7 +34,7 @@ fn text(name: &str) -> String {
 #[ignore = "writes the seeds of the fuzz target"]
 fn mtl_21_write_the_seeds() {
     let authority = Authority::new();
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = leaf(CART).signed_by(&key, &authority.issuer).unwrap();
     fs::write(path("spiffe_id"), CART).unwrap();
     fs::write(path("leaf"), cert.der()).unwrap();

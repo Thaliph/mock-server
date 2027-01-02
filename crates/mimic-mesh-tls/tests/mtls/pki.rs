@@ -140,7 +140,7 @@ impl Authority {
 
     /// A certificate and its key for a peer that does not use the crate.
     pub fn certify(&self, params: &CertificateParams) -> CertifiedKey {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = params.signed_by(&key, &self.issuer).unwrap();
         certified(vec![cert.der().clone()], &key)
     }
