@@ -1,6 +1,7 @@
 //! `MIMIC_DISCOVERY_*` variables (spec §10.3). An invalid value is a configuration error
 //! (exit 2).
 
+use mimic_core::discovery::paths::Paths;
 use mimic_core::discovery::redact::MAX_EXTRA_NAMES;
 use mimic_core::discovery::report::Limits;
 use mimic_runtime::config::{ConfigError, Env};
@@ -12,6 +13,7 @@ const SAMPLE_BUDGET_VAR: &str = "MIMIC_DISCOVERY_SAMPLE_BUDGET";
 const CAPTURE_BUDGET_VAR: &str = "MIMIC_DISCOVERY_CAPTURE_BUDGET";
 const QUEUE_VAR: &str = "MIMIC_DISCOVERY_QUEUE";
 const REDACT_NAMES_VAR: &str = "MIMIC_DISCOVERY_REDACT_NAMES";
+const PATHS_VAR: &str = "MIMIC_DISCOVERY_PATHS";
 
 const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * MIB;
@@ -35,6 +37,8 @@ pub struct DiscoveryConfig {
     pub queue: usize,
     /// Extra names redacted by name.
     pub redact_names: Vec<String>,
+    /// Declared paths (spec §6, #986).
+    pub paths: Vec<String>,
 }
 
 impl Default for DiscoveryConfig {
@@ -47,6 +51,7 @@ impl Default for DiscoveryConfig {
             capture_budget: 8 * MIB,
             queue: 1024,
             redact_names: Vec::new(),
+            paths: Vec::new(),
         }
     }
 }
@@ -62,6 +67,7 @@ impl DiscoveryConfig {
             capture_budget: size(env, CAPTURE_BUDGET_VAR, default.capture_budget)?,
             queue: number(env, QUEUE_VAR, default.queue, 1, 65_536)?,
             redact_names: redact_names(env)?,
+            paths: paths(env)?,
         })
     }
 
@@ -122,6 +128,16 @@ fn size(env: &Env, var: &str, default: usize) -> Result<usize, ConfigError> {
             "expected a size such as 16Mi (<n>, <n>Ki or <n>Mi) from 1Mi to 1Gi",
         )),
     }
+}
+
+fn paths(env: &Env) -> Result<Vec<String>, ConfigError> {
+    let value = env.optional(PATHS_VAR).unwrap_or_default();
+    Paths::parse(value)
+        .map(|paths| paths.entries().to_vec())
+        .map_err(|reason| ConfigError::Rejected {
+            var: PATHS_VAR.into(),
+            reason,
+        })
 }
 
 fn redact_names(env: &Env) -> Result<Vec<String>, ConfigError> {

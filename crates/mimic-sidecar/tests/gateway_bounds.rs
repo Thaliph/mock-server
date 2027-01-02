@@ -262,7 +262,7 @@ fn gw_19_h2_stream_limit_and_reset_flood() {
         "{values:?}"
     );
     assert!(
-        values.contains(&(SETTINGS_MAX_HEADER_LIST_SIZE, 65_536)),
+        values.contains(&(SETTINGS_MAX_HEADER_LIST_SIZE, 49_152)),
         "{values:?}"
     );
     // The stream window stays at 64 KiB (#574), and so does the connection's: no WINDOW_UPDATE

@@ -14,7 +14,7 @@ use crate::proxy::authority::{INVALID_AUTHORITY, normalise_authority};
 use super::histogram::{Bound, Histogram};
 use super::openapi_parts as parts;
 use super::redact::MARKER;
-use super::report::{Direction, Endpoint, OutboundMeta, Report, Stats};
+use super::report::{Direction, Endpoint, Fold, OutboundMeta, Report, Stats};
 use super::schema::string_format;
 use super::scope::ScopeKey;
 use super::template::{render_with, split_path};
@@ -132,8 +132,9 @@ pub fn index(report: &Report) -> Value {
     json!({ "documents": documents.into_values().collect::<Vec<_>>() })
 }
 
-/// `{"endpoints": [...]}` in the order of the report's endpoints.
-pub fn endpoint_list(report: &Report) -> Value {
+/// `{"endpoints": [...], "merges": [...], "merges_truncated": bool}`, both lists in the order of
+/// the report's endpoints.
+pub fn endpoint_list(report: &Report, max_literals: usize) -> Value {
     let all = inbound(report).into_iter().chain(outbound(report));
     let endpoints: Vec<Value> = all
         .map(|e| {
@@ -160,10 +161,42 @@ pub fn endpoint_list(report: &Report) -> Value {
             if let Some(day) = e.stats.last_seen() {
                 row["last_seen"] = date(day).into();
             }
+            let causes = report.causes(&e);
+            if !causes.is_empty() {
+                let causes = causes.into_iter().map(|cause| cause.as_str());
+                row["parameters"] = causes.collect::<Vec<_>>().into();
+            }
             row
         })
         .collect();
-    json!({ "endpoints": endpoints })
+    let (folds, truncated) = report.folds(max_literals);
+    json!({
+        "endpoints": endpoints,
+        "merges": merges(folds, max_literals),
+        "merges_truncated": truncated,
+    })
+}
+
+/// `[{"direction", "port" | "authority", "template", "literals", "limit", "merged"}]`: the places
+/// whose literals became one parameter, or are near `max_literals` (spec §7.5, #986).
+fn merges(folds: Vec<Fold<'_>>, max_literals: usize) -> Value {
+    folds
+        .into_iter()
+        .map(|fold| {
+            let mut row = json!({
+                "direction": fold.direction,
+                "template": fold.template,
+                "literals": fold.literals,
+                "limit": max_literals,
+                "merged": fold.merged,
+            });
+            match fold.key {
+                ScopeKey::Port(port) => row["port"] = (*port).into(),
+                ScopeKey::Authority(authority) => row["authority"] = authority.as_str().into(),
+            }
+            row
+        })
+        .collect()
 }
 
 /// The document `id`, or `None` when the report holds no such scope.

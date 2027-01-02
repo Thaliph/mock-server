@@ -59,7 +59,7 @@ from port 8443. A `FailedCreate` event that names `inject.mimic.platform.io` sho
 [Emergency: stop injection](Operations#emergency-stop-injection).
 
 **A `MimicWorkload` or label change had no effect.** It applies to pods created afterwards:
-`kubectl rollout restart`. This includes `spec.tls.exclude` and `spec.discovery.redact`.
+`kubectl rollout restart`. This includes `spec.tls.exclude`, `spec.discovery.redact` and `spec.discovery.paths`.
 
 **App containers do not start, the pod stays in init.** The sidecar is ready only once its listeners
 are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` (ERROR
@@ -294,7 +294,8 @@ the caller's sidecar ([Mesh](Mesh#mirroring)); a copy is best effort and each re
   sidecar memory limit with the total) or accept the skips; with `MIMIC_MESH_RETRY_BUFFER=0` no request with a
   body is mirrored.
 - `skipped_limit`: 256 copies to that Service port, or 1024 for the sidecar, were already in flight: the
-  mirror is slow or silent. The primary is not affected.
+  mirror is slow or silent. The primary is not affected. A gateway also counts here a request with a head of more
+  than about 15 KiB (less with many field lines), which it does not mirror.
 - `error`: no copy got a response head: the mirror Service has no ready endpoint, refuses connections, resets,
   or did not answer within 10 s (or the rule's `timeouts`). Over intercepted TLS the mirror pods must present a
   certificate valid for the name the app sent. A copy is never retried.
@@ -541,7 +542,8 @@ it. Reset that deployment's keys ([Operations](Operations#valkey)).
 
 **Too many or too few endpoints.** More than 32 literals at one path position are absorbed into a
 parameter (INFO `template absorbed`); ids are only recognised when id-like (digits, UUID, ULID, hex
-8+, long mixed). See [Discovery and redaction](Discovery-and-redaction#path-templating).
+8+, long mixed). Declare the paths that you know, and see why a segment is a parameter:
+[Paths that you declare](Discovery-and-redaction#paths-that-you-declare).
 
 **`kubectl get mimicworkload` shows empty columns.** The status refreshes every 30 s; a deployment
 without data has zero counts and no last push. WARN `status not updated` means Valkey is unavailable.

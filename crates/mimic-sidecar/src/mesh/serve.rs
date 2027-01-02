@@ -50,6 +50,7 @@ use super::router::{Backend, InFlight, Permit, Plan, Routed, Slot};
 use super::{MeshEnv, MeshState};
 use crate::discovery::Tap;
 use crate::exchange::{self, Ctx, ReqBody, RespBody, Tracker};
+use crate::gateway::serve::{head_bytes, head_memory};
 use crate::mock::{self, Mock};
 use crate::tls::intercept::{Origin, is_tls_error};
 use crate::transport::Stream;
@@ -1625,7 +1626,14 @@ fn start_mirrors(
     let mut deferred = Vec::new();
     let mut awaiting = false;
     let mut schedule = |m: &MirrorView, decision: mirror::Decision, slot: Option<Slot>| {
+        let headers = as_sent
+            .filter(|_| m.before_modifier)
+            .unwrap_or(&head.headers);
+        let head_fits = router
+            .mirror_max_head
+            .is_none_or(|max| head_memory(headers, 2 * head_bytes(&head.uri, headers)) <= max);
         let result = match (decision, slot) {
+            _ if !head_fits => "skipped_limit",
             (decision @ (mirror::Decision::Send | mirror::Decision::AwaitBody), Some(slot)) => {
                 let Some(backend) = router.backend(&m.service, m.port) else {
                     router.metrics.mirrored(&m.label, "error");
@@ -1633,12 +1641,7 @@ fn start_mirrors(
                     return;
                 };
                 let protocol = backend.protocol(upstream);
-                let copy_head = CopyHead::of(
-                    head,
-                    as_sent
-                        .filter(|_| m.before_modifier)
-                        .unwrap_or(&head.headers),
-                );
+                let copy_head = CopyHead::of(head, headers);
                 if decision == mirror::Decision::AwaitBody {
                     let (_, go) = open.get_or_insert_with(|| watch::channel(()));
                     awaiting = true;

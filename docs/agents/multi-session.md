@@ -1,6 +1,6 @@
 # Multi-Session and Multi-Provider Coordination Strategy
 
-This document defines how **Claude Code** and **Google Antigravity** (Gemini and Claude models)
+This document defines how **Claude Code**, **Google Antigravity** and **Codex**
 coordinate across concurrent sessions and alternating quota handoffs on `mimic`.
 
 ---
@@ -33,9 +33,9 @@ coordinate across concurrent sessions and alternating quota handoffs on `mimic`.
 
 ---
 
-## 3. Operating Mode A: Claude Code and Antigravity Working in Parallel
+## 3. Operating Mode A: Providers Working in Parallel
 
-Both providers may work simultaneously on **separate issues/branches**:
+Providers can work simultaneously on **separate issues/branches**:
 
 1. **Claim distinct branches & worktrees** before editing:
    - Example: Claude Code owns issue `#635` on branch `ha/635-resilient-injection` in
@@ -85,13 +85,14 @@ Expected normal lifecycle:
 ### Incoming Session (Resuming on the Other Provider)
 
 1. **Do NOT rediscover the whole repo.** Read in order:
-   - `AGENTS.md` + your provider file (`GEMINI.md` or `CLAUDE.md`)
+   - `AGENTS.md` + your provider guide (`GEMINI.md`, `CLAUDE.md` or [Codex](model-allocation.md#codex))
    - The task handover file `docs/agents/handovers/<task-id>--<branch-slug>.md`
    - `git -C <worktree> status -sb` and `git -C <worktree> log -n 5 --oneline`
    - Latest comments on the GitHub issue (`gh issue view <n> --comments`)
 2. Verify `Last known Git commit` matches `HEAD` in the named worktree (and check if `origin/main`
    advanced).
-3. Claim ownership in the handover (`Active owner`, `Provider`, `Model`, `Status: in-progress`)
+3. Follow the [issue claim procedure](project-state.md#3-decisions-of-the-maintainer).
+   Claim ownership in the handover (`Active owner`, `Provider`, `Model`, `Status: in-progress`)
    and continue directly from `Next recommended actions`.
 4. Do NOT repeat already-verified steps unless new commits or failing checks invalidate them.
 

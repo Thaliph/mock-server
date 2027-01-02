@@ -410,6 +410,24 @@
     ];
   }
 
+  // The places whose paths became one parameter, or are near the limit (PTH-08).
+  function mergesBlock(merges, truncated) {
+    if (merges.length === 0) {
+      return [];
+    }
+    return [
+      el("h2", "Merged paths"),
+      el("p", "When a place has more different values than the limit, mimic makes one path of them. " +
+        "To keep a path, or to merge before the limit, add it to spec.discovery.paths." +
+        (truncated ? " This list is not complete." : "")),
+      table(["Direction", "Port", "Authority", "Path after the merge", "State", "Values now", "Limit"],
+        merges.map(function (m) {
+          return [m.direction, m.port, m.authority, m.template, m.merged ? "Merged" : "Near the limit",
+            m.literals, m.limit];
+        }))
+    ];
+  }
+
   function workloadPage(ns, dep) {
     Promise.all([
       api(apiPath(ns, dep)),
@@ -458,7 +476,8 @@
             return [e.direction, e.port, authority, e.method, e.template, e.exchanges,
               pairs(e.statuses), latency.p50, latency.p90, latency.p99, e.last_seen];
           })
-        ),
+        )
+      ], mergesBlock((results[1] && results[1].merges) || [], results[1] && results[1].merges_truncated), [
         el("h2", "Load tests"),
         table(
           ["Name", "Run", "Phase", "Reason", "Start", "End", "Requests", "Missed", "Statuses", "Errors",

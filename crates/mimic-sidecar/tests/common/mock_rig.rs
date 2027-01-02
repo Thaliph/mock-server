@@ -163,6 +163,8 @@ pub struct Options {
     pub passthrough: &'static str,
     /// `MIMIC_DISCOVERY_REDACT_NAMES`, one name.
     pub redact: Option<&'static str>,
+    /// `MIMIC_DISCOVERY_PATHS`, one path.
+    pub paths: Option<&'static str>,
     /// The role `external`.
     pub external: bool,
     /// The stall of an incomplete protocol prefix and of a mocked connection.
@@ -288,6 +290,7 @@ pub async fn rig_with(
         tls,
         passthrough,
         redact,
+        paths,
         external,
         stall,
         dest,
@@ -313,6 +316,7 @@ pub async fn rig_with(
         passthrough: Exclusions::parse(passthrough).unwrap(),
         external,
         redact_names: redact.map(String::from).into_iter().collect(),
+        paths: paths.map(String::from).into_iter().collect(),
         exclusions: Exclusions::parse(tls.as_ref().map_or("", |t| t.exclude)).unwrap(),
         state_file: state_file.unwrap_or_default(),
         ..ModeConfig::default()
