@@ -3115,7 +3115,7 @@ jq -e '.links | map(.href) | contains(["/ui/map", "/ui/endpoints", "/ui/loadtest
   "/ui/workloads/disc-22/users/resources/MimicWorkload/users-a", "/ui/workloads/disc-22/users/resources/MimicWorkload/users-b"])' \
   "$WORK/browse-tabs.json" >/dev/null \
   || fail "exp_07: the Workloads tab lacks the tab links or the links to the MimicWorkloads of users: $(jq -c '[.links[].href]' "$WORK/browse-tabs.json")"
-jq -e '.rows | map(join(" ")) | any(test("disc-22 users discovery"))' "$WORK/browse-tabs.json" >/dev/null \
+jq -e '.rows | map(join(" ")) | any(test("disc-22 users \\[OK\\] discovery"))' "$WORK/browse-tabs.json" >/dev/null \
   || fail "exp_07: the Workloads tab has no row for disc-22/users in discovery: $(jq -c .rows "$WORK/browse-tabs.json")"
 browse resource /ui/workloads/disc-22/users/resources/MimicWorkload/users-a --wait 'deployment: "users"' --wait x-tenant-key
 jq -e '.text | contains("Spec") and contains("deployment: \"users\"")' "$WORK/browse-resource.json" >/dev/null \
