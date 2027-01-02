@@ -83,6 +83,7 @@ queries and suppresses raw `kubectl` output and diagnostic messages. Reads have 
   runtime IDs, an incomplete mapping and denied reads.
 
 The Deployment rows show the desired references. The pod rows show the selected runtime identities.
+Pod revisions can come from Deployment, Argo Rollouts or StatefulSet labels.
 In a declaration, `tag_ignored` means a digest takes precedence over the tag. A repository-qualified
 runtime ID can match the trusted index or a platform digest. A bare runtime ID needs a separate
 explicit mapping. If the declaration pins a platform manifest, the runtime must identify that
@@ -90,12 +91,15 @@ platform manifest. Different architectures can match the same expected index.
 
 The controller and proxy use `mimic`. `mimic-init` uses its own image. Each `mimic-trust-N` init
 uses the corresponding application image. The report checks its command and the relation between
-its declared image and observed runtime ID and those of the application containers. It attributes the
-trust executable to the proxy build that supplies it through the trust volume. This check gives
-image evidence. It does not measure the files in the volume or prove which pod served a request.
+its declared image and observed runtime ID and those of the application containers.
+The proxy and trust init must each mount the full `mimic-trust` `emptyDir` volume at `/mimic`.
+The report rejects subpath mounts, read-only mounts and mounts that cover the executable.
+The report attributes the trust executable to the proxy build that supplies it through this volume.
+This check gives image and pod-spec evidence. The files in the volume and request routing require
+separate evidence.
 
 The report omits application image names and runtime IDs, Helm values, pod environment fields and
-authentication data. It includes pod names and revisions so you can find old pods. Remove private
+authentication data. It also omits mount paths. It includes pod names and revisions so you can find old pods. Remove private
 names before you share the report.
 
 ## Check again after a rollback
@@ -116,6 +120,9 @@ Create an observation with `deployment`, `controller_pods` and `workload_pods`. 
 `revision`, `phase` and `containers`. Use `init_containers` for native sidecars and init containers.
 List app init containers in spec order. Each container has `name`, `image` and an optional `image_id`.
 Use `trust_command: true` when a trust init has the exact command `[/mimic/bin/mimic-trust]`.
+Set the pod's `trust_volume` to `true` when its `mimic-trust` volume is an `emptyDir`.
+List all proxy and trust init `mounts`. Each mount has a `path` and a `trust_volume` flag.
+Use the optional `sub_path` flag for `subPath` or `subPathExpr` and `read_only` for read-only access.
 
 ```json
 {
@@ -134,6 +141,7 @@ Use `trust_command: true` when a trust init has the exact command `[/mimic/bin/m
   }],
   "workload_pods": [{
     "name": "app-ffbb-pod", "revision": "ffbb", "phase": "Running",
+    "trust_volume": true,
     "containers": [{
       "name": "app", "image": "registry.example/app:1",
       "image_id": "containerd://sha256:7777777777777777777777777777777777777777777777777777777777777777"
@@ -144,10 +152,12 @@ Use `trust_command: true` when a trust init has the exact command `[/mimic/bin/m
       "image_id": "ghcr.io/thaliph/mimic-init@sha256:6666666666666666666666666666666666666666666666666666666666666666"
     }, {
       "name": "mimic-sidecar",
+      "mounts": [{"trust_volume": true, "path": "/mimic"}],
       "image": "ghcr.io/thaliph/mimic@sha256:1111111111111111111111111111111111111111111111111111111111111111",
       "image_id": "ghcr.io/thaliph/mimic@sha256:2222222222222222222222222222222222222222222222222222222222222222"
     }, {
       "name": "mimic-trust-0", "image": "registry.example/app:1", "trust_command": true,
+      "mounts": [{"trust_volume": true, "path": "/mimic"}],
       "image_id": "containerd://sha256:7777777777777777777777777777777777777777777777777777777777777777"
     }]
   }]

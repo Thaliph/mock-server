@@ -5,6 +5,7 @@ import argparse
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import threading
@@ -46,10 +47,15 @@ PODS_QUERY = r'''[
 {{- $revision := "" -}}
 {{- with .metadata.labels -}}
   {{- with index . "pod-template-hash" -}}{{- $revision = . -}}
+  {{- else with index . "rollouts-pod-template-hash" -}}{{- $revision = . -}}
   {{- else -}}{{- with index . "controller-revision-hash" -}}{{- $revision = . -}}{{- end -}}{{- end -}}
 {{- end -}}
 {{- with $revision -}}{{printf "%q" .}}{{- else -}}null{{- end -}},
 "phase":{{- with .status.phase -}}{{printf "%q" .}}{{- else -}}"Unknown"{{- end -}},
+"trust_volume":{{- $trust := false -}}
+{{- range .spec.volumes -}}
+  {{- if and (eq .name "mimic-trust") (ne (index . "emptyDir") nil) -}}{{- $trust = true -}}{{- end -}}
+{{- end -}}{{print $trust}},
 "containers":{{template "containers" .spec.containers}},
 "init_containers":{{template "init_containers" .spec.initContainers}},
 "container_statuses":{{template "statuses" .status.containerStatuses}},
@@ -63,7 +69,13 @@ PODS_QUERY = r'''[
 {{- range $index, $container := . -}}{{- if $index -}},{{- end -}}
 {"name":{{printf "%q" .name}},"image":{{printf "%q" .image}},"trust_command":
 {{- with .command -}}{{- if and (eq (len .) 1) (eq (index . 0) "/mimic/bin/mimic-trust") -}}
-true{{- else -}}false{{- end -}}{{- else -}}false{{- end -}}}
+true{{- else -}}false{{- end -}}{{- else -}}false{{- end -}}
+{{- if or (eq .name "mimic-sidecar") (eq (printf "%.12s" .name) "mimic-trust-") -}},
+"mounts":[{{- range $i, $mount := .volumeMounts -}}{{- if $i -}},{{- end -}}
+{"trust_volume":{{eq .name "mimic-trust"}},"path":{{printf "%q" .mountPath}},
+"sub_path":{{if or .subPath .subPathExpr}}true{{else}}false{{end}},
+"read_only":{{if .readOnly}}true{{else}}false{{end}}}
+{{- end -}}]{{- end -}}}
 {{- end -}}]{{- end -}}
 {{- define "statuses" -}}[
 {{- range $index, $status := . -}}{{- if $index -}},{{- end -}}
@@ -260,10 +272,19 @@ def image_check(row, raw_ref, expected, commit, pod=None, container=None):
 
 
 @dataclass(frozen=True)
+class VolumeMount:
+    path: str
+    trust_volume: bool
+    sub_path: bool
+    read_only: bool
+
+
+@dataclass(frozen=True)
 class Container:
     image: str | None
     image_id: str | None
     trust_command: bool
+    mounts: list[VolumeMount]
 
 
 def named(items):
@@ -276,6 +297,18 @@ def named(items):
     return by_name
 
 
+def volume_mounts(items):
+    mounts = []
+    for item in entries(items, 128):
+        item = fields(item)
+        path = text(item.get("path"), 4096)
+        flags = [item.get(key, False) for key in ("trust_volume", "sub_path", "read_only")]
+        require(path is not None and path.startswith("/") and "\0" not in path)
+        require(all(isinstance(flag, bool) for flag in flags))
+        mounts.append(VolumeMount(path, *flags))
+    return mounts
+
+
 def containers(spec, statuses):
     by_name = {}
     statuses = named(statuses)
@@ -283,7 +316,8 @@ def containers(spec, statuses):
         status = statuses.get(name, item)
         trust_command = item.get("trust_command", False)
         require(isinstance(trust_command, bool))
-        by_name[name] = Container(text(item.get("image")), text(status.get("image_id")), trust_command)
+        mounts = volume_mounts(item.get("mounts", []))
+        by_name[name] = Container(text(item.get("image")), text(status.get("image_id")), trust_command, mounts)
     return by_name
 
 
@@ -292,6 +326,7 @@ class Pod:
     name: str
     revision: str | None
     phase: str
+    trust_volume: bool
     apps: dict[str, Container]
     inits: dict[str, Container]
 
@@ -303,13 +338,15 @@ def pod_list(value):
         name = pod.get("name")
         revision = pod.get("revision")
         phase = pod.get("phase", "Unknown")
+        trust_volume = pod.get("trust_volume", False)
         require(matches(DNS_NAME, name) and name not in pods)
         require(revision is None or matches(DNS_LABEL, revision))
         require(isinstance(phase, str) and phase in PHASES)
+        require(isinstance(trust_volume, bool))
         apps = containers(pod.get("containers"), pod.get("container_statuses", []))
         inits = containers(pod.get("init_containers", []), pod.get("init_statuses", []))
         require(not (apps.keys() & inits.keys()))
-        pods[name] = Pod(name, revision, phase, apps, inits)
+        pods[name] = Pod(name, revision, phase, trust_volume, apps, inits)
     return sorted(pods.values(), key=lambda pod: pod.name)
 
 
@@ -317,12 +354,37 @@ def pod_row(pod, scope, component):
     return dict(scope=scope, pod=pod.name, revision=pod.revision, phase=pod.phase, component=component)
 
 
-def trust_check(row, container, applications, proxy):
-    row.update(binary_source="mimic-sidecar", declared={"kind": "application_image"})
+def trust_mount_error(pod, trust):
+    if not pod.trust_volume:
+        return "trust_volume_unavailable"
+    proxy = pod.inits.get("mimic-sidecar")
+    shared = VolumeMount("/mimic", True, False, False)
+    copied_binary = "/mimic/bin/mimic-trust"
+    for container, paths in (
+        (proxy, (copied_binary, "/usr/local/bin/mimic-trust", "/usr/local/bin/mimic-sidecar")),
+        (trust, (copied_binary,)),
+    ):
+        if container is None or container.mounts.count(shared) != 1:
+            return "trust_mount_mismatch"
+        for mount in container.mounts:
+            if mount == shared:
+                continue
+            path = posixpath.normpath("/" + mount.path.lstrip("/"))
+            if any(binary == path or binary.startswith(path.rstrip("/") + "/") for binary in paths):
+                return "trust_binary_shadowed"
+    return None
+
+
+def trust_check(row, pod, container, applications, proxy):
+    row["declared"] = {"kind": "application_image"}
     if container is None:
         return outcome(row, "mismatch", "missing_container")
     if not container.trust_command:
         return outcome(row, "mismatch", "unexpected_trust_command")
+    mount_error = trust_mount_error(pod, container)
+    if mount_error:
+        return outcome(row, "mismatch", mount_error)
+    row["binary_source"] = "mimic-sidecar"
     if not container.image or container.image != applications[0].image:
         return outcome(row, "mismatch", "application_image_mismatch")
     identity = runtime_id(container.image_id)
@@ -353,7 +415,7 @@ def workload_checks(pod, expected, commit):
     trust = {name: container for name, container in pod.inits.items() if TRUST_NAME.fullmatch(name)}
     for index, app_group in enumerate(applications.values()):
         name = f"mimic-trust-{index}"
-        rows.append(trust_check(pod_row(pod, "workload", name), trust.pop(name, None), app_group, proxy))
+        rows.append(trust_check(pod_row(pod, "workload", name), pod, trust.pop(name, None), app_group, proxy))
     for name in sorted(trust):
         rows.append(outcome(pod_row(pod, "workload", name), "mismatch", "unexpected_trust_container"))
     if not applications:

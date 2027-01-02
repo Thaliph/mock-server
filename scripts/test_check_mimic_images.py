@@ -4,6 +4,8 @@
 import copy
 import json
 import os
+import runpy
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -124,9 +126,6 @@ if key == os.environ.get("MIMIC_TEST_DENY"):
     sys.exit("Forbidden: NONPROVENANCE-SENTINEL")
 if key != "deployment":
     for pod in data[key]:
-        if "argo_revision" in pod:
-            assert "rollouts-pod-template-hash" in projection
-            pod["revision"] = pod.pop("argo_revision")
         for spec, status in (("containers", "container_statuses"), ("init_containers", "init_statuses")):
             pod[status] = [{"name": item["name"], "image_id": item.pop("image_id")}
                            for item in reversed(pod.get(spec, []))]
@@ -251,16 +250,33 @@ class BuildProvenance(unittest.TestCase):
         data["workload_pods"].append(old)
         self.assertTrue(self.report(data, 1)["groups"]["workload"]["mixed"])
 
+    @unittest.skipUnless(shutil.which("helm"), "Helm runs the Go template without a cluster")
     def test_ac3_live_mixed_argo_revisions_with_same_images(self):
-        data = fixture()
-        current = data["workload_pods"][0]
-        current["argo_revision"] = current.pop("revision")
-        old = copy.deepcopy(current)
-        old.update(name="app-aaaa-old", argo_revision="aaaa")
-        data["workload_pods"].append(old)
-        group = self.report(data, 1, live=True)["groups"]["workload"]
-        self.assertTrue(group["mixed"])
-        self.assertEqual(group["revisions"], ["aaaa", "ffbb"])
+        # Render the actual kubectl projection, including the trust mount, on two raw pods.
+        chart = self.directory / "fixture"
+        (chart / "templates").mkdir(parents=True)
+        (chart / "Chart.yaml").write_text("apiVersion: v2\nname: fixture\nversion: 0.1.0\n")
+        query = runpy.run_path(str(SCRIPT))["PODS_QUERY"]
+        (chart / "templates" / "pods.yaml").write_text(
+            'apiVersion: v1\nkind: List\nitems: ' + query.replace(".items", ".Values.items", 1))
+        items = []
+        for revision in ("ffbb", "aaaa"):
+            items.append({
+                "metadata": {"name": "app-" + revision, "labels": {"rollouts-pod-template-hash": revision}},
+                "spec": {"volumes": [{"name": "mimic-trust", "emptyDir": {}}],
+                         "containers": [{"name": "app", "image": APP}],
+                         "initContainers": [{"name": "mimic-trust-0", "image": APP,
+                                             "command": ["/mimic/bin/mimic-trust"],
+                                             "volumeMounts": [{"name": "mimic-trust", "mountPath": "/mimic"}]}]},
+                "status": {"phase": "Running"},
+            })
+        result = subprocess.run(["helm", "template", "fixture", chart, "-f", "-"],
+                                input=json.dumps({"items": items}), text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pods = json.loads(result.stdout.split("items: ", 1)[1])
+        self.assertEqual([pod["revision"] for pod in pods], ["ffbb", "aaaa"])
+        self.assertTrue(pods[0]["trust_volume"])
+        self.assertTrue(pods[0]["init_containers"][0]["mounts"][0]["trust_volume"])
 
     def test_ac3_workload_mixed_images_in_one_revision(self):
         data = fixture()
