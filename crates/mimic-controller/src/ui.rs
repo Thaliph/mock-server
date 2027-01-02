@@ -1191,14 +1191,22 @@ async fn map(
     let unreadable_meta = usize::try_from(skipped).unwrap_or(usize::MAX);
     let svg = parsed_query.svg;
     let ns_filter = parsed_query.namespace.clone();
+    let age_seconds = latest_push_ms.map(|last| now_ms.saturating_sub(last) / 1000);
+    let window_str = parsed_query.window.as_str().to_string();
+    let retention = mimic_core::ui::map::compute_retention(
+        &window_str,
+        age_seconds,
+        Some(ui.store.retention_seconds()),
+    );
     let meta = mimic_core::ui::map::MapMeta {
-        window: parsed_query.window.as_str().to_string(),
+        window: window_str,
         data_source: parsed_query.window.data_source().to_string(),
         namespace: parsed_query.namespace,
         generated_at: Some(rfc3339(now_ms)),
         latest_push_at: latest_push_ms.map(rfc3339),
-        age_seconds: latest_push_ms.map(|last| now_ms.saturating_sub(last) / 1000),
+        age_seconds,
         mesh_synced,
+        retention,
     };
     let body = tokio::task::spawn_blocking(move || {
         let _permit = permit;

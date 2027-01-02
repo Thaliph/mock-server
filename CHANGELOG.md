@@ -9,6 +9,12 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **UI saved filters, retention-window indicators, keyboard navigation, and non-color cues (`EXP-28`, #1007).**
+  `GET /v1/map` now includes `retention` (`windowed_hours`, `report_retention_seconds`, `out_of_retention`,
+  `boundary_reason`). The UI persists filter state under `mimic.ui.filters.v1` (URL wins) across tab navigation, adds
+  Reset, Copy link, and Reduced motion controls, displays a live retention boundary notice (`#map-retention`), adds a
+  skip link, keyboard shortcuts (`1`–`4`, `/`, `?`, `Escape`), focusable SVG links, `prefers-reduced-motion: reduce`,
+  and non-color status badges (`[ERR]`, `[WARN]`, `[MOCK]`, `[OK]`, `[RUN]`).
 - **Paths that you declare (#986).** `spec.discovery.paths` of a `MimicWorkload` holds the paths that you know, such as
   `/products/{sku}`, for the calls that the service gets and, with `<host>:<port>` before the path, for the calls that it
   makes. They come before the automatic templates: short values become one endpoint, and a fixed route such as
