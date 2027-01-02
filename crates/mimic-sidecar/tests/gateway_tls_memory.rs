@@ -1,6 +1,6 @@
 //! GW-124, the TLS memory budget of the gateway role (spec §7.10, §12.51, #458): with the
 //! configuration of the generated pod (`MIMIC_MAX_CONNECTIONS=512`, cgroup memory limit of
-//! 256 MiB) and one `HTTPS` listener with an ECDSA P-256 certificate, a client holds 512
+//! 448 MiB) and one `HTTPS` listener with an ECDSA P-256 certificate, a client holds 512
 //! connections in the costliest TLS shapes:
 //! - (a) a ClientHello whose handshake header gives 65 535 bytes, sent in TLS records up to its
 //!   last 1 KiB (worst case of the `rustls` deframer);
@@ -43,10 +43,11 @@ use socket2::{Domain, SockRef, Socket, Type};
 /// `gateway.maxConnections`, the cap of the generated pod.
 const CAP: usize = 512;
 /// `limits.memory` of the default `gateway.resources`.
-const LIMIT: u64 = 256 << 20;
-/// 75% target ceiling of `LIMIT` (192 MiB).
-const TARGET_LIMIT: u64 = LIMIT / 4 * 3;
-/// Per held connection budget of §7.10 (process + kernel socket buffers).
+const LIMIT: u64 = 448 << 20;
+/// What the shapes of this test stay below.
+const TARGET_LIMIT: u64 = 192 << 20;
+/// Per held connection (process + kernel socket buffers) in the shapes of this test. The budget of
+/// §7.10 is 768 KiB, for the heads of GW-152.
 const PER_CONNECTION: u64 = 384 << 10;
 /// Base process RSS budget of §7.10 (48 MiB).
 const BASE: u64 = 48 << 20;

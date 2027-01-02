@@ -1,6 +1,6 @@
 # Antigravity & Multi-Provider Operating Procedure
 
-A practical day-to-day runbook for operating Google Antigravity and Claude Code on `mimic` without
+A practical day-to-day runbook for operating Google Antigravity, Claude Code and Codex on `mimic` without
 rereading all project documentation.
 
 ---
@@ -15,7 +15,9 @@ until IMP-016 is `adopted`. All other tasks retain the procedure below. Verifica
    - In Antigravity: `agy usage` (or `/usage` in CLI) to check Gemini and Claude quota pools.
    - Check `docs/agents/handovers/` for any active handovers and `gh issue view 584 --comments`
      (or latest `status` issue) for current priorities.
-2. Launch Antigravity with the recommended default Orchestrator model:
+2. In Codex, check [issue ownership](project-state.md#3-decisions-of-the-maintainer) and choose
+   [worker models](model-allocation.md#codex) for the roles you need.
+   In Antigravity, launch the recommended default Orchestrator model:
    ```bash
    agy --model "Orchestrator (Neon)"
    ```
@@ -91,7 +93,8 @@ until IMP-016 is `adopted`. All other tasks retain the procedure below. Verifica
 ## 7. Select an Appropriate Model for Each Task
 
 Follow [`docs/agents/model-allocation.md`](model-allocation.md):
-- **Default session**: `Orchestrator (Neon)` (Gemini 4 Neon plans, Gemini 4 Hydrogen executes).
+- **Codex** uses the [Codex role table](model-allocation.md#codex).
+- **Default Antigravity session**: `Orchestrator (Neon)` (Gemini 4 Neon plans, Gemini 4 Hydrogen executes).
 - **Frontier (`pro` / `gemini-4-neon-high` / `claude-opus-5-6-high` / Claude `opus`)**:
   `architect`, `spec-writer`, `code-critic`, `security-auditor`, high-risk PR reviews, complex
   concurrency/networking/performance debugging.

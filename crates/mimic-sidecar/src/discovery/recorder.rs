@@ -10,6 +10,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use mimic_core::discovery::observed::Observation;
+use mimic_core::discovery::paths::Paths;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{
     Direction, Exchange, Limits, Outcome, Report, Sampled, Tunneled, Via,
@@ -91,6 +92,8 @@ pub(super) struct Recorder {
     egress: Arc<Mutex<Report>>,
     pub(super) limits: Limits,
     pub(super) redactor: Redactor,
+    /// The declared paths (spec §6, #986).
+    pub(super) paths: Arc<Paths>,
     /// Holds the redaction with the names of the controller, for an external sidecar (#887).
     pub(super) mode: Arc<OnceLock<ModeState>>,
     pub(super) metrics: DiscoveryMetrics,
@@ -291,6 +294,7 @@ impl Recorder {
             egress,
             limits,
             redactor,
+            paths: Arc::default(),
             mode: Arc::default(),
             metrics,
             handoff,
@@ -308,8 +312,13 @@ impl Recorder {
 
     pub(super) fn run(mut self, queue: Receiver<Item>) {
         for item in queue {
-            if let Some(pulled) = self.mode.get().and_then(|mode| mode.lists().redactor) {
-                self.redactor = pulled;
+            if let Some(lists) = self.mode.get().map(ModeState::lists) {
+                if let Some(pulled) = lists.redactor {
+                    self.redactor = pulled;
+                }
+                if let Some(pulled) = lists.paths {
+                    self.paths = pulled;
+                }
             }
             match item {
                 Item::Exchange(record) => {
@@ -460,6 +469,7 @@ impl Recorder {
                     .saturating_sub(self.handoff.egress_samples.load(Ordering::Acquire)),
                 ..self.limits
             };
+            report.set_paths(self.paths.clone());
             let outcome = report.record(&limits, &self.redactor, &exchange);
             let new_endpoint = matches!(
                 outcome,
@@ -558,6 +568,7 @@ impl Recorder {
         };
         let (outcome, endpoints, sample_bytes) = {
             let mut egress = self.egress.lock().unwrap_or_else(PoisonError::into_inner);
+            egress.set_paths(self.paths.clone());
             let outcome = egress.record_at(key, &via, &limits, &self.redactor, exchange);
             self.metrics.set_authorities(egress.authorities());
             let new_endpoint = matches!(
@@ -741,6 +752,7 @@ impl Recorder {
                 template,
                 old = %old.join(", "),
                 old_count = removed.len(),
+                max_literals = self.limits.max_literals,
                 "template absorbed"
             );
         }

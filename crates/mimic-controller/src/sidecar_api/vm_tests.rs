@@ -333,13 +333,19 @@ pub(super) fn set_lists(workloads: &WorkloadCache, ns: &str, name: &str, deploym
         ..Default::default()
     };
     workloads.set_mock(ns, name, mock);
+    workloads.set_paths(
+        ns,
+        name,
+        list(&["/search", "/products/{sku}", "not a path"]),
+    );
 }
 
 /// Each header of an external pull that carries such a key, and its value for `set_lists`.
-pub(super) const LISTS: [(&str, &str); 3] = [
+pub(super) const LISTS: [(&str, &str); 4] = [
     ("mimic-mock-passthrough", "auth.test,db.test"),
     ("mimic-tls-exclude", "*.pinned.test,10.0.0.9"),
     ("mimic-discovery-redact", "x-badge"),
+    ("mimic-discovery-paths", "/products/{sku},/search"),
 ];
 
 pub(super) fn push_body() -> Vec<u8> {
@@ -709,4 +715,45 @@ async fn vm_21_a_list_with_too_many_entries_is_refused_and_not_cut() {
     set("pay-x", &["one.more.test".to_string()]);
     pulled(&h.vm_router, "pay", &cred, LISTS[0].0).await;
     assert_eq!(refused(), 2);
+}
+
+#[tokio::test]
+async fn pth_06_a_pull_carries_the_first_64_paths_and_logs_the_cut_once() {
+    drop(crate::webhook::tests::capture_logs());
+    let sink = LogSink::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(sink.clone())
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let h = harness(true);
+    let cred = vm_cred(&h.ns, "vm-pay", "vm-1");
+    let header = LISTS[3].0;
+    let paths: Vec<String> = (0..66).map(|i| format!("/p{i:02}")).collect();
+    set_lists(&h.workloads, &h.ns, "pay-w", "pay");
+    h.workloads
+        .apply(&h.ns, "pay-x", "pay", Vec::new(), Vec::new());
+    h.workloads.set_paths(&h.ns, "pay-w", paths[..33].to_vec());
+    h.workloads.set_paths(&h.ns, "pay-x", paths[33..].to_vec());
+    let cut = || sink.text().matches("discovery paths truncated").count();
+    for _ in 0..2 {
+        let list = pulled(&h.vm_router, "pay", &cred, header).await;
+        assert_eq!(list, [paths[..64].join(",")]);
+    }
+    assert_eq!(cut(), 1);
+    assert!(sink.text().contains(r#""entries":66,"kept":64"#));
+    // A complete list ends the streak.
+    h.workloads.set_paths(&h.ns, "pay-x", Vec::new());
+    pulled(&h.vm_router, "pay", &cred, header).await;
+    h.workloads.set_paths(&h.ns, "pay-x", paths[33..].to_vec());
+    pulled(&h.vm_router, "pay", &cred, header).await;
+    assert_eq!(cut(), 2);
+    // An entry that is not valid is counted, once for each list: `set_lists` has one too.
+    for _ in 0..2 {
+        h.workloads.set_paths(&h.ns, "pay-x", vec!["secret".into()]);
+    }
+    let log = sink.text();
+    assert_eq!(log.matches("discovery path refused").count(), 2);
+    assert!(!log.contains("secret"));
 }

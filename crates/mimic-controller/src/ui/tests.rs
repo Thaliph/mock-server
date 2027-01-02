@@ -547,7 +547,13 @@ async fn ui_07_new_routes_answer_the_core_output_for_the_stored_report() {
     let endpoints = fetch(&app, &format!("{base}/endpoints")).await;
     assert_eq!(endpoints.status, 200);
     assert_eq!(endpoints.headers["content-type"], "application/json");
-    assert_eq!(endpoints.body, bytes_of(&openapi::endpoint_list(&report)));
+    assert_eq!(
+        endpoints.body,
+        bytes_of(&openapi::endpoint_list(
+            &report,
+            store.limits().max_literals
+        ))
+    );
     let index = fetch(&app, &format!("{base}/openapi")).await;
     assert_eq!(index.status, 200);
     assert_eq!(index.headers["content-type"], "application/json");
@@ -1097,6 +1103,7 @@ mod map;
 mod missing;
 mod outbound;
 mod pages;
+mod paths;
 
 fn skipped(metrics: &Metrics) -> u64 {
     metrics

@@ -2678,7 +2678,7 @@ data:
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "Upstream connection attempts per backend and result.",
+          "description": "Tries of the calls that this deployment makes. A try is not a proof that the other app got the request: open this dashboard for the called deployment and read \"Requests delivered to the app\".",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -2696,7 +2696,7 @@ data:
           },
           "gridPos": {
             "h": 8,
-            "w": 24,
+            "w": 12,
             "x": 0,
             "y": 22
           },
@@ -2727,6 +2727,62 @@ data:
             }
           ],
           "title": "Attempts by backend and result",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Inbound HTTP requests that the sidecars of this deployment wrote to the app. A failed connection and a refused request do not count. mesh_tls says if the caller used the mutual TLS of the mesh.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1
+              },
+              "mappings": [],
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 22
+          },
+          "id": 14,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (protocol, mesh_tls) (rate(mimic_inbound_delivered_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+              "legendFormat": "{{protocol}} / mesh_tls {{mesh_tls}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Requests delivered to the app",
           "type": "timeseries"
         },
         {
@@ -10413,6 +10469,19 @@ spec:
                         minLength: 1
                         maxLength: 64
                         pattern: '^[A-Za-z0-9_-]+$'
+                    paths:
+                      description: >-
+                        Paths that you know, for example from the OpenAPI document of the application: they come before the
+                        automatic templates (spec §6 "Declared paths"). `/products/{sku}` makes one endpoint of all the
+                        values, and `/products/product-search-1` stays an endpoint. With `<host>:<port>` before the path,
+                        the entry is for the outbound calls to this destination.
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                        minLength: 2
+                        maxLength: 256
+                        pattern: '^([a-z0-9._-]+:[0-9]+|\[[0-9a-f:.]+\]:[0-9]+)?(/([A-Za-z0-9._~+:=-]+|\{[A-Za-z0-9_-]+\}))+/?$'
                     until:
                       description: >-
                         UTC RFC 3339 timestamp after which discovery reverts to `none`. Required when
@@ -10770,6 +10839,19 @@ spec:
                         minLength: 1
                         maxLength: 64
                         pattern: '^[A-Za-z0-9_-]+$'
+                    paths:
+                      description: >-
+                        Paths that you know, for example from the OpenAPI document of the application: they come before the
+                        automatic templates (spec §6 "Declared paths"). `/products/{sku}` makes one endpoint of all the
+                        values, and `/products/product-search-1` stays an endpoint. With `<host>:<port>` before the path,
+                        the entry is for the outbound calls to this destination.
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                        minLength: 2
+                        maxLength: 256
+                        pattern: '^([a-z0-9._-]+:[0-9]+|\[[0-9a-f:.]+\]:[0-9]+)?(/([A-Za-z0-9._~+:=-]+|\{[A-Za-z0-9_-]+\}))+/?$'
                     until:
                       description: >-
                         UTC RFC 3339 timestamp after which discovery reverts to `none`. Required when
@@ -11974,7 +12056,7 @@ spec:
               containerPort: 8080
               protocol: TCP
           # SIGTERM comes after this sleep. Meanwhile the Service removes the endpoint of the pod and the webhook
-          # still answers, so a rolling update admits no pod without a sidecar (HA-15).
+          # still answers. HA-15 measures a rolling update; spec §11.1 has the cases where a pod still gets no sidecar.
           # shortcut: fixed at 5 s; a cluster that removes endpoints more slowly needs a value.
           lifecycle:
             preStop:

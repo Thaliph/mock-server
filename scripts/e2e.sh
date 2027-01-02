@@ -2375,6 +2375,13 @@ accepted "a MimicWorkload with spec.discovery.redact" workload dsc20-ok \
 kubectl -n default delete mimicworkload dsc20-ok --ignore-not-found >/dev/null
 denied "a spec.discovery.redact entry with /" workload dsc20-slash "spec: {deployment: api, discovery: {redact: [a/b]}}"
 denied "an empty spec.discovery.redact entry" workload dsc20-empty 'spec: {deployment: api, discovery: {redact: [""]}}'
+accepted "a MimicWorkload with spec.discovery.paths" workload pth08-ok \
+  "spec: {deployment: api, discovery: {paths: ['/products/{sku}', /products/product-search-1, 'users.shop.svc:8080/users/{id}']}}"
+kubectl -n default delete mimicworkload pth08-ok --ignore-not-found >/dev/null
+denied "a spec.discovery.paths entry without a slash" workload pth08-word "spec: {deployment: api, discovery: {paths: [products]}}"
+denied "a spec.discovery.paths entry with a query" workload pth08-query "spec: {deployment: api, discovery: {paths: ['/a?b=c']}}"
+denied "65 spec.discovery.paths entries" workload pth08-many \
+  "spec: {deployment: api, discovery: {paths: [$(printf '/p%s,' {1..64})/p65]}}"
 denied "65 spec.discovery.redact entries" workload dsc20-many \
   "spec: {deployment: api, discovery: {redact: [$(seq -s, -f 'r%g' 0 64)]}}"
 

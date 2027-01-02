@@ -10,8 +10,10 @@ pub const DATA: u8 = 0x0;
 pub const HEADERS: u8 = 0x1;
 pub const RST_STREAM: u8 = 0x3;
 pub const SETTINGS: u8 = 0x4;
+pub const PING: u8 = 0x6;
 pub const GOAWAY: u8 = 0x7;
 pub const WINDOW_UPDATE: u8 = 0x8;
+pub const CONTINUATION: u8 = 0x9;
 
 pub const END_STREAM: u8 = 0x1;
 pub const END_HEADERS: u8 = 0x4;
@@ -84,6 +86,38 @@ pub fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(stream & 0x7fff_ffff).to_be_bytes());
     out.extend_from_slice(payload);
     out
+}
+
+/// An HPACK integer with a prefix of 7 bits (RFC 7541 §5.1).
+pub fn hpack_length(n: usize) -> Vec<u8> {
+    let Some(mut rest) = n.checked_sub(127) else {
+        return vec![n as u8];
+    };
+    let mut out = vec![127];
+    while rest >= 128 {
+        out.push((rest % 128) as u8 | 128);
+        rest /= 128;
+    }
+    out.push(rest as u8);
+    out
+}
+
+/// Adds a literal field line without indexing to an HPACK block.
+pub fn hpack_line(block: &mut Vec<u8>, name: &str, value: &[u8]) {
+    block.push(0x00);
+    block.extend(hpack_length(name.len()));
+    block.extend_from_slice(name.as_bytes());
+    block.extend(hpack_length(value.len()));
+    block.extend_from_slice(value);
+}
+
+/// An HPACK block of `lines` field lines of different names, each value of `value` bytes.
+pub fn hpack_lines(lines: usize, value: usize) -> Vec<u8> {
+    let mut block = Vec::new();
+    for i in 0..lines {
+        hpack_line(&mut block, &format!("x{i}"), &vec![b'a'; value]);
+    }
+    block
 }
 
 /// The client preface and an empty SETTINGS frame.

@@ -18,6 +18,7 @@ use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use mimic_core::discovery::egress::{EgressSet, composite_hex, etag, matches_etag, normalize_etag};
+use mimic_core::discovery::paths::MAX_PATHS;
 use mimic_core::mock::{Relayed, missing_asset_etag};
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{Semaphore, watch};
@@ -530,12 +531,14 @@ const MOCK_MATCH: HeaderName = HeaderName::from_static("mimic-mock-match");
 const MOCK_MATCH_HEADERS: HeaderName = HeaderName::from_static("mimic-mock-match-headers");
 const DISCOVERY_UNTIL: HeaderName = HeaderName::from_static("mimic-discovery-until");
 const RELAYED: HeaderName = HeaderName::from_static("mimic-relayed");
+const PATHS: &str = "mimic-discovery-paths";
 /// The workload lists of an external sidecar and the most entries of each (spec §7.7, #887), in the
 /// order of [`crate::workloads::WorkloadCache::lists`].
-const LISTS: [(&str, usize); 3] = [
+const LISTS: [(&str, usize); 4] = [
     ("mimic-mock-passthrough", 256),
     ("mimic-tls-exclude", 256),
     ("mimic-discovery-redact", 64),
+    (PATHS, MAX_PATHS),
 ];
 
 /// Adds the deployment's effective mode, match policy (spec §7.7, #607), and discovery deadline
@@ -932,7 +935,25 @@ impl SidecarApi {
         }
         let (namespace, deployment) = (caller.namespace.as_str(), caller.deployment.as_str());
         let lists = self.workloads.lists(namespace, deployment);
-        for ((header, max), list) in LISTS.into_iter().zip(lists) {
+        for ((header, max), mut list) in LISTS.into_iter().zip(lists) {
+            // The store applies the first entries only: the sidecar gets the same ones.
+            let entries = list.len();
+            if header == PATHS && entries > max {
+                list.truncate(max);
+                if self.egress_logged.first(namespace, deployment, header) {
+                    tracing::warn!(
+                        namespace,
+                        deployment,
+                        entries,
+                        kept = max,
+                        "discovery paths truncated"
+                    );
+                }
+                if let Ok(value) = HeaderValue::from_str(&list.join(",")) {
+                    response.headers_mut().insert(header, value);
+                }
+                continue;
+            }
             if list.len() <= max
                 && let Ok(value) = HeaderValue::from_str(&list.join(","))
             {

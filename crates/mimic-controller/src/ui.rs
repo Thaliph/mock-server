@@ -692,6 +692,7 @@ where
         .await
         .map_err(|_| failed())?;
     let hook = ui.hook.clone();
+    let paths = ui.store.paths(namespace, deployment);
     let started = Instant::now();
     let rendered = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -699,7 +700,8 @@ where
             hook();
         }
         let version = stored.version;
-        let report = stored.parse().ok_or(Failure::Report)?;
+        let mut report = stored.parse().ok_or(Failure::Report)?;
+        report.set_paths(paths);
         let value = build(&report, version).ok_or(Failure::Absent)?;
         serde_json::to_vec(&value).map_err(|_| Failure::Render)
     })
@@ -734,13 +736,14 @@ async fn endpoints(
     matched: MatchedPath,
     Path((namespace, deployment)): Path<(String, String)>,
 ) -> Result<Response, ReadError> {
+    let max_literals = ui.store.limits().max_literals;
     render(
         &ui,
         matched.as_str(),
         &namespace,
         &deployment,
         Half::Both,
-        |report, _| Some(openapi::endpoint_list(report)),
+        move |report, _| Some(openapi::endpoint_list(report, max_literals)),
     )
     .await
 }
