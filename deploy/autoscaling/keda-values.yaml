@@ -18,7 +18,7 @@ image:
   webhooks:
     registry: ghcr.io
     repository: kedacore/keda-admission-webhooks
-    tag: "2.21.1@sha256:5f4b0b0f7831b9f53738be85e99449a1747a5effa970305fe602455ab0f4fcd3"
+    tag: "2.21.2@sha256:6cdf87de6a64d0822bc575d6a630d77256ebc5ec64a8e4de3b3d021192ab8804"
 
 # Secrets are read in KEDA's own namespace only.
 permissions:
