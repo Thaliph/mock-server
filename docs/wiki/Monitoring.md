@@ -663,7 +663,7 @@ helm install keda ./keda-2.21.1.tgz -n keda --create-namespace -f deploy/autosca
 
 `sha256sum -c` prints `keda-2.21.1.tgz: OK`; on any other answer, stop. The images are
 `ghcr.io/kedacore/keda`, `ghcr.io/kedacore/keda-metrics-apiserver` and `ghcr.io/kedacore/keda-admission-webhooks`,
-all `2.21.1` by digest.
+pinned by digest. The operator and metrics server use `2.21.1`. The admission webhooks use `2.21.2`.
 
 **Egress to the API server.** KEDA's `kubernetes` NetworkPolicies admit egress to pods only, and the API server is not
 a pod (on kind it is the node's address). Without more, the operator cannot reach it: it crash-loops and never
