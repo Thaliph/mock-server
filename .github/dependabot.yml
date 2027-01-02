@@ -20,6 +20,13 @@ updates:
       cargo-fuzz:
         patterns: ["*"]
         update-types: [minor, patch]
+  # h2 (GW-153): a bump needs scripts/vendor-h2.py and a reviewed diff of vendor/h2.
+  - package-ecosystem: cargo
+    directory: /vendor/h2-advisories
+    schedule: {interval: weekly}
+    cooldown: {default-days: 14}
+    allow:
+      - dependency-name: h2
   # Swagger UI (#239, UI-13): a bump needs scripts/vendor-swagger-ui.py and a reviewed diff of the vendored files.
   - package-ecosystem: npm
     directory: /crates/mimic-controller/ui

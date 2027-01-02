@@ -27,6 +27,7 @@ apply to pods **created afterwards**: run `kubectl rollout restart` after a chan
 | `spec.vm.serviceAccountName` | string | none | DNS-1123 subdomain, max 253 | The ServiceAccount of the workload on [virtual machines](VM). |
 | `spec.tls.exclude` | list of string | empty | max 256 entries, each max 253 chars | Names never TLS-intercepted: exact host, `*.example.com` (below, not itself) or IP literal. See [TLS interception](TLS-interception). A union above 256 entries is cut to the first 256 in sorted order (WARN `tls exclude truncated`). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
 | `spec.discovery.redact` | list of string | empty | max 64 entries, each 1-64 chars of `A-Za-z0-9_-` | Extra names redacted by name, lower-cased by the webhook. See [Discovery and redaction](Discovery-and-redaction). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
+| `spec.discovery.paths` | list of string | empty | max 64 entries, each max 256 bytes: `/products/{sku}` or `<host>:<port>/users/{id}` | Paths that you know. They come before the automatic templates. No effect in an item for `*`. See [Paths that you declare](Discovery-and-redaction#paths-that-you-declare). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
 | `spec.discovery.until` | string | none | UTC RFC 3339 timestamp (`...Z`), max 40 chars | Deadline after which `discovery` reverts to `none` even if the controller is disconnected. Required when `spec.deployment` is `*` and `spec.mode` is `discovery`. |
 | `spec.discovery.excludeDeployments` | list of string | empty | max 256 DNS-1123 subdomains | Deployment names excluded from a namespace discovery policy (`spec.deployment: "*"`). Across multiple `*` policies, exclusions always win. |
 
@@ -118,9 +119,9 @@ Chart `deploy/helm/mimic` (released as `oci://ghcr.io/thaliph/charts/mimic`). De
 | `gateway.namespaces` | `[]` | Namespaces whose Gateways get objects. Each must exist at install (the chart renders a RoleBinding in it). `MIMIC_GATEWAY_NAMESPACES`, sorted. |
 | `gateway.serviceType` | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. `MIMIC_GATEWAY_SERVICE_TYPE`. |
 | `gateway.maxReplicas` | `10` | 1-100. `MIMIC_GATEWAY_MAX_REPLICAS`. |
-| `gateway.maxConnections` | `512` | Connections of one gateway pod (`MIMIC_GATEWAY_MAX_CONNECTIONS`). × 384 KiB + 48 MiB must fit `gateway.resources.limits.memory` ([the memory rule](Gateway#the-memory-rule)). |
+| `gateway.maxConnections` | `512` | Connections of one gateway pod (`MIMIC_GATEWAY_MAX_CONNECTIONS`). × 768 KiB + 48 MiB must fit `gateway.resources.limits.memory` ([the memory rule](Gateway#the-memory-rule)). |
 | `gateway.admittedAnnotations` | `[]` | Annotation keys that a platform webhook adds to the gateway objects; the admission policy admits them. |
-| `gateway.resources` | requests `100m` / `128Mi`; limit memory `256Mi` | Resources of the gateway container, with `limits.memory`. `MIMIC_GATEWAY_RESOURCES`. |
+| `gateway.resources` | requests `100m` / `128Mi`; limit memory `448Mi` | Resources of the gateway container, with `limits.memory`. `MIMIC_GATEWAY_RESOURCES`. |
 | `inject.initImage.repository` | `ghcr.io/thaliph/mimic-init` | |
 | `inject.initImage.tag` / `.digest` | `""` / `""` | Tag defaults to the appVersion; digest wins. |
 | `inject.sidecarResources` | requests `50m` / `64Mi`; limit memory `128Mi` | Resources of `mimic-sidecar` in injected pods (JSON in `MIMIC_INJECT_SIDECAR_RESOURCES`). |
@@ -221,8 +222,8 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_GATEWAY_NAMESPACES` | empty | Namespaces whose Gateways of a mimic class get objects ([Gateway](Gateway)): comma-separated DNS-1123 labels, at most 256, distinct. Empty: no Gateway, GatewayClass, labelled Deployment or Service is watched. Set with `MIMIC_MESH=off`: exit 2 (chart: `gateway.namespaces`). |
 | `MIMIC_GATEWAY_SERVICE_TYPE` | `ClusterIP` | `type` of the gateway Services: `ClusterIP`, `NodePort` or `LoadBalancer` (chart: `gateway.serviceType`). |
 | `MIMIC_GATEWAY_MAX_REPLICAS` | `10` | Highest `mimic.platform.io/replicas` accepted, 1-100 (chart: `gateway.maxReplicas`). |
-| `MIMIC_GATEWAY_MAX_CONNECTIONS` | `512` | `MIMIC_MAX_CONNECTIONS` of the gateway pods, 1-1000000 (chart: `gateway.maxConnections`). Exits 2 when `MIMIC_GATEWAY_RESOURCES` has no memory limit, or when this × 384 KiB + 48 MiB is more than that limit. |
-| `MIMIC_GATEWAY_RESOURCES` | `{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"256Mi"}}` | Gateway container `resources`, JSON (chart: `gateway.resources`). The gateway image is `MIMIC_INJECT_SIDECAR_IMAGE` and its `MIMIC_LOG` is `MIMIC_INJECT_SIDECAR_LOG`. |
+| `MIMIC_GATEWAY_MAX_CONNECTIONS` | `512` | `MIMIC_MAX_CONNECTIONS` of the gateway pods, 1-1000000 (chart: `gateway.maxConnections`). Exits 2 when `MIMIC_GATEWAY_RESOURCES` has no memory limit, or when this × 768 KiB + 48 MiB is more than that limit. |
+| `MIMIC_GATEWAY_RESOURCES` | `{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"448Mi"}}` | Gateway container `resources`, JSON (chart: `gateway.resources`). The gateway image is `MIMIC_INJECT_SIDECAR_IMAGE` and its `MIMIC_LOG` is `MIMIC_INJECT_SIDECAR_LOG`. |
 | `MIMIC_UI_ADDR` | `127.0.0.1:8080` | Read API; plain HTTP, loopback peers only. |
 
 ### Sidecar
@@ -269,6 +270,7 @@ Set by the webhook; the defaults are what it sets unless noted.
 | `MIMIC_MOCK_PASSTHROUGH` | empty | Destinations a mocked pod still reaches for real, the `spec.tls.exclude` grammar. Set by the webhook from `spec.mock.passthrough`. In the role `external`, the entries of the `MimicWorkload` add to it. |
 | `MIMIC_MOCK_MAX_PENDING` | `1024` | Mocked requests pending at once; more get `599` (`overload`). 1-65536. Sized with the 128 Mi sidecar limit. |
 | `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Set by the webhook from `spec.discovery.redact` of all the `MimicWorkload`s of the deployment. At most 1024 names. In the role `external`, the entries of the `MimicWorkload` add to it. |
+| `MIMIC_DISCOVERY_PATHS` | empty | Set by the webhook from `spec.discovery.paths` of all the `MimicWorkload`s of the deployment. At most 64 paths. In the role `external`, the entries of the `MimicWorkload` add to it. |
 | `MIMIC_DISCOVERY_UNTIL` | empty | UTC deadline in positive Unix epoch seconds when discovery is time-bounded, set by the webhook from `spec.discovery.until`. An invalid value exits 2. The sidecar persists it and switches `discovery` to `none` (`source: expiry`) when `now >= until`, even without the controller. |
 
 ### Gateway role

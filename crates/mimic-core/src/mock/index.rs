@@ -340,6 +340,9 @@ fn index_endpoint(e: Endpoint) -> IndexEndpoint {
         .volatile
         .iter()
         .chain(&e.redacted)
+        // Only the headers of `matchHeaders` are compared, and the user asked for them. A tenant
+        // is volatile after 3 calls, and one old sample puts the header in `redacted` (MCK-31).
+        .filter(|name| !name.starts_with("request.header/"))
         .map(|name| compared_name(name))
         .collect();
     let mut kept: Vec<(u16, IndexSample)> = Vec::new();
@@ -461,6 +464,9 @@ impl IndexEndpoint {
         let request = signature
             .request_fields()
             .hashed(&self.excluded, (signature.segments(), &self.parameters));
+        // Of the exact samples, the one with the most compared fields: a placeholder leaves a
+        // field out, so a sample recorded before `matchHeaders` is exact for every value (MCK-30).
+        let mut most_exact: Option<(usize, &IndexSample)> = None;
         let mut best: Option<(usize, &IndexSample)> = None;
         for sample in &self.samples {
             let (exact, shared) = if allowed_headers.is_empty() {
@@ -500,11 +506,19 @@ impl IndexEndpoint {
                 )
             };
             if exact {
-                return Some((Tier::Exact, &sample.answer));
+                if shared == request.fields.len() {
+                    return Some((Tier::Exact, &sample.answer));
+                }
+                if most_exact.is_none_or(|(n, _)| shared > n) {
+                    most_exact = Some((shared, sample));
+                }
             }
             if shared > best.map_or(0, |(n, _)| n) {
                 best = Some((shared, sample));
             }
+        }
+        if let Some((_, sample)) = most_exact {
+            return Some((Tier::Exact, &sample.answer));
         }
         if let Some((_, sample)) = best {
             return Some((Tier::Endpoint, &sample.answer));

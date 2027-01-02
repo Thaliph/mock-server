@@ -9,8 +9,10 @@ x-app: &app
   restart: unless-stopped
   healthcheck:
     test: [CMD, python3, -c, "import os, socket; socket.create_connection(('127.0.0.1', int(os.environ['PORT'])), 2)"]
-    interval: 2s
-    retries: 30
+    interval: 20s
+    start_period: 25s
+    start_interval: 2s
+    retries: 2
 
 services:
   front:
@@ -61,8 +63,10 @@ services:
       - provider-ca:/ca
     healthcheck:
       test: [CMD, test, -s, /certs/tls.crt]
-      interval: 2s
-      retries: 30
+      interval: 20s
+      start_period: 25s
+      start_interval: 2s
+      retries: 2
 
   back:
     <<: *app

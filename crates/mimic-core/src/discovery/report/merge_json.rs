@@ -9,10 +9,12 @@
 
 use crate::compact::{Name, SortedMap};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, Visitor};
 
+use super::{At, Paths, paths};
 use super::{Direction, Node, Origin, Report, Scope, ScopeKey, Stats};
 
 impl Report {
@@ -132,6 +134,8 @@ impl<'de> Visitor<'de> for DirectionsSeed<'_> {
         while let Some(direction) = map.next_key::<Direction>()? {
             map.next_value_seed(ScopesSeed {
                 into: self.into.scopes.entry(direction).or_default(),
+                direction,
+                paths: self.into.paths.clone(),
                 max_literals: self.max_literals,
             })?;
         }
@@ -142,6 +146,8 @@ impl<'de> Visitor<'de> for DirectionsSeed<'_> {
 /// The scopes of a direction.
 struct ScopesSeed<'a> {
     into: &'a mut SortedMap<ScopeKey, Scope>,
+    direction: Direction,
+    paths: Option<Arc<Paths>>,
     max_literals: usize,
 }
 
@@ -156,7 +162,9 @@ impl<'de> Visitor<'de> for ScopesSeed<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         while let Some(key) = map.next_key::<ScopeKey>()? {
+            let paths = self.paths.as_ref();
             map.next_value_seed(ScopeSeed {
+                at: paths.and_then(|p| p.root(self.direction, &key)),
                 into: self.into.entry(key).or_default(),
                 max_literals: self.max_literals,
             })?;
@@ -176,6 +184,7 @@ enum ScopeField {
 }
 
 struct ScopeSeed<'a> {
+    at: At<'a>,
     into: &'a mut Scope,
     max_literals: usize,
 }
@@ -194,6 +203,7 @@ impl<'de> Visitor<'de> for ScopeSeed<'_> {
         while let Some(field) = map.next_key()? {
             match field {
                 ScopeField::Root => map.next_value_seed(NodeSeed {
+                    at: self.at,
                     into: &mut self.into.root,
                     max_literals: self.max_literals,
                 })?,
@@ -276,6 +286,7 @@ enum NodeField {
 }
 
 struct NodeSeed<'a> {
+    at: At<'a>,
     into: &'a mut Node,
     max_literals: usize,
 }
@@ -294,10 +305,12 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
         while let Some(field) = map.next_key()? {
             match field {
                 NodeField::Literals => map.next_value_seed(LiteralsSeed {
+                    at: self.at,
                     into: &mut self.into.literals,
                     max_literals: self.max_literals,
                 })?,
                 NodeField::Param => map.next_value_seed(ParamSeed {
+                    at: paths::below_param(self.at),
                     into: &mut self.into.param,
                     max_literals: self.max_literals,
                 })?,
@@ -307,12 +320,13 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
                 }
             }
         }
-        self.into.absorb(self.max_literals);
+        self.into.absorb(self.at, self.max_literals);
         Ok(())
     }
 }
 
 struct LiteralsSeed<'a> {
+    at: At<'a>,
     into: &'a mut SortedMap<Name, Node>,
     max_literals: usize,
 }
@@ -329,6 +343,7 @@ impl<'de> Visitor<'de> for LiteralsSeed<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         while let Some(literal) = map.next_key::<Name>()? {
             map.next_value_seed(NodeSeed {
+                at: paths::below(self.at, &literal),
                 into: self.into.entry(literal).or_default(),
                 max_literals: self.max_literals,
             })?;
@@ -339,6 +354,7 @@ impl<'de> Visitor<'de> for LiteralsSeed<'_> {
 
 /// The parameter child: `null` leaves the stored one alone.
 struct ParamSeed<'a> {
+    at: At<'a>,
     into: &'a mut Option<Box<Node>>,
     max_literals: usize,
 }
@@ -368,6 +384,7 @@ impl<'de> Visitor<'de> for ParamSeed<'_> {
 
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         NodeSeed {
+            at: self.at,
             into: self.into.get_or_insert_with(Default::default),
             max_literals: self.max_literals,
         }

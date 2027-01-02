@@ -216,6 +216,7 @@ async fn run(
     let tls_metrics = TlsMetrics::register(&mut metrics);
     let redactor = discovery.redactor();
     mode.redact_names = discovery.redact_names.clone();
+    mode.paths = discovery.paths.clone();
     let discovery = Discovery::start(&discovery, pod)?;
     discovery.register(&mut metrics);
     let missing_config = ship.clone();

@@ -1,7 +1,7 @@
 # Model Allocation and Selection Strategy
 
-This document is the authoritative model allocation matrix for both **Google Antigravity** and
-**Claude Code** on `mimic`. Its objective is the best engineering quality-to-cost ratio per
+This document is the authoritative model allocation matrix for **Google Antigravity**, **Claude Code** and
+**Codex** on `mimic`. Its objective is the best engineering quality-to-cost ratio per
 responsibility: reserve frontier reasoning models for architecture, hard debugging, and high-risk
 security/structural review while keeping routine implementation, tests, docs, exploration, and
 triage on fast, lower-cost tiers.
@@ -46,6 +46,28 @@ Verified via `agy models`, `agy usage`, and official Antigravity documentation o
 ---
 
 ## 2. Authoritative Model Allocation Matrix
+
+### Codex
+
+Use these roles when the maintainer requests sub-agents. The coordinator can do small tasks directly.
+Check the models available in the session before delegation. The table gives examples from the Codex model list.
+These names apply only to Codex. Record the model actually selected in the report.
+
+| Role | Model and effort | Work and evidence |
+|---|---|---|
+| Product owner, documentation | `gpt-6-luna`, medium | Check scope, dependencies, examples, acceptance criteria and user impact before work. Return product decisions to the maintainer. |
+| Explorer, test author, CI triage, code critic | `gpt-6-luna`, medium | Find the relevant contract, reproduce a failure, test a negative case or identify duplicated logic. |
+| Implementation | `gpt-6.2-sol`, medium | Write the failing test, implement the change and document it in the assigned worktree. |
+| Architect, security auditor | `gpt-6.2-sol`, high | Check interfaces, failure modes, permissions, sensitive output and controls. Escalate unresolved risks to a frontier model. |
+| Independent reviewer | `gpt-6.2-sol`, high | Inspect the PR head, repeat relevant checks and post the verdict for that revision. Use a frontier reviewer for high-risk changes. |
+
+Give each worker the [common brief](sub-agent-brief.md) and the [policy](../../.claude/skills/deliver-feature/references/policy.md).
+Include the branch, allowed files, checks and stop conditions. Use a fresh reviewer who did not write the change.
+Check the scope, acceptance criteria and verification plan in the issue. Apply the pilot definitions of ready and done
+only to [enrolled IMP-016 tasks](../../.agents/workflow.md#applicability-and-pilot-enrollment).
+A role assessment cannot replace maintainer approval. Only the coordinator runs the shared cluster suites and
+[merge gate](../../.claude/skills/deliver-feature/ship.sh). If a check fails, keep the PR open and record the blocker.
+Use the [handover](handovers/README.md) to transfer ownership.
 
 ### A. Persistent Custom Sub-Agents (`.agents/agents/` and `.claude/agents/`)
 
@@ -170,7 +192,7 @@ Every substantial agent task and sub-agent report MUST include a short metadata 
 
 ```text
 Agent: <agent-name>
-Provider: <antigravity | claude-code>
+Provider: <antigravity | claude-code | codex>
 Model / Tier: <exact model if observable, plus tier e.g. pro / flash / opus / sonnet / haiku>
 Selection reason: <why this tier fits the task>
 Escalation: <none | escalated from X to Y because ...>

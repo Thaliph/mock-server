@@ -659,6 +659,9 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// The gateway sends no mirror copy whose head uses more memory, with its encoded form (spec §7.10).
+const GATEWAY_MIRROR_HEAD: usize = 32 * 1024;
+
 pub(crate) struct Router {
     started: Instant,
     /// SplitMix64 state: one atomic add per draw, no lock.
@@ -670,6 +673,9 @@ pub(crate) struct Router {
     /// The pools of the copies sent to mirrors, apart from those of every other request.
     pub(crate) mirror_pools: Arc<Pools>,
     mirror_slots: Arc<Slots>,
+    /// Most memory of the head of a mirror copy. The gateway sets it: its memory budget (spec
+    /// §7.10) has a fixed reserve for the copies.
+    pub(crate) mirror_max_head: Option<usize>,
     /// The deadline of a copy when the rule has no shorter timeout.
     pub(crate) mirror_timeout: Duration,
     pub(crate) metrics: MeshMetrics,
@@ -696,6 +702,7 @@ impl Router {
             config.max_endpoint_labels,
             config.mirror_max_in_flight,
             config.mirror_max_in_flight_total,
+            None,
             config.mirror_timeout,
             config.avoid_failed_for,
             config.refusal_delay,
@@ -712,6 +719,7 @@ impl Router {
             config.max_endpoint_labels,
             mirror::MAX_IN_FLIGHT,
             256,
+            Some(GATEWAY_MIRROR_HEAD),
             config.mirror_timeout,
             config.avoid_failed_for,
             config.refusal_delay,
@@ -728,6 +736,7 @@ impl Router {
         max_endpoint_labels: usize,
         mirror_max_port: usize,
         mirror_max_total: usize,
+        mirror_max_head: Option<usize>,
         mirror_timeout: Duration,
         avoid: Duration,
         refusal_delay: Duration,
@@ -748,6 +757,7 @@ impl Router {
                 max_total: mirror_max_total,
                 held: Mutex::new((0, BTreeMap::new())),
             }),
+            mirror_max_head,
             mirror_timeout,
             metrics: MeshMetrics::new(max_endpoint_labels),
             connect_timeout,

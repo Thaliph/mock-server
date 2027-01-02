@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mimic_core::discovery::paths::Paths;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Limits, Report};
 use mimic_core::discovery::status::Meta as StatusMeta;
@@ -1213,6 +1214,16 @@ impl Store {
     /// Whether the `MimicWorkload` cache has listed. False without a cache: fail closed (#727).
     pub fn workloads_synced(&self) -> bool {
         self.workloads.get().is_some_and(|w| w.is_synced())
+    }
+
+    /// The declared paths of the deployment (spec §6, #986).
+    pub(crate) fn paths(&self, namespace: &str, deployment: &str) -> Arc<Paths> {
+        let entries = self
+            .workloads
+            .get()
+            .map(|w| w.paths(namespace, deployment))
+            .unwrap_or_default();
+        Arc::new(Paths::new(entries.iter().map(String::as_str)))
     }
 
     /// Returns the rule digest (incorporating `spec.mock.matchHeaders` when non-empty) and the
@@ -2696,6 +2707,8 @@ impl Store {
             }
         };
         let mut report = Report::join(inbound, outbound);
+        let paths = self.paths(namespace, deployment);
+        report.set_paths(paths.clone());
         if let Some(bytes) = stored_grpc {
             report.apply_grpc(read_overlay(&bytes).ok_or_else(|| unreadable("grpc"))?);
         }
@@ -2815,10 +2828,16 @@ impl Store {
 
         // Once per rule digest stored in `:meta` (spec §7.3, MRT-05/MRT-06): if any replica wrote
         // with older or absent rules, re-redact in this write and store the updated digest.
-        let (rules_digest, redactor) = self.redactor_rules(namespace, deployment);
+        let (mut rules_digest, redactor) = self.redactor_rules(namespace, deployment);
+        // The declared paths apply again to what is stored, as the names do (spec §6, #986).
+        if !paths.is_empty() {
+            let text = format!("{rules_digest},{}", paths.entries().join(","));
+            rules_digest = sha256_hex(text.as_bytes());
+        }
         if stored_redaction_digest.as_deref() != Some(rules_digest.as_str()) {
             report = tokio::task::spawn_blocking(move || {
                 report.re_redact(&redactor);
+                report.apply_paths();
                 report
             })
             .await
