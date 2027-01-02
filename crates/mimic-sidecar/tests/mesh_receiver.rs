@@ -18,9 +18,11 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use mimic_core::mesh::identity::Identity;
 use mimic_core::mesh::tls::TlsMode;
 use mimic_mesh_tls::{Credentials, MeshKey};
+use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig, Tap};
 use mimic_sidecar::listener::{Direction, Shared, TunnelMetrics};
 use mimic_sidecar::mesh::certificate::CertificateState;
+use mimic_sidecar::mesh::{MeshConfig, MeshState, MeshTlsSignals};
 use rustls::pki_types::ServerName;
 use rustls::time_provider::DefaultTimeProvider;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,8 +35,9 @@ mod common;
 #[path = "common/mesh_api.rs"]
 mod mesh_api;
 
-use crate::common::{capture_logs, closed_port};
-use certificate_api::{Authority, IDENTITY, leaf, uri};
+use crate::common::admission::from_env;
+use crate::common::{capture_logs, closed_port, no_poll_after_the_end};
+use certificate_api::{Authority, IDENTITY, leaf};
 
 const CART: &str = "spiffe://cluster.local/ns/shop/app/cart";
 
@@ -51,10 +54,18 @@ fn now_secs() -> u64 {
 
 fn creds_for(authority: &Authority, id: &str) -> Credentials {
     let key = MeshKey::generate().unwrap();
-    let mut params = leaf(24 * 3600);
-    params.subject_alt_names = vec![uri(id)];
-    let cert_pem = authority.sign(&params, key.public_key());
+    let cert_pem = authority.sign(&leaf(id, 24 * 3600), key.public_key());
     Credentials::accept(&key, &cert_pem, &authority.pem, now_secs()).unwrap()
+}
+
+/// A caller that trusts the receiver of `authority`, with a certificate of a root that the receiver
+/// does not know.
+fn untrusted_creds(authority: &Authority) -> Credentials {
+    let other = Authority::new();
+    let key = MeshKey::generate().unwrap();
+    let cert = other.sign(&leaf(CART, 24 * 3600), key.public_key());
+    let roots = format!("{}\n{}", authority.pem, other.pem);
+    Credentials::accept(&key, &cert, &roots, now_secs()).unwrap()
 }
 
 async fn connect_mesh(
@@ -70,36 +81,78 @@ async fn connect_mesh(
     connector.connect(name, tcp).await.unwrap()
 }
 
-async fn spawn_receiver(
-    app_addr: SocketAddr,
+/// The receiver in front of an app: the defaults are [`Rig::new`].
+struct Rig {
     mode: TlsMode,
-    server_creds: Credentials,
+    stall: Duration,
+    plain_ports: Vec<u16>,
     tap: Option<Tap>,
-) -> (SocketAddr, Arc<Shared>) {
-    let cert_state = CertificateState::new(mode);
-    cert_state.install_for_test(server_creds);
-    let mut shared = Shared::new(
-        vec![],
-        TunnelMetrics::default(),
-        Arc::new(move |_| Ok(app_addr)),
-    )
-    .with_mesh_certificate(cert_state)
-    .with_mesh_tls(mode);
-    if let Some(tap) = tap {
-        shared = shared.with_discovery(tap);
+    credentials: Credentials,
+    /// The state of the mesh. It gives the mode, in place of `mode`.
+    mesh: Option<MeshState>,
+}
+
+/// A [`Rig`] that accepts connections at `addr`.
+struct Running {
+    addr: SocketAddr,
+    shared: Arc<Shared>,
+    metrics: Metrics,
+    certificate: CertificateState,
+}
+
+impl Rig {
+    /// The receiver of [`IDENTITY`], with a certificate of `authority`.
+    fn new(mode: TlsMode, authority: &Authority) -> Rig {
+        Rig {
+            mode,
+            stall: Duration::from_secs(30),
+            plain_ports: Vec::new(),
+            tap: None,
+            credentials: creds_for(authority, IDENTITY),
+            mesh: None,
+        }
     }
-    let shared = Arc::new(shared);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
-    (addr, shared)
+
+    async fn spawn(self, app: SocketAddr) -> Running {
+        let mut metrics = Metrics::new("sidecar", "test");
+        let certificate = CertificateState::new(self.mode);
+        certificate.install_for_test(self.credentials);
+        let signals = match &self.mesh {
+            Some(mesh) => mesh.tls_signals().clone(),
+            None => MeshTlsSignals::default(),
+        };
+        signals.register(&mut metrics);
+        let dst = Arc::new(move |_: &TcpStream| Ok(app));
+        let mut shared = Shared::new(vec![], TunnelMetrics::default(), dst)
+            .with_max_connections(2048)
+            .with_detect_stall(self.stall)
+            .with_mesh_certificate(certificate.clone())
+            .with_mesh_tls_signals(signals)
+            .with_mesh_tls(self.mode)
+            .with_mesh_plain_ports(self.plain_ports);
+        if let Some(tap) = self.tap {
+            shared = shared.with_discovery(tap);
+        }
+        if let Some(mesh) = self.mesh {
+            shared = shared.with_mesh(mesh);
+        }
+        let shared = Arc::new(shared);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
+        Running {
+            addr,
+            shared,
+            metrics,
+            certificate,
+        }
+    }
 }
 
 #[tokio::test]
 async fn mtl_16_mesh_http1_and_discovery_and_access_log_and_no_alpn_refused() {
     let logs = capture_logs();
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
     let discovery = Discovery::start(&DiscoveryConfig::default(), Some("pay".into())).unwrap();
 
@@ -115,8 +168,16 @@ async fn mtl_16_mesh_http1_and_discovery_and_access_log_and_no_alpn_refused() {
             .unwrap();
     });
 
-    let (inbound, shared) =
-        spawn_receiver(app_addr, TlsMode::Permissive, server, Some(discovery.tap())).await;
+    let Running {
+        addr: inbound,
+        shared,
+        ..
+    } = Rig {
+        tap: Some(discovery.tap()),
+        ..Rig::new(TlsMode::Permissive, &authority)
+    }
+    .spawn(app_addr)
+    .await;
 
     let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
     tls.write_all(b"GET /hello HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
@@ -184,10 +245,45 @@ async fn mtl_16_mesh_http1_and_discovery_and_access_log_and_no_alpn_refused() {
 }
 
 #[tokio::test]
+async fn mtl_16_each_connection_uses_the_one_configuration_of_the_last_certificate() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
+    let (old, new) = (Authority::new(), Authority::new());
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let Running {
+        addr,
+        shared,
+        certificate,
+        ..
+    } = Rig::new(TlsMode::Permissive, &old).spawn(app_addr).await;
+
+    // Two handshakes that do not end: each one holds the configuration.
+    let config = certificate.held().unwrap().receiver.unwrap();
+    let before = Arc::strong_count(&config);
+    let hello = real_mesh_client_hello(&creds_for(&old, CART), IDENTITY);
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&hello).await.unwrap();
+        open.push(client);
+    }
+    crate::common::until("two handshakes with this configuration", || {
+        Arc::strong_count(&config) >= before + 2
+    })
+    .await;
+
+    // The next connection has the key and the roots of the new certificate.
+    certificate.install_for_test(creds_for(&new, IDENTITY));
+    let next = certificate.held().unwrap().receiver.unwrap();
+    assert!(!Arc::ptr_eq(&config, &next));
+    connect_mesh(addr, &creds_for(&new, CART), IDENTITY).await;
+    shared.shutdown();
+}
+
+#[tokio::test]
 async fn mtl_16_mesh_h2c_and_grpc_work() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
 
     let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -212,7 +308,13 @@ async fn mtl_16_mesh_h2c_and_grpc_work() {
             .await;
     });
 
-    let (inbound, shared) = spawn_receiver(app_addr, TlsMode::Permissive, server, None).await;
+    let Running {
+        addr: inbound,
+        shared,
+        ..
+    } = Rig::new(TlsMode::Permissive, &authority)
+        .spawn(app_addr)
+        .await;
     let tls = connect_mesh(inbound, &caller, IDENTITY).await;
     let (mut sender, conn) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
@@ -246,7 +348,6 @@ async fn mtl_16_mesh_h2c_and_grpc_work() {
 async fn mtl_16_mesh_websocket_upgrade_works() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
 
     let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -265,7 +366,13 @@ async fn mtl_16_mesh_websocket_upgrade_works() {
         s.write_all(&msg).await.unwrap();
     });
 
-    let (inbound, shared) = spawn_receiver(app_addr, TlsMode::Permissive, server, None).await;
+    let Running {
+        addr: inbound,
+        shared,
+        ..
+    } = Rig::new(TlsMode::Permissive, &authority)
+        .spawn(app_addr)
+        .await;
     let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
     let req = "GET /ws HTTP/1.1\r\nHost: pay\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
     tls.write_all(req.as_bytes()).await.unwrap();
@@ -292,27 +399,20 @@ async fn mtl_16_mesh_websocket_upgrade_works() {
 async fn mtl_16_mesh_connect_failed_answers_503_inside_tls() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
     let dead = closed_port().await;
-
-    let cert_state = CertificateState::new(TlsMode::Permissive);
-    cert_state.install_for_test(server);
     let dir = tempfile::tempdir().unwrap();
-    let mesh = crate::common::admission::from_env(dir.path(), &[("MIMIC_MESH", "on")]);
-    let shared = Arc::new(
-        Shared::new(
-            vec![],
-            TunnelMetrics::default(),
-            Arc::new(move |_| Ok(dead)),
-        )
-        .with_mesh(mesh)
-        .with_mesh_certificate(cert_state)
-        .with_mesh_tls(TlsMode::Permissive),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let inbound = listener.local_addr().unwrap();
-    mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
+    let mode = [("MIMIC_MESH_TLS", "permissive")];
+    let Running {
+        addr: inbound,
+        shared,
+        ..
+    } = Rig {
+        mesh: Some(from_env(dir.path(), &mode)),
+        ..Rig::new(TlsMode::Permissive, &authority)
+    }
+    .spawn(dead)
+    .await;
 
     let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
     tls.write_all(b"GET /down HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
@@ -345,7 +445,6 @@ async fn mtl_16_mesh_connect_failed_answers_503_inside_tls() {
 async fn mtl_16_mesh_app_tls_inside_mesh_passes_through() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
     let inner_hello: Vec<u8> = vec![
         0x16, 0x03, 0x01, 0x00, 0x3b, 0x01, 0x00, 0x00, 0x37, 0x03, 0x03, 0x22, 0x22, 0x22, 0x22,
@@ -366,7 +465,13 @@ async fn mtl_16_mesh_app_tls_inside_mesh_passes_through() {
         s.write_all(b"OK").await.unwrap();
     });
 
-    let (inbound, shared) = spawn_receiver(app_addr, TlsMode::Permissive, server, None).await;
+    let Running {
+        addr: inbound,
+        shared,
+        ..
+    } = Rig::new(TlsMode::Permissive, &authority)
+        .spawn(app_addr)
+        .await;
     let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
     tls.write_all(&inner_hello).await.unwrap();
     let mut reply = [0u8; 2];
@@ -380,7 +485,6 @@ async fn mtl_16_mesh_app_tls_inside_mesh_passes_through() {
 async fn mtl_16_mesh_server_first_works_in_permissive() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
 
     let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -394,7 +498,13 @@ async fn mtl_16_mesh_server_first_works_in_permissive() {
         s.write_all(b"250 ok\r\n").await.unwrap();
     });
 
-    let (inbound, shared) = spawn_receiver(app_addr, TlsMode::Permissive, server, None).await;
+    let Running {
+        addr: inbound,
+        shared,
+        ..
+    } = Rig::new(TlsMode::Permissive, &authority)
+        .spawn(app_addr)
+        .await;
     let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
     let mut banner = [0u8; 11];
     tls.read_exact(&mut banner).await.unwrap();
@@ -408,11 +518,87 @@ async fn mtl_16_mesh_server_first_works_in_permissive() {
 }
 
 #[tokio::test]
-async fn mtl_17_plain_app_tls_and_server_first_pass_through_unchanged() {
+async fn mtl_16_a_failed_handshake_is_a_reset_on_the_two_sides() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
+    let hello = real_mesh_client_hello(&creds_for(&Authority::new(), CART), IDENTITY);
+    for mode in [TlsMode::Off, TlsMode::Permissive] {
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = app.local_addr().unwrap();
+        // No certificate yet: each handshake fails.
+        let f = crate::common::fixture_configured(
+            Direction::Inbound,
+            move |_| Some(dst),
+            move |shared| {
+                shared
+                    .with_mesh_certificate(CertificateState::new(mode))
+                    .with_mesh_tls(mode)
+            },
+        )
+        .await;
+        let mut client = TcpStream::connect(f.addr).await.unwrap();
+        let (mut app, _) = app.accept().await.unwrap();
+        client.write_all(&hello).await.unwrap();
+        for side in [&mut client, &mut app] {
+            let read = tokio::time::timeout(Duration::from_secs(3), side.read(&mut [0u8; 1])).await;
+            let kind = read.expect("an end in time").map_err(|e| e.kind());
+            assert_eq!(kind, Err(std::io::ErrorKind::ConnectionReset), "{mode:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mtl_16_a_refused_certificate_gets_an_alert_then_a_reset() {
+    let _logs = capture_logs();
+    let authority = Authority::new();
+    let caller = untrusted_creds(&authority);
+    for mode in [TlsMode::Off, TlsMode::Permissive, TlsMode::Strict] {
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let Running {
+            addr: inbound,
+            shared: _shared,
+            ..
+        } = Rig::new(mode, &authority)
+            .spawn(app.local_addr().unwrap())
+            .await;
+        let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
+        let config = Arc::new(caller.caller(expected, clock()).unwrap());
+        let name = ServerName::try_from("mimic.invalid").unwrap();
+        let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+        let mut tcp = TcpStream::connect(inbound).await.unwrap();
+        let mut alert = None;
+        let end = loop {
+            let mut out = Vec::new();
+            while tls.wants_write() {
+                tls.write_tls(&mut out).unwrap();
+            }
+            tcp.write_all(&out).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let read = tokio::time::timeout(Duration::from_secs(3), tcp.read(&mut buf)).await;
+            match read.expect("an end in time") {
+                Ok(0) => break None,
+                Ok(n) => {
+                    let mut bytes = &buf[..n];
+                    while !bytes.is_empty() {
+                        tls.read_tls(&mut bytes).unwrap();
+                        if let Err(e) = tls.process_new_packets() {
+                            alert = Some(e);
+                        }
+                    }
+                }
+                Err(e) => break Some(e.kind()),
+            }
+        };
+        let refused = rustls::Error::AlertReceived(rustls::AlertDescription::CertificateUnknown);
+        assert_eq!(alert, Some(refused), "{mode:?}");
+        assert_eq!(end, Some(std::io::ErrorKind::ConnectionReset), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn mtl_17_a_server_first_app_answers_a_plain_client() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     for mode in [TlsMode::Off, TlsMode::Permissive] {
         let authority = Authority::new();
-        let server = creds_for(&authority, IDENTITY);
 
         // Plain server-first protocol does not deadlock in off or permissive.
         let banner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -424,7 +610,11 @@ async fn mtl_17_plain_app_tls_and_server_first_pass_through_unchanged() {
             s.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"ok", "server-first reply");
         });
-        let (banner_in, banner_shared) = spawn_receiver(banner_addr, mode, server, None).await;
+        let Running {
+            addr: banner_in,
+            shared: banner_shared,
+            ..
+        } = Rig::new(mode, &authority).spawn(banner_addr).await;
         let mut plain_client = TcpStream::connect(banner_in).await.unwrap();
         let mut got = [0u8; 9];
         tokio::time::timeout(Duration::from_secs(3), plain_client.read_exact(&mut got))
@@ -436,45 +626,64 @@ async fn mtl_17_plain_app_tls_and_server_first_pass_through_unchanged() {
         banner_app.await.unwrap();
         banner_shared.shutdown();
     }
+}
 
+#[tokio::test]
+async fn mtl_17_the_tls_of_the_app_reaches_it_unchanged() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
-    let app_hello: Vec<u8> = vec![
-        0x16, 0x03, 0x01, 0x00, 0x3b, 0x01, 0x00, 0x00, 0x37, 0x03, 0x03, 0x11, 0x11, 0x11, 0x11,
-        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
-        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x00, 0x00,
-        0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x08, 0x00, 0x06, 0x02, b'h',
-        b'2', 0x00, 0x00, 0x00,
-    ];
-    let expected = app_hello.clone();
-
-    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let app_addr = app_listener.local_addr().unwrap();
-    let app = tokio::spawn(async move {
-        let (mut s, _) = app_listener.accept().await.unwrap();
-        let mut buf = vec![0u8; expected.len()];
-        s.read_exact(&mut buf).await.unwrap();
-        assert_eq!(buf, expected, "app sees original ClientHello byte for byte");
-        s.write_all(b"HI").await.unwrap();
-    });
-
-    let (inbound, shared) = spawn_receiver(app_addr, TlsMode::Permissive, server, None).await;
-    let mut s = TcpStream::connect(inbound).await.unwrap();
-    s.write_all(&app_hello).await.unwrap();
-    let mut reply = [0u8; 2];
-    s.read_exact(&mut reply).await.unwrap();
-    assert_eq!(&reply, b"HI", "app TLS reply");
-    app.await.unwrap();
-    shared.shutdown();
+    let caller = creds_for(&authority, CART);
+    let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
+    for mode in [TlsMode::Off, TlsMode::Permissive] {
+        for alpn in [
+            &[&b"h2"[..]][..],
+            &[b"http/1.1"],
+            &[b"h2", b"http/1.1"],
+            &[],
+        ] {
+            let mut config = caller.caller(expected.clone(), clock()).unwrap();
+            config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+            let hello = client_hello(config);
+            let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let Running {
+                addr: inbound,
+                shared,
+                ..
+            } = Rig::new(mode, &authority)
+                .spawn(app.local_addr().unwrap())
+                .await;
+            let mut client = TcpStream::connect(inbound).await.unwrap();
+            let (mut app, _) = app.accept().await.unwrap();
+            // In two parts, as two segments of a network.
+            let (one, two) = hello.split_at(hello.len() / 2);
+            client.write_all(one).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client.write_all(two).await.unwrap();
+            let mut got = vec![0u8; hello.len()];
+            tokio::time::timeout(Duration::from_secs(3), app.read_exact(&mut got))
+                .await
+                .unwrap_or_else(|_| panic!("{mode:?} {alpn:?}: no ClientHello"))
+                .unwrap();
+            assert!(got == hello, "{mode:?} {alpn:?}: the ClientHello changed");
+            app.write_all(b"HI").await.unwrap();
+            let mut reply = [0u8; 2];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"HI", "{mode:?} {alpn:?}");
+            shared.shutdown();
+        }
+    }
 }
 
 /// Builds a real TLS 1.3 ClientHello offering ALPN `mimic-mesh/1` so `rustls::ServerConnection`
 /// accepts it and holds the handshake slot waiting for Certificate/Finished (MTL-18, MTL-22).
 fn real_mesh_client_hello(caller: &Credentials, expected_id: &str) -> Vec<u8> {
     let expected = BTreeSet::from([Identity::parse(expected_id).unwrap().application]);
-    let cfg = Arc::new(caller.caller(expected, clock()).unwrap());
+    client_hello(caller.caller(expected, clock()).unwrap())
+}
+
+fn client_hello(config: rustls::ClientConfig) -> Vec<u8> {
     let name = ServerName::try_from("mimic.invalid").unwrap();
-    let mut conn = rustls::ClientConnection::new(cfg, name).unwrap();
+    let mut conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
     let mut hello = Vec::new();
     conn.write_tls(&mut hello).unwrap();
     hello
@@ -497,7 +706,7 @@ fn counter_value(text: &str, prefix: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn scrape(metrics: &mimic_runtime::metrics::Metrics) -> String {
+fn scrape(metrics: &Metrics) -> String {
     metrics.encode()
 }
 
@@ -514,31 +723,8 @@ fn is_reset_or_eof(res: &std::io::Result<usize>) -> bool {
     }
 }
 
-async fn spawn_receiver_with_metrics(
-    app_addr: SocketAddr,
-    mode: TlsMode,
-    server_creds: Credentials,
-) -> (SocketAddr, Arc<Shared>, mimic_runtime::metrics::Metrics) {
-    let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
-    let cert_state = CertificateState::new(mode);
-    cert_state.install_for_test(server_creds);
-    let receiver = mimic_sidecar::mesh::receiver::ReceiverState::new();
-    receiver.register(&mut metrics);
-    let shared = Arc::new(
-        Shared::new(
-            vec![],
-            TunnelMetrics::default(),
-            Arc::new(move |_| Ok(app_addr)),
-        )
-        .with_max_connections(2048)
-        .with_mesh_certificate(cert_state)
-        .with_mesh_receiver(receiver)
-        .with_mesh_tls(mode),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
-    (addr, shared, metrics)
+fn is_reset(res: &std::io::Result<usize>) -> bool {
+    matches!(res, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset)
 }
 
 #[tokio::test]
@@ -557,8 +743,12 @@ async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
         let mut buf = [0u8; 16];
         let _ = s.read(&mut buf).await;
     });
-    let (inbound, shared, metrics) =
-        spawn_receiver_with_metrics(app_addr, TlsMode::Off, creds_for(&authority, IDENTITY)).await;
+    let Running {
+        addr: inbound,
+        shared,
+        metrics,
+        ..
+    } = Rig::new(TlsMode::Off, &authority).spawn(app_addr).await;
     let t0 = std::time::Instant::now();
     let mut s = TcpStream::connect(inbound).await.unwrap();
     let mut banner = [0u8; 11];
@@ -598,12 +788,13 @@ async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
             });
         }
     });
-    let (inbound, shared, _) = spawn_receiver_with_metrics(
-        app_addr,
-        TlsMode::Permissive,
-        creds_for(&authority, IDENTITY),
-    )
-    .await;
+    let Running {
+        addr: inbound,
+        shared,
+        ..
+    } = Rig::new(TlsMode::Permissive, &authority)
+        .spawn(app_addr)
+        .await;
     let t0 = std::time::Instant::now();
     let mut s = TcpStream::connect(inbound).await.unwrap();
     let mut banner = [0u8; 11];
@@ -627,12 +818,13 @@ async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
             .await
             .unwrap();
     });
-    let (inbound_http, shared_http, _) = spawn_receiver_with_metrics(
-        app_http_addr,
-        TlsMode::Permissive,
-        creds_for(&authority, IDENTITY),
-    )
-    .await;
+    let Running {
+        addr: inbound_http,
+        shared: shared_http,
+        ..
+    } = Rig::new(TlsMode::Permissive, &authority)
+        .spawn(app_http_addr)
+        .await;
     let t0 = std::time::Instant::now();
     let mut s = TcpStream::connect(inbound_http).await.unwrap();
     s.write_all(b"GET /fast HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
@@ -664,8 +856,12 @@ async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
             let mut buf = [0u8; 16];
             let _ = s.read(&mut buf).await;
         });
-        let (inbound, shared, metrics) =
-            spawn_receiver_with_metrics(app_addr, mode, creds_for(&authority, IDENTITY)).await;
+        let Running {
+            addr: inbound,
+            shared,
+            metrics,
+            ..
+        } = Rig::new(mode, &authority).spawn(app_addr).await;
         let mut s = TcpStream::connect(inbound).await.unwrap();
         let mut banner = [0u8; 12];
         s.read_exact(&mut banner).await.unwrap();
@@ -707,10 +903,77 @@ async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
 }
 
 #[tokio::test]
+async fn mtl_18_the_app_of_a_late_client_hello_gets_a_reset_and_no_byte_of_it() {
+    let authority = Authority::new();
+    let hello = real_mesh_client_hello(&creds_for(&authority, CART), IDENTITY);
+    for mode in [TlsMode::Off, TlsMode::Permissive] {
+        let logs = capture_logs();
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = app.local_addr().unwrap();
+        let running = Rig::new(mode, &authority).spawn(dst).await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        let (mut app, _) = app.accept().await.unwrap();
+        app.write_all(b"220 ready\r\n").await.unwrap();
+        client.read_exact(&mut [0u8; 11]).await.unwrap();
+        // In two parts: the first one does not reach the app before the second one decides.
+        client.write_all(&hello[..100]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client.write_all(&hello[100..]).await.unwrap();
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(5), app.read_to_end(&mut got));
+        let end = end.await.expect("the app sees the end in time");
+        assert!(is_reset(&end), "{mode:?}: the app got {end:?}");
+        assert_eq!(got.len(), 0, "{mode:?}: bytes of the ClientHello");
+        let line = &logs.access_exactly(1).await[0];
+        assert_eq!(line["result"], "client_abort", "{mode:?}");
+        assert!(line["mesh_tls"].is_null(), "{mode:?}: a plain connection");
+        assert_eq!(line["bytes_out"], 11, "{mode:?}");
+        running.shared.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn mtl_18_a_mesh_client_hello_after_the_settings_of_the_app_is_not_late() {
+    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
+    // The header of the SETTINGS that an HTTP/2 server sends at the accept.
+    const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+    let authority = Authority::new();
+    for mode in [TlsMode::Off, TlsMode::Permissive] {
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let Running {
+            addr: inbound,
+            shared,
+            ..
+        } = Rig::new(mode, &authority)
+            .spawn(app.local_addr().unwrap())
+            .await;
+        let tcp = TcpStream::connect(inbound).await.unwrap();
+        let (mut app, _) = app.accept().await.unwrap();
+        app.write_all(&SETTINGS).await.unwrap();
+        // Longer than the 100 ms of `permissive`.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
+        let caller = creds_for(&authority, CART);
+        let config = Arc::new(caller.caller(expected, clock()).unwrap());
+        let name = ServerName::try_from("mimic.invalid").unwrap();
+        let connector = TlsConnector::from(config);
+        let mut tls = connector.connect(name, tcp).await.unwrap();
+        tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        tls.write_all(&SETTINGS).await.unwrap();
+        let mut got = [0u8; 9];
+        let read = tokio::time::timeout(Duration::from_secs(3), tls.read_exact(&mut got)).await;
+        read.expect("the frames of the sidecar in time").unwrap();
+        assert_eq!(got[3], 4, "{mode:?}: SETTINGS in the mesh connection");
+        shared.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn mtl_18_permissive_delayed_mesh_peer_works() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
 
     let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -724,8 +987,14 @@ async fn mtl_18_permissive_delayed_mesh_peer_works() {
         s.write_all(b"PONG").await.unwrap();
     });
 
-    let (inbound, shared, metrics) =
-        spawn_receiver_with_metrics(app_addr, TlsMode::Permissive, server).await;
+    let Running {
+        addr: inbound,
+        shared,
+        metrics,
+        ..
+    } = Rig::new(TlsMode::Permissive, &authority)
+        .spawn(app_addr)
+        .await;
 
     // 300 ms one-way delay relay including TCP handshake: wait for the client's first flight
     // (ClientHello), delay 300 ms, then connect to `inbound` and deliver it immediately so
@@ -801,7 +1070,6 @@ async fn mtl_18_permissive_delayed_mesh_peer_works() {
 async fn mtl_22_handshake_slot_limits_and_timeout_and_early_close() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
     let hello = real_mesh_client_hello(&caller, IDENTITY);
 
@@ -827,8 +1095,14 @@ async fn mtl_22_handshake_slot_limits_and_timeout_and_early_close() {
         }
     });
 
-    let (inbound, shared, metrics) =
-        spawn_receiver_with_metrics(app_addr, TlsMode::Permissive, server).await;
+    let Running {
+        addr: inbound,
+        shared,
+        metrics,
+        ..
+    } = Rig::new(TlsMode::Permissive, &authority)
+        .spawn(app_addr)
+        .await;
 
     // Open 16 stalled whole-ClientHello connections from each of 17 loopback addresses (272 total).
     // 256 hold slots; 16 get reset with reason="limit".
@@ -906,11 +1180,18 @@ async fn mtl_22_handshake_slot_limits_and_timeout_and_early_close() {
     shared.shutdown();
 }
 
+/// The peak memory of this process, which is more than the sidecar: also the clients, the app and
+/// the other tests.
+fn peak_below_the_limit() {
+    let peak = crate::common::peak_rss(std::process::id());
+    assert!(peak < 128 * 1024 * 1024, "{peak} bytes");
+}
+
 #[tokio::test]
-async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
+async fn mtl_22_a_thousand_half_client_hellos_take_no_slot_and_end_at_the_stall() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
+    mimic_sidecar::listener::raise_fd_limit();
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
     let full = real_mesh_client_hello(&caller, IDENTITY);
     let half_hello = &full[..20];
@@ -937,19 +1218,30 @@ async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
         }
     });
 
-    let (inbound, shared, metrics) =
-        spawn_receiver_with_metrics(app_addr, TlsMode::Permissive, server).await;
+    // A stall after the 5 s of a handshake: the two limits cannot be taken for each other.
+    let stall = Duration::from_secs(8);
+    let Running {
+        addr: inbound,
+        shared,
+        metrics,
+        ..
+    } = Rig {
+        stall,
+        ..Rig::new(TlsMode::Permissive, &authority)
+    }
+    .spawn(app_addr)
+    .await;
 
-    // 300 half-ClientHello connections (> 256 slot cap) take no handshake slot.
-    let mut halves = Vec::with_capacity(300);
-    for i in 0..300usize {
+    // 1000 connections with half a ClientHello, 100 from each address.
+    let mut halves = Vec::with_capacity(1000);
+    for i in 0..1000usize {
         let ip = format!("127.0.0.{}", (i % 10) + 1);
         let mut s = connect_from_ip(&ip, inbound).await;
         s.write_all(half_hello).await.unwrap();
         halves.push(s);
     }
 
-    // Valid peer is served in < 1 s while all 300 half-ClientHello connections are open.
+    // Valid peer is served in < 1 s while they are all open.
     let t0 = std::time::Instant::now();
     let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
     tls.write_all(b"GET /half HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
@@ -961,22 +1253,32 @@ async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
     assert!(t0.elapsed() < Duration::from_secs(1));
     drop(tls);
 
-    // Wait 6.2 s: in `permissive`, half-ClientHello connections must remain open (no reset/timeout).
+    // Each one is still open after 6 s, then the stall of §4.1 resets it.
     tokio::time::sleep(Duration::from_millis(6200)).await;
+    let mut buf = [0u8; 1];
+    for s in &halves {
+        let read = s.try_read(&mut buf).map_err(|e| e.kind());
+        assert_eq!(read, Err(std::io::ErrorKind::WouldBlock), "open after 6 s");
+    }
+    for s in &mut halves {
+        let read = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await;
+        let kind = read.expect("the stall ends it").map_err(|e| e.kind());
+        assert_eq!(kind, Err(std::io::ErrorKind::ConnectionReset));
+    }
+    let scraped = scrape(&metrics);
+    let count = |name: &str| {
+        let prefix = format!("mimic_mesh_tls_{name}\"}}");
+        counter_value(&scraped, &prefix)
+    };
     assert_eq!(
-        counter_value(
-            &scrape(&metrics),
-            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"timeout\"}"
-        ),
-        0
+        count("connections_total{direction=\"inbound\",result=\"plain"),
+        1000
     );
     assert_eq!(
-        counter_value(
-            &scrape(&metrics),
-            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"limit\"}"
-        ),
+        count("connections_total{direction=\"inbound\",result=\"failed"),
         0
     );
+    peak_below_the_limit();
     drop(halves);
     app.abort();
     shared.shutdown();
@@ -986,7 +1288,6 @@ async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
 async fn mtl_22_ten_ip_whole_hello_flood_serves_valid_peer_under_limit() {
     let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
     let hello = real_mesh_client_hello(&caller, IDENTITY);
 
@@ -1012,8 +1313,14 @@ async fn mtl_22_ten_ip_whole_hello_flood_serves_valid_peer_under_limit() {
         }
     });
 
-    let (inbound, shared, metrics) =
-        spawn_receiver_with_metrics(app_addr, TlsMode::Permissive, server).await;
+    let Running {
+        addr: inbound,
+        shared,
+        metrics,
+        ..
+    } = Rig::new(TlsMode::Permissive, &authority)
+        .spawn(app_addr)
+        .await;
 
     // 1000 whole-ClientHello connections from 10 source IPs (100 per IP).
     // Only 16 per IP (160 total) hold slots; the other 840 are reset with reason="limit".
@@ -1056,41 +1363,10 @@ async fn mtl_22_ten_ip_whole_hello_flood_serves_valid_peer_under_limit() {
     assert!(resp.starts_with(b"HTTP/1.1 200 OK"));
     assert!(t0.elapsed() < Duration::from_secs(1));
     drop(tls);
+    peak_below_the_limit();
     drop(held);
     app.abort();
     shared.shutdown();
-}
-
-async fn spawn_receiver_with_plain_ports(
-    app_addr: SocketAddr,
-    mode: TlsMode,
-    plain_ports: Vec<u16>,
-    server_creds: Credentials,
-    tap: Option<Tap>,
-) -> (SocketAddr, Arc<Shared>, mimic_runtime::metrics::Metrics) {
-    let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
-    let cert_state = CertificateState::new(mode);
-    cert_state.install_for_test(server_creds);
-    let receiver = mimic_sidecar::mesh::receiver::ReceiverState::new();
-    receiver.register(&mut metrics);
-    let mut shared = Shared::new(
-        vec![],
-        TunnelMetrics::default(),
-        Arc::new(move |_| Ok(app_addr)),
-    )
-    .with_max_connections(2048)
-    .with_mesh_certificate(cert_state)
-    .with_mesh_receiver(receiver)
-    .with_mesh_tls(mode)
-    .with_mesh_plain_ports(plain_ports);
-    if let Some(tap) = tap {
-        shared = shared.with_discovery(tap);
-    }
-    let shared = Arc::new(shared);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
-    (addr, shared, metrics)
 }
 
 #[tokio::test]
@@ -1115,13 +1391,15 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
             .await
             .unwrap();
     });
-    let (inbound, shared, _) = spawn_receiver_with_plain_ports(
-        app_addr,
-        TlsMode::Strict,
-        vec![],
-        creds_for(&authority, IDENTITY),
-        Some(discovery.tap()),
-    )
+    let Running {
+        addr: inbound,
+        shared,
+        ..
+    } = Rig {
+        tap: Some(discovery.tap()),
+        ..Rig::new(TlsMode::Strict, &authority)
+    }
+    .spawn(app_addr)
     .await;
     let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
     tls.write_all(b"GET /strict HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
@@ -1186,13 +1464,15 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
             .serve_connection(TokioIo::new(tcp), svc)
             .await;
     });
-    let (h2_in, h2_shared, _) = spawn_receiver_with_plain_ports(
-        h2_addr,
-        TlsMode::Strict,
-        vec![],
-        creds_for(&authority, IDENTITY),
-        Some(h2_discovery.tap()),
-    )
+    let Running {
+        addr: h2_in,
+        shared: h2_shared,
+        ..
+    } = Rig {
+        tap: Some(h2_discovery.tap()),
+        ..Rig::new(TlsMode::Strict, &authority)
+    }
+    .spawn(h2_addr)
     .await;
     let h2_tls = connect_mesh(h2_in, &caller, IDENTITY).await;
     let (mut sender, conn) =
@@ -1246,14 +1526,11 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
         s.read_exact(&mut msg).await.unwrap();
         s.write_all(&msg).await.unwrap();
     });
-    let (ws_in, ws_shared, _) = spawn_receiver_with_plain_ports(
-        ws_addr,
-        TlsMode::Strict,
-        vec![],
-        creds_for(&authority, IDENTITY),
-        None,
-    )
-    .await;
+    let Running {
+        addr: ws_in,
+        shared: ws_shared,
+        ..
+    } = Rig::new(TlsMode::Strict, &authority).spawn(ws_addr).await;
     let mut ws_tls = connect_mesh(ws_in, &caller, IDENTITY).await;
     ws_tls
         .write_all(b"GET /ws HTTP/1.1\r\nHost: pay\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
@@ -1298,14 +1575,11 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
         );
         s.write_all(b"OK").await.unwrap();
     });
-    let (tls_in, tls_shared, _) = spawn_receiver_with_plain_ports(
-        tls_addr,
-        TlsMode::Strict,
-        vec![],
-        creds_for(&authority, IDENTITY),
-        None,
-    )
-    .await;
+    let Running {
+        addr: tls_in,
+        shared: tls_shared,
+        ..
+    } = Rig::new(TlsMode::Strict, &authority).spawn(tls_addr).await;
     let mut outer = connect_mesh(tls_in, &caller, IDENTITY).await;
     outer.write_all(&inner_hello).await.unwrap();
     let mut reply = [0u8; 2];
@@ -1325,14 +1599,11 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
         assert_eq!(&buf, b"ok", "strict server-first client bytes");
         s.write_all(b"bye").await.unwrap();
     });
-    let (sf_in, sf_shared, _) = spawn_receiver_with_plain_ports(
-        sf_addr,
-        TlsMode::Strict,
-        vec![],
-        creds_for(&authority, IDENTITY),
-        None,
-    )
-    .await;
+    let Running {
+        addr: sf_in,
+        shared: sf_shared,
+        ..
+    } = Rig::new(TlsMode::Strict, &authority).spawn(sf_addr).await;
     let mut sf_tls = connect_mesh(sf_in, &caller, IDENTITY).await;
     let mut banner = [0u8; 19];
     sf_tls.read_exact(&mut banner).await.unwrap();
@@ -1349,23 +1620,17 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
 
     // 6. Connect failure answers 503 connect-failed with three fields inside mesh TLS.
     let dead = closed_port().await;
-    let cert_state = CertificateState::new(TlsMode::Strict);
-    cert_state.install_for_test(creds_for(&authority, IDENTITY));
     let dir = tempfile::tempdir().unwrap();
-    let mesh = crate::common::admission::from_env(dir.path(), &[("MIMIC_MESH", "on")]);
-    let cf_shared = Arc::new(
-        Shared::new(
-            vec![],
-            TunnelMetrics::default(),
-            Arc::new(move |_| Ok(dead)),
-        )
-        .with_mesh(mesh)
-        .with_mesh_certificate(cert_state)
-        .with_mesh_tls(TlsMode::Strict),
-    );
-    let cf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cf_in = cf_listener.local_addr().unwrap();
-    mimic_sidecar::listener::spawn_listener(cf_listener, Direction::Inbound, cf_shared.clone());
+    let Running {
+        addr: cf_in,
+        shared: cf_shared,
+        ..
+    } = Rig {
+        mesh: Some(from_env(dir.path(), &[("MIMIC_MESH_TLS", "strict")])),
+        ..Rig::new(TlsMode::Strict, &authority)
+    }
+    .spawn(dead)
+    .await;
     let mut cf_tls = connect_mesh(cf_in, &caller, IDENTITY).await;
     cf_tls
         .write_all(b"GET /down HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
@@ -1395,20 +1660,41 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
 }
 
 #[tokio::test]
+async fn mtl_16_the_end_of_the_grace_closes_the_client_of_an_app_that_refuses() {
+    let _logs = capture_logs();
+    let check = no_poll_after_the_end();
+    let authority = Authority::new();
+    let hello = real_mesh_client_hello(&creds_for(&authority, CART), IDENTITY);
+    // A silent client, then one that stopped inside a ClientHello.
+    for sent in [&[][..], &hello[..100]] {
+        let running = Rig {
+            mesh: Some(common::mesh_pods::meshed(None, |_| {})),
+            ..Rig::new(TlsMode::Permissive, &authority)
+        }
+        .spawn(closed_port().await)
+        .await;
+        let mut client = TcpStream::connect(running.addr).await.unwrap();
+        client.write_all(sent).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        running.shared.shutdown();
+        let left = running.shared.drain(Duration::from_millis(100)).await;
+        assert_eq!(left, 1, "the client waited until the end of the grace");
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut got));
+        let _ = end.await.expect("closed at the end of the grace");
+        assert_eq!(got.len(), 0, "no answer");
+        check();
+    }
+}
+
+#[tokio::test]
 async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_ports() {
-    let _logs = capture_logs(); // see its comment: a parallel test loses its access lines
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    let logs = capture_logs();
     let authority = Authority::new();
-    let other_authority = Authority::new();
     let caller = creds_for(&authority, CART);
-    let both_roots = format!("{}\n{}", authority.pem, other_authority.pem);
-    let untrusted_key = MeshKey::generate().unwrap();
-    let mut untrusted_params = leaf(24 * 3600);
-    untrusted_params.subject_alt_names = vec![uri(CART)];
-    let untrusted_cert_pem = other_authority.sign(&untrusted_params, untrusted_key.public_key());
-    let untrusted_caller =
-        Credentials::accept(&untrusted_key, &untrusted_cert_pem, &both_roots, now_secs()).unwrap();
+    let untrusted_caller = untrusted_creds(&authority);
 
     // Receiver #1: strict with empty plain_ports.
     let app_conns = Arc::new(AtomicUsize::new(0));
@@ -1435,14 +1721,12 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
             });
         }
     });
-    let (inbound, shared, metrics) = spawn_receiver_with_plain_ports(
-        app_addr,
-        TlsMode::Strict,
-        vec![],
-        creds_for(&authority, IDENTITY),
-        None,
-    )
-    .await;
+    let Running {
+        addr: inbound,
+        shared,
+        metrics,
+        ..
+    } = Rig::new(TlsMode::Strict, &authority).spawn(app_addr).await;
 
     // Run silent client concurrently so total test time stays ~5-6 s.
     let silent = tokio::spawn(async move {
@@ -1464,8 +1748,8 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
     let mut buf = [0u8; 16];
     let res = plain.read(&mut buf).await;
     assert!(
-        is_reset_or_eof(&res),
-        "strict plain HTTP must get reset/EOF, got {res:?}"
+        is_reset(&res),
+        "strict plain HTTP must get a reset, got {res:?}"
     );
 
     // 2. App TLS (non-mesh ALPN) refused, 0 app connections.
@@ -1480,8 +1764,8 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
     app_tls.write_all(&app_hello).await.unwrap();
     let res = app_tls.read(&mut buf).await;
     assert!(
-        is_reset_or_eof(&res),
-        "strict app TLS must get reset/EOF, got {res:?}"
+        is_reset(&res),
+        "strict app TLS must get a reset, got {res:?}"
     );
 
     // 3. Mesh client certificate from another root refused with reason="untrusted".
@@ -1492,6 +1776,7 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
             .unwrap(),
     );
     let tcp = TcpStream::connect(inbound).await.unwrap();
+    let untrusted_addr = tcp.local_addr().unwrap().to_string();
     let untrusted_rejected = tokio::time::timeout(Duration::from_secs(3), async {
         match TlsConnector::from(untrusted_cfg)
             .connect(ServerName::try_from("mimic.invalid").unwrap(), tcp)
@@ -1517,8 +1802,8 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
     // Wait for silent client refusal after ~5 s.
     let (silent_res, silent_elapsed) = silent.await.unwrap();
     assert!(
-        is_reset_or_eof(&silent_res),
-        "strict silent client must get reset/EOF, got {silent_res:?}"
+        is_reset(&silent_res),
+        "strict silent client must get a reset, got {silent_res:?}"
     );
     assert!(
         silent_elapsed >= Duration::from_millis(4500)
@@ -1564,6 +1849,10 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
         1,
         "untrusted client cert must count reason=untrusted once"
     );
+    let failed = logs.messages("mesh handshake failed").await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["reason"], "untrusted");
+    assert_eq!(failed[0]["peer"], untrusted_addr, "the line names the peer");
 
     // 4. Valid mesh peer succeeds and app counts exactly 1 connection.
     let mut valid = connect_mesh(inbound, &caller, IDENTITY).await;
@@ -1608,13 +1897,16 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
             .await
             .unwrap();
     });
-    let (p_in, p_shared, p_metrics) = spawn_receiver_with_plain_ports(
-        p_addr,
-        TlsMode::Strict,
-        vec![p_addr.port()],
-        creds_for(&authority, IDENTITY),
-        None,
-    )
+    let Running {
+        addr: p_in,
+        shared: p_shared,
+        metrics: p_metrics,
+        ..
+    } = Rig {
+        plain_ports: vec![p_addr.port()],
+        ..Rig::new(TlsMode::Strict, &authority)
+    }
+    .spawn(p_addr)
     .await;
     let mut p_client = TcpStream::connect(p_in).await.unwrap();
     p_client
@@ -1662,13 +1954,15 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
         let mut r = [0u8; 2];
         let _ = s.read(&mut r).await;
     });
-    let (sf_in, sf_shared, _) = spawn_receiver_with_plain_ports(
-        sf_addr,
-        TlsMode::Strict,
-        vec![sf_addr.port()],
-        creds_for(&authority, IDENTITY),
-        None,
-    )
+    let Running {
+        addr: sf_in,
+        shared: sf_shared,
+        ..
+    } = Rig {
+        plain_ports: vec![sf_addr.port()],
+        ..Rig::new(TlsMode::Strict, &authority)
+    }
+    .spawn(sf_addr)
     .await;
     let t0 = std::time::Instant::now();
     let mut sf_client = TcpStream::connect(sf_in).await.unwrap();
@@ -1686,6 +1980,34 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
     let _ = sf_client.write_all(b"ok").await;
     sf_app.await.unwrap();
     sf_shared.shutdown();
+}
+
+#[tokio::test]
+async fn mtl_19_one_line_each_second_counts_the_refused_connections_that_it_leaves_out() {
+    let logs = capture_logs();
+    let rig = Rig::new(TlsMode::Strict, &Authority::new());
+    let app = closed_port().await;
+    let Running { addr, metrics, .. } = rig.spawn(app).await;
+    let refused = async |total: u64| {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        assert!(is_reset(&client.read(&mut [0u8; 1]).await));
+        let name = "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"refused\"}";
+        assert_eq!(counter_value(&scrape(&metrics), name), total);
+        client.local_addr().unwrap().to_string()
+    };
+    let first = refused(1).await;
+    for total in 2..=5 {
+        refused(total).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let last = refused(6).await;
+    let lines = logs.messages("mesh plain connection refused").await;
+    let of = |line: &serde_json::Value| (line["peer"].clone(), line["suppressed"].clone());
+    assert_eq!(lines.len(), 2);
+    assert_eq!(of(&lines[0]), (first.into(), 0.into()));
+    assert_eq!(of(&lines[1]), (last.into(), 4.into()));
+    assert_eq!(lines[0]["dst"], app.to_string());
 }
 
 #[tokio::test]
@@ -1712,14 +2034,12 @@ async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
             sockets.push(s);
         }
     });
-    let (s_in, s_shared, s_metrics) = spawn_receiver_with_plain_ports(
-        s_addr,
-        TlsMode::Strict,
-        vec![],
-        creds_for(&authority, IDENTITY),
-        None,
-    )
-    .await;
+    let Running {
+        addr: s_in,
+        shared: s_shared,
+        metrics: s_metrics,
+        ..
+    } = Rig::new(TlsMode::Strict, &authority).spawn(s_addr).await;
 
     let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p_addr = p_listener.local_addr().unwrap();
@@ -1732,13 +2052,15 @@ async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
             sockets.push(s);
         }
     });
-    let (p_in, p_shared, _) = spawn_receiver_with_plain_ports(
-        p_addr,
-        TlsMode::Strict,
-        vec![p_addr.port()],
-        creds_for(&authority, IDENTITY),
-        None,
-    )
+    let Running {
+        addr: p_in,
+        shared: p_shared,
+        ..
+    } = Rig {
+        plain_ports: vec![p_addr.port()],
+        ..Rig::new(TlsMode::Strict, &authority)
+    }
+    .spawn(p_addr)
     .await;
 
     let half_s = half.clone();
@@ -1763,8 +2085,8 @@ async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
     let ((strict_res, strict_elapsed), (plain_res, plain_sock)) =
         tokio::join!(strict_fut, plain_port_fut);
     assert!(
-        is_reset_or_eof(&strict_res),
-        "strict half ClientHello must get reset/EOF, got {strict_res:?}"
+        is_reset(&strict_res),
+        "strict half ClientHello must get a reset, got {strict_res:?}"
     );
     assert!(
         strict_elapsed >= Duration::from_millis(4500)
@@ -1818,7 +2140,6 @@ async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use mimic_core::mesh::view::View;
-    use mimic_sidecar::mesh::{MeshConfig, MeshState};
 
     let authority = Authority::new();
     let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1866,26 +2187,16 @@ async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
         mesh.hold(v, etag);
     };
 
-    let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
-    let cert_state = CertificateState::new(TlsMode::Strict);
-    cert_state.install_for_test(creds_for(&authority, IDENTITY));
-    let receiver = mimic_sidecar::mesh::receiver::ReceiverState::new();
-    receiver.register(&mut metrics);
-    let shared = Arc::new(
-        Shared::new(
-            vec![],
-            TunnelMetrics::default(),
-            Arc::new(move |_| Ok(app_addr)),
-        )
-        .with_max_connections(128)
-        .with_mesh(mesh.clone())
-        .with_mesh_certificate(cert_state)
-        .with_mesh_receiver(receiver)
-        .with_mesh_tls(TlsMode::Strict),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let inbound = listener.local_addr().unwrap();
-    mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
+    let Running {
+        addr: inbound,
+        shared,
+        ..
+    } = Rig {
+        mesh: Some(mesh.clone()),
+        ..Rig::new(TlsMode::Strict, &authority)
+    }
+    .spawn(app_addr)
+    .await;
 
     let plain_ok = || async {
         let mut s = TcpStream::connect(inbound).await.unwrap();

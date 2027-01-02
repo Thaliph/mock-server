@@ -1,12 +1,16 @@
-//! The body of a certificate request (spec §7.13 "Route"): `{"public_key": "<base64 DER>"}`. Its
-//! bytes come from a pod, so nothing else passes, and no error holds a part of them.
+//! The two bodies of `POST /v1/mesh/certificate` (spec §7.13 "Route"). The bytes of the request
+//! `{"public_key": "<base64 DER>"}` come from a pod, so nothing else passes, and no error holds a
+//! part of them.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Largest body of a certificate request.
 pub const MAX_REQUEST: usize = 4 * 1024;
+
+/// Largest answer: one certificate and at most four roots.
+pub const MAX_ANSWER: usize = 64 * 1024;
 
 /// The DER of a `SubjectPublicKeyInfo` of P-256 up to its point, which is not compressed. Only the
 /// 64 bytes of the coordinates come after it.
@@ -20,6 +24,20 @@ const COORDINATES: usize = 64;
 #[serde(deny_unknown_fields)]
 struct Request {
     public_key: String,
+}
+
+/// The body `200`. The process ignores a field that it does not know: a newer controller can add one.
+#[derive(Serialize, Deserialize)]
+pub struct Answer {
+    /// The certificate of the process, PEM.
+    pub certificate: String,
+    /// Each trusted root, PEM.
+    pub roots: String,
+}
+
+/// The body of a request for `public_key` (DER `SubjectPublicKeyInfo`).
+pub fn request(public_key: &[u8]) -> String {
+    serde_json::json!({"public_key": STANDARD.encode(public_key)}).to_string()
 }
 
 /// The public key (DER `SubjectPublicKeyInfo`) in the `body` of a request. The error is the

@@ -11,7 +11,7 @@ use mimic_core::proxy::tls::Backoff;
 use tokio::time::sleep;
 
 use super::{EgressConfig, EgressMetrics, Snapshot};
-use crate::discovery::{Target, retry_after};
+use crate::discovery::{Target, retry_after_of};
 use crate::mode::Announced;
 use crate::tls::ca::api_client;
 
@@ -324,11 +324,7 @@ impl Puller {
             507 => Fetched::Failed(Failure::refused("too_large", Some(status), None)),
             404 | 405 => Fetched::Failed(Failure::refused("unsupported", Some(status), None)),
             _ => {
-                let wait = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(retry_after);
+                let wait = retry_after_of(&response);
                 Fetched::Failed(Failure::error(Some(status), None, wait))
             }
         };

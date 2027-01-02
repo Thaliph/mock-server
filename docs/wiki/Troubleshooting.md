@@ -25,7 +25,7 @@ change. Write a DNS-1123 name, for example `cart`, or remove the label. Then res
 | The message names | What to do |
 |---|---|
 | `only mimic writes the annotation mimic.platform.io/mesh-application`, or `must be the application of the pod` | Remove the annotation from the manifest or the pod template. A copy of a running pod often has it. If you use `kubectl debug --copy-to`, see below. |
-| `no pod can have the label mimic.platform.io/mesh-tls yet` | Remove the label from the manifest or the pod template. |
+| `the label mimic.platform.io/mesh-tls must be`, or `the label mimic.platform.io/mesh-tls requires` | Remove the label from the manifest or the pod template. If the manifest is a copy of a running pod with an older sidecar, create the pod again from its Deployment. |
 | `of a pod cannot change`, or `of a pod with a mark cannot change` | Change the pod template, and restart the workload. Do not change the running pod. |
 | `a binding cannot hold a mark` | Your scheduler copies the annotations of the pod to its binding, and the pod stays `Pending`. Volcano does this. Add the user of the scheduler to [`mesh.trustedSchedulers`](Configuration#helm-values). |
 
@@ -181,12 +181,18 @@ controller's sidecar API port. The sidecar goes back to pod IPs by itself at the
 
 **Log line `mesh certificate request failed`.** The sidecar did not get its certificate for the
 [encryption between pods](Mesh#what-is-coming). Nothing uses this certificate yet, so your traffic does not change. The
-sidecar tries again after at most 60 s, or after the time that the controller gives. The field `error` gives the cause:
+sidecar tries again after at most 60 s, or after the time that the controller gives (5 min for `403`). The field `error` gives the cause:
 
 - `status 403 Forbidden`: the pod has no application. Look at its annotation `mimic.platform.io/mesh-skipped`.
 - `status 404 Not Found`: the controller is older than the sidecar, or it has `mesh.enabled: false`.
 - `status 503 Service Unavailable`: the authority is not ready. Look for `mesh authority not ready` in the logs of the controller.
 - `answer refused: expired`: the clock of the node and the clock of the controller differ.
+- `the certificate of the controller is not trusted`: the pod holds an old CA of the controller, or a wrong name. Restart the
+  workload, so that the webhook gives it the new CA.
+- `no answer in 10 s`: the controller is too slow, or a NetworkPolicy drops the connection. Look at the controller pods and at
+  the policies towards the port of the sidecar API.
+- `no connection to the controller`: no controller pod is ready, the DNS name of its Service does not resolve, or a network
+  rule refuses the connection.
 
 When the certificate arrives, the sidecar writes `mesh certificate loaded`. If you see `mesh certificate expired`, the sidecar
 got no new certificate for 16 h or more, or the clock of the node changed.

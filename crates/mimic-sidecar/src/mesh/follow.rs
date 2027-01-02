@@ -11,9 +11,9 @@ use mimic_core::Mode;
 use mimic_core::mesh::view::{View, etag};
 
 use super::{MeshConfig, MeshState, retry_delay};
-use crate::discovery::retry_after;
+use crate::discovery::retry_after_of;
 use crate::mode::{Announced, ModeState};
-use crate::tls::ca::api_client;
+use crate::tls::ca::{api_client, read_token_capped};
 
 /// After a `200` or `304` the next request waits this long: a controller that answers at once
 /// every time is not hammered.
@@ -71,7 +71,7 @@ impl PullFailure {
 /// Why [`read_capped`] gives no body.
 pub(super) enum Body {
     TooLarge,
-    Error(String),
+    Error(reqwest::Error),
 }
 
 /// Shared view pull client for both the sidecar mesh view and the gateway view: re-reads the
@@ -206,7 +206,8 @@ impl PullClient {
         let body = match read_capped(response, cap).await {
             Ok(body) => body,
             Err(Body::TooLarge) => return Fetch::Failed(PullFailure::invalid("view too large")),
-            Err(Body::Error(error)) => {
+            Err(Body::Error(e)) => {
+                let error = e.without_url().to_string();
                 return Fetch::Failed(PullFailure::error(None, Some(error), None));
             }
         };
@@ -432,12 +433,6 @@ fn gunzip(body: &[u8], cap: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// The `Retry-After` of `response`, if it is a number of seconds.
-pub(super) fn retry_after_of(response: &reqwest::Response) -> Option<Duration> {
-    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
-    retry_after(value.to_str().ok()?)
-}
-
 /// The body of `response`, read chunk by chunk and refused as soon as it goes over `cap`.
 pub(super) async fn read_capped(
     mut response: reqwest::Response,
@@ -450,37 +445,11 @@ pub(super) async fn read_capped(
         return Err(Body::TooLarge);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| Body::Error(e.without_url().to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(Body::Error)? {
         if bytes.len() + chunk.len() > cap {
             return Err(Body::TooLarge);
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
-}
-
-/// Upper bound on a projected service-account token file (kubelet tokens are a few KiB).
-const MAX_TOKEN_BYTES: usize = 64 * 1024;
-
-/// Reads a token file up to [`MAX_TOKEN_BYTES`], refusing oversized or non-UTF-8 files without
-/// reading unbounded bytes into memory.
-pub(super) async fn read_token_capped(path: &std::path::Path) -> Result<String, String> {
-    use tokio::io::AsyncReadExt;
-
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("token file: {}", e.kind()))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_TOKEN_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| format!("token file: {}", e.kind()))?;
-    if bytes.len() > MAX_TOKEN_BYTES {
-        return Err("token file: too large".to_string());
-    }
-    String::from_utf8(bytes).map_err(|_| "token file: not UTF-8".to_string())
 }

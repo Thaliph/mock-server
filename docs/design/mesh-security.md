@@ -1,9 +1,8 @@
 # Mesh security: workload identity and mTLS
 
-> Status: **design, 2026-12-26**. Steps 1 to 7 of §14 are built. The controller keeps the authority, the webhook
-> writes the application mark, the controller gives a certificate to each marked pod that asks, each sidecar fetches its
-> certificate, and the receiver accepts mesh TLS 1.3 connections in `off` and `permissive` (with no receiver mark written
-> yet, so callers still send plain traffic). The observable contract is `docs/SPEC.md` §7.13, with the variables of §10.2
+> Status: **design, 2026-12-26**. Steps 1 to 12 of §14 are built. The controller keeps the authority, writes the two marks
+> of each injected pod and gives the views of format 2. Each sidecar fetches its certificate, follows the mode, and accepts mesh
+> connections. **The callers still send plain traffic:** they come with the steps 13 to 16. The observable contract is `docs/SPEC.md` §7.13, with the variables of §10.2
 > and §10.3, the items (§7.13) of §11.1, the rows F-16 to F-18 of §11.2, and the criteria §12.53 to §12.57 (`MTL-01` to `MTL-59`, `STS-01` to `STS-07`,
 > `ROL-01` to `ROL-04`).
 > The threats are T-27 to T-32 and D-24 to D-27 of `docs/security/THREAT_MODEL.md`. The spec is the source of truth. If
@@ -184,7 +183,8 @@ needs the second one, and it must never be false. Thus the design separates them
 1. The step 3 writes the application mark. Its policy refuses each `mesh-tls` label, so no pod has it.
 2. The steps 7 to 9 deliver the receiver.
 3. The step 10 writes the `mesh-tls` label in the same patch that adds this sidecar, and the policy then permits it. The two images
-   have one version, because the chart gives the image of the sidecar to the controller.
+   have one version, because the chart gives the image of the sidecar to the controller. A new pod can already hold an older sidecar,
+   for example from a backup. It has no variable `MIMIC_MESH_TLS`, and gets no `mesh-tls` label.
 
 A pod of the steps 3 to 9 has an application and no `mesh-tls` label. The join reads it as unmarked, and it gets plain traffic. It
 gets no label later, because the policy refuses an addition on a running pod. The application is an annotation because a label value
@@ -289,6 +289,12 @@ The receiver reads the first bytes, and decrypts only a ClientHello with the ALP
 - In `strict`, it checks the identity first, then connects to the app. A plain client thus never opens a connection to the app.
 - A connection takes one of the 256 slots only with a whole ClientHello, and one address takes at most 16. Thus one hostile pod
   cannot stop the handshakes of the others.
+
+The receiver has no read loop of its own for a connection that can be plain. The detection of §4.1 reads the first bytes, and asks the
+receiver two questions: is this ClientHello one of the mesh, and how long do the bytes of the app wait. When these bytes left as
+plain, the tunnel of §4.1 starts, and only the direction from the client waits until its first bytes are no late ClientHello. Thus one
+code ends, counts and logs each connection, with and without the receiver. The first version had its own loop until the client spoke.
+A silent client could stay in it, without the keepalive, the resets and the access line of §4.1.
 
 After the handshake, the code of §4.1 runs on the decrypted stream. The `503` `connect-failed` of a stopped app goes through it, so
 the caller can try another pod.
@@ -459,10 +465,10 @@ Each step is one pull request with one behaviour, below about 500 changed lines 
 | 10 | The receiver mark and the readiness probe in the patch, and the rule of the policy for this mark. One release delivers the steps 3 to 10 together. Otherwise, a return to a release with the step 3 only refuses new pods while a controller of this version runs | MTL-35, MTL-36 (receiver), and INJ-03 |
 | 11 | The join and view format 2 in the controller | MTL-37, MTL-38, MTL-39, and MSH-10, MSH-12, MSH-16, MSH-19, GW-45, GW-49 |
 | 12 | The sidecar reads format 2: negotiation, saved view, the mode in force | MTL-11 (view), MTL-40, MTL-41, MTL-42, and MSH-33 |
-| 13 | The common dial, with mesh connections for HTTP requests, pools and mirrors, and the own pod. After the handshake, it refuses a connection without the ALPN `mimic-mesh/1`: `rustls` accepts a receiver that selects none | MTL-23, MTL-29, MTL-31 |
+| 13 | The common dial, with mesh connections for HTTP requests, pools and mirrors, and the own pod. After the handshake, it refuses a connection without the ALPN `mimic-mesh/1`: `rustls` accepts a receiver that selects none. A Service that the view left out must fail closed: its ClusterIP is handled as an incomplete port (wait for a view, then fail, never plain). For this, format 2 needs one more field, with a bounded number of these addresses. `View` refuses an unknown field, so this field must arrive before the first release that reads format 2 | MTL-23, MTL-29, MTL-31 |
 | 14 | The other paths of the common dial, and direct pod addresses | MTL-24, MTL-30 |
 | 15 | The failures of the caller: stale view, pending address, fallback, no endpoint, no view, no certificate | MTL-25, MTL-26, MTL-27, MTL-28 |
-| 16 | The gateway, then the load generator (two pull requests) | MTL-32, MTL-33, MTL-52 (gateway, load), and GW-52 |
+| 16 | The gateway, then the load generator (two pull requests). **To decide at this step:** the place of the renewal loop. A load run can last 24 h (`MIMIC_LOAD_MAX_DURATION`), as long as a certificate, so `mimic-load` must renew. The loop is in `mimic-sidecar` (`mesh/certificate.rs`), and `mimic-load` does not depend on this crate | MTL-32, MTL-33, MTL-52 (gateway, load), and GW-52 |
 | 17 | The header `Mimic-Mesh-Tls`, its store and `GET /v1/mesh/tls` | MTL-44, MTL-45 (read API) |
 | 18 | `permissive` is permitted: the changes of the mode in the caller, the metrics, the first e2e | MTL-12, MTL-34, MTL-49 (values), MTL-53 (`permissive`), MTL-54, MTL-55 |
 | 19 | `strict` is permitted: `MimicConfig.spec.mesh.tls`, the start value for one workload, the condition | MTL-38 (`MimicConfig`), MTL-43, MTL-45 (condition), MTL-47, MTL-49 (values), MTL-53 (`strict`) |

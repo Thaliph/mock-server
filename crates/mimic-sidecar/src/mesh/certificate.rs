@@ -2,7 +2,9 @@
 //! client of `POST /v1/mesh/certificate`, what the sidecar holds, and `/readyz/mesh`. The private
 //! key is only in the memory of this process, inside [`Credentials`].
 
+use std::error::Error;
 use std::future::Future;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -11,8 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::get;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use mimic_core::mesh::certificate::{Answer, MAX_ANSWER, request};
 use mimic_core::mesh::tls::{TlsMode, renewal_delay, retry_delay};
 use mimic_core::proxy::tls::Backoff;
 use mimic_mesh_tls::{Credentials, MeshKey};
@@ -22,18 +23,19 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Unit;
-use serde::Deserialize;
+use rustls::ServerConfig;
+use rustls::time_provider::DefaultTimeProvider;
 use tokio::time::Instant;
 
-use super::follow::{Body, read_capped, read_token_capped, retry_after_of};
-use super::{MeshConfig, ResultLabel};
-use crate::tls::ca::api_client;
+use super::ResultLabel;
+use super::follow::{Body, read_capped};
+use crate::discovery::retry_after_of;
+use crate::tls::ca::{PostError, api_client, post_json};
 
 const ENDPOINT: &str = "/v1/mesh/certificate";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// The answer is one certificate and at most four roots; anything larger is not from the controller.
-const MAX_ANSWER: usize = 64 * 1024;
-/// The end of the certificate is compared with the clock at least this often: the clock can jump.
+/// The renewal and the end of the certificate are compared with the clock at least this often: the
+/// clock can jump.
 const CHECK: Duration = Duration::from_secs(60);
 
 /// The time since the Unix epoch (defaults to the system clock; tests change it).
@@ -44,9 +46,18 @@ struct RootLabel {
     root: String,
 }
 
+/// What the sidecar has from one answer.
+#[derive(Clone)]
+pub struct Held {
+    pub credentials: Arc<Credentials>,
+    /// The configuration of the inbound mesh connections, built once for each certificate. `None` if
+    /// `rustls` refuses it.
+    pub receiver: Option<Arc<ServerConfig>>,
+}
+
 struct Inner {
     /// Swapped whole: a reader has the key, the certificate and the roots of one answer.
-    held: RwLock<Option<Arc<Credentials>>>,
+    held: RwLock<Option<Held>>,
     /// What `/readyz/mesh` answers. It never goes back to `false`.
     ready: AtomicBool,
     requests: Family<ResultLabel, Counter>,
@@ -96,6 +107,11 @@ impl CertificateState {
 
     /// The last certificate, which can be expired, with its key and its roots.
     pub fn current(&self) -> Option<Arc<Credentials>> {
+        self.held().map(|held| held.credentials)
+    }
+
+    /// The last certificate, as [`CertificateState::current`], with its configuration.
+    pub fn held(&self) -> Option<Held> {
         self.0
             .held
             .read()
@@ -106,6 +122,11 @@ impl CertificateState {
     /// The first certificate came, or the mode in force was `off` once.
     pub fn ready(&self) -> bool {
         self.0.ready.load(Ordering::Acquire)
+    }
+
+    /// The mode in force is `off`: no traffic waits for a certificate.
+    pub(crate) fn mode_is_off(&self) {
+        self.0.ready.store(true, Ordering::Release);
     }
 
     #[doc(hidden)]
@@ -119,18 +140,23 @@ impl CertificateState {
 
     fn install(&self, credentials: Credentials) {
         let new = Arc::new(credentials);
+        let receiver = new.receiver(Arc::new(DefaultTimeProvider)).ok();
+        let held = Held {
+            credentials: new.clone(),
+            receiver: receiver.map(Arc::new),
+        };
         let old = self
             .0
             .held
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .replace(new.clone());
+            .replace(held);
         self.0.ready.store(true, Ordering::Release);
         let label = |root: &String| RootLabel { root: root.clone() };
         for root in new.roots() {
             self.0.roots.get_or_create(&label(root)).set(1);
         }
-        for root in old.iter().flat_map(|old| old.roots()) {
+        for root in old.iter().flat_map(|old| old.credentials.roots()) {
             if !new.roots().contains(root) {
                 self.0.roots.remove(&label(root));
             }
@@ -187,11 +213,35 @@ impl Failure {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Answer {
-    certificate: String,
-    roots: String,
+/// Why a request has no complete answer: a fixed text, because the text of `error` and of its sources
+/// comes from other crates and can hold the names of the certificate.
+fn cause(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "no answer in 10 s"
+    } else if untrusted(error) {
+        "the certificate of the controller is not trusted"
+    } else {
+        "no connection to the controller"
+    }
+}
+
+/// `rustls` refused the certificate of the server.
+fn untrusted(error: &(dyn Error + 'static)) -> bool {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if let Some(rustls::Error::InvalidCertificate(_)) = error.downcast_ref() {
+            return true;
+        }
+        // The `source` of an `io::Error` is not the error that it holds, but the source of this one.
+        next = match error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+        {
+            Some(held) => Some(held),
+            None => error.source(),
+        };
+    }
+    false
 }
 
 /// Requests the first certificate at start, then renews it for the life of the process.
@@ -205,34 +255,38 @@ pub struct CertificateClient {
     failing: bool,
     /// The line of the certificate that expired is written.
     expired: bool,
+    /// The renewal of the certificate held, on the wall clock (since the Unix epoch).
+    renew_at: Duration,
     clock: Clock,
     check: Duration,
 }
 
 impl CertificateClient {
-    /// The client, or `None` when the mesh is off or there is no controller to ask.
+    /// The client of the sidecar API at `url`, which has a certificate of `ca`. With `server_name`,
+    /// this certificate must have that name and not the host of `url`.
     pub fn new(
-        config: &MeshConfig,
+        url: &str,
+        ca: &str,
+        server_name: Option<&str>,
+        token_file: PathBuf,
         state: CertificateState,
-    ) -> Result<Option<CertificateClient>, String> {
-        let Some(target) = config.target.as_ref().filter(|_| config.enabled) else {
-            return Ok(None);
-        };
-        Ok(Some(CertificateClient {
-            http: api_client(&target.ca, target.server_name.as_deref(), REQUEST_TIMEOUT)?,
-            url: format!("{}{ENDPOINT}", target.url),
-            token_file: target.token_file.clone(),
+    ) -> Result<CertificateClient, String> {
+        Ok(CertificateClient {
+            http: api_client(ca, server_name, REQUEST_TIMEOUT)?,
+            url: format!("{url}{ENDPOINT}"),
+            token_file,
             state,
             backoff: Backoff::default(),
             failing: false,
             expired: false,
+            renew_at: Duration::ZERO,
             clock: Arc::new(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
             }),
             check: CHECK,
-        }))
+        })
     }
 
     #[doc(hidden)]
@@ -261,21 +315,13 @@ impl CertificateClient {
     async fn fetch(&self) -> Result<Credentials, Failure> {
         // A new key for each request. The key of a refused request is dropped here.
         let key = MeshKey::generate().map_err(Failure::error)?;
-        // Read for every request: the kubelet rotates the token.
-        let token = read_token_capped(&self.token_file)
+        let body = request(key.public_key());
+        let response = post_json(&self.http, &self.url, &self.token_file, body)
             .await
-            .map_err(Failure::error)?;
-        let body = serde_json::json!({"public_key": STANDARD.encode(key.public_key())});
-        let response = self
-            .http
-            .post(&self.url)
-            .bearer_auth(token.trim())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.to_string())
-            .send()
-            .await
-            // Without the URL: it is the configured one, and nothing else is useful here.
-            .map_err(|e| Failure::error(e.without_url().to_string()))?;
+            .map_err(|e| match e {
+                PostError::Token(error) => Failure::error(error),
+                PostError::Http(error) => Failure::error(cause(&error)),
+            })?;
         let status = response.status();
         if status != StatusCode::OK {
             return Err(Failure {
@@ -287,7 +333,7 @@ impl CertificateClient {
             .await
             .map_err(|e| match e {
                 Body::TooLarge => Failure::invalid(format!("over {MAX_ANSWER} bytes")),
-                Body::Error(error) => Failure::error(error),
+                Body::Error(error) => Failure::error(cause(&error)),
             })?;
         let answer: Answer = serde_json::from_slice(&body)
             .map_err(|_| Failure::invalid("not the JSON of a certificate"))?;
@@ -309,7 +355,10 @@ impl CertificateClient {
         self.backoff.success();
         self.failing = false;
         self.expired = false;
-        renewal_delay((self.clock)(), not_after, rand::random_range(0.0..=1.0))
+        let now = (self.clock)();
+        let delay = renewal_delay(now, not_after, rand::random_range(0.0..=1.0));
+        self.renew_at = (now + delay).min(Duration::from_secs(not_after));
+        delay
     }
 
     /// The wait before the next try.
@@ -326,14 +375,14 @@ impl CertificateClient {
         )
     }
 
-    /// Waits for `delay`. The certificate can expire meanwhile: after failed requests, or before its
-    /// renewal when the clock jumped. In the second case, the wait ends.
+    /// Waits for `delay`. A clock that goes ahead does not wait for the renewal: the wait ends when
+    /// the wall clock is at `renew_at`. After a failed request, only `delay` counts.
     async fn wait(&mut self, delay: Duration) {
         let end = Instant::now() + delay;
         loop {
             let left = self.check_end();
             let now = Instant::now();
-            if now >= end || (left.is_zero() && !self.failing) {
+            if now >= end || (!self.failing && (self.clock)() >= self.renew_at) {
                 return;
             }
             let next = if left.is_zero() { self.check } else { left };

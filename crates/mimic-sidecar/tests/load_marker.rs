@@ -25,7 +25,7 @@ use mimic_core::Mode;
 use mimic_core::load::ticket::{self, Payload};
 use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig};
-use mimic_sidecar::listener::{Direction, OriginalDst, Shared, TunnelMetrics, spawn_listener};
+use mimic_sidecar::listener::{Direction, OriginalDst, TunnelMetrics, spawn_listener};
 use mimic_sidecar::load::{LoadConfig, Marker};
 use mimic_sidecar::mode::{Announced, ModeConfig, ModeState};
 use mimic_sidecar::red::ProxyMetrics;
@@ -352,7 +352,7 @@ async fn rig_meshed(
     let addr = listener.local_addr().unwrap();
     let dst = app.addr;
     let original: OriginalDst = Arc::new(move |_| Ok(dst));
-    let mut shared = Shared::new(vec![addr], tunnel, original)
+    let mut shared = common::shared(vec![addr], tunnel, original)
         .with_proxy_metrics(proxy)
         .with_discovery(discovery.tap());
     if enabled {
@@ -1633,7 +1633,7 @@ async fn ldt_22_isolated_mock_run_sends_zero_requests_to_canary_db_and_mirror_in
     let out_db_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let out_db_addr = out_db_listener.local_addr().unwrap();
     let db_shared = Arc::new(
-        Shared::new(
+        common::shared(
             vec![out_db_addr],
             tunnel.clone(),
             Arc::new(move |_| Ok(db_addr)),
@@ -1647,7 +1647,7 @@ async fn ldt_22_isolated_mock_run_sends_zero_requests_to_canary_db_and_mirror_in
     let out_http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let out_http_addr = out_http_listener.local_addr().unwrap();
     let http_shared = Arc::new(
-        Shared::new(
+        common::shared(
             vec![out_http_addr],
             tunnel.clone(),
             Arc::new(move |_| Ok(mirror_addr)),
@@ -1677,7 +1677,7 @@ async fn ldt_22_isolated_mock_run_sends_zero_requests_to_canary_db_and_mirror_in
     let in_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let in_addr = in_listener.local_addr().unwrap();
     let in_shared = Arc::new(
-        Shared::new(
+        common::shared(
             vec![in_addr],
             tunnel,
             Arc::new(move |_| Ok(inbound_app_addr)),

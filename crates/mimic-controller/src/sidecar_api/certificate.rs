@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use mimic_core::mesh::certificate::{MAX_REQUEST, requested_key};
+use mimic_core::mesh::certificate::{Answer, MAX_REQUEST, requested_key};
 use mimic_core::mesh::identity::{Application, Identity as MeshIdentity, TrustDomain};
 
 use super::*;
@@ -18,6 +18,12 @@ pub(super) const ENDPOINT: &str = "/v1/mesh/certificate";
 const NOT_READY: Refusal = Refusal {
     retry: Some("30"),
     ..UNAVAILABLE
+};
+
+/// The pod has no identity. It gets its mark only at its creation, so an earlier try is of no use.
+const NO_IDENTITY: Refusal = Refusal {
+    retry: Some("300"),
+    ..FORBIDDEN
 };
 
 /// What the certificate route needs. Absent with `MIMIC_MESH=off`.
@@ -83,11 +89,6 @@ impl CertificateMetrics {
     }
 }
 
-struct Certificate {
-    leaf: String,
-    roots: String,
-}
-
 impl Certificates {
     /// The identity of `pod`, a pod of the cache in `namespace`. `None`: it has no application.
     fn identity(&self, namespace: &str, pod: &Pod) -> Option<MeshIdentity> {
@@ -132,9 +133,7 @@ impl SidecarApi {
             reason,
         );
         match outcome {
-            Ok(Certificate { leaf, roots }) => {
-                Json(json!({ "certificate": leaf, "roots": roots })).into_response()
-            }
+            Ok(answer) => Json(answer).into_response(),
             Err(refusal) => refusal.into_response(),
         }
     }
@@ -146,7 +145,7 @@ impl SidecarApi {
         peer: Option<std::net::IpAddr>,
         body: Body,
         caller: &mut Caller,
-    ) -> Result<Certificate, Refusal> {
+    ) -> Result<Answer, Refusal> {
         self.admit(peer)?;
         let Identity {
             namespace,
@@ -155,7 +154,7 @@ impl SidecarApi {
             ..
         } = self.authenticate(headers, peer, caller).await?
         else {
-            return Err(FORBIDDEN);
+            return Err(NO_IDENTITY);
         };
         let body = read_body(body, MAX_REQUEST).await?;
         let public_key = requested_key(&body).map_err(invalid)?;
@@ -165,7 +164,7 @@ impl SidecarApi {
             caller.error = Some("the pod is not in the pod cache".to_string());
             return Err(UNAVAILABLE);
         };
-        let identity = certificates.identity(&namespace, &pod).ok_or(FORBIDDEN)?;
+        let identity = certificates.identity(&namespace, &pod).ok_or(NO_IDENTITY)?;
         caller.application = Some(identity.application.name().to_string());
         let Some(authority) = certificates.authority.get() else {
             caller.error = Some("the mesh authority is not ready".to_string());
@@ -174,13 +173,13 @@ impl SidecarApi {
         // ECDSA is CPU work: not on the threads that serve the webhook.
         let signed = tokio::task::spawn_blocking(move || {
             let leaf = authority.sign(&public_key, &identity, SystemTime::now())?;
-            Ok(Certificate {
-                leaf: leaf.pem(),
+            Ok(Answer {
+                certificate: leaf.pem(),
                 roots: authority.roots().to_string(),
             })
         });
         match signed.await {
-            Ok(Ok(certificate)) => Ok(certificate),
+            Ok(Ok(answer)) => Ok(answer),
             Ok(Err(SignError::Key)) => Err(invalid("public_key")),
             Ok(Err(SignError::Authority(error))) => {
                 caller.error = Some(error.to_string());

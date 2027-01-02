@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use certificate_api::{Authority, IDENTITY, leaf, uri};
+use certificate_api::{Authority, IDENTITY, leaf};
 use common::admission::{App, contract, full_queue, hold_slot, inbound, rig, spawn_call};
 use common::mesh_pods::{H1Client, Svc, h2_call, mesh_state, meshed};
 use common::{
@@ -240,9 +240,7 @@ async fn prx_35_outbound_requests_do_not_count() {
 
 fn credentials(authority: &Authority, id: &str) -> Credentials {
     let key = MeshKey::generate().unwrap();
-    let mut params = leaf(24 * 3600);
-    params.subject_alt_names = vec![uri(id)];
-    let cert = authority.sign(&params, key.public_key());
+    let cert = authority.sign(&leaf(id, 24 * 3600), key.public_key());
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     Credentials::accept(&key, &cert, &authority.pem, now.as_secs()).unwrap()
 }

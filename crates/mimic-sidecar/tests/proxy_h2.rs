@@ -196,7 +196,7 @@ async fn prx_04_unary_grpc_keeps_message_and_trailers() {
         }
     })
     .await;
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let mut sender = client(f.addr).await;
     let req = Request::post("http://greeter.example:50051/helloworld.Greeter/SayHello")
         .header("content-type", "application/grpc")
@@ -245,12 +245,12 @@ async fn prx_04_unary_grpc_keeps_message_and_trailers() {
     assert_eq!(line["bytes_out"], 8);
     counted(
         &f.metrics,
-        "mimic_http_requests_total{direction=\"outbound\",protocol=\"h2\",authority=\"greeter.example:50051\",status_class=\"2xx\"} 1",
+        &common::on_side("mimic_http_requests_total{direction=\"outbound\",protocol=\"h2\",authority=\"greeter.example:50051\",status_class=\"2xx\"} 1"),
     )
     .await;
     counted(
         &f.metrics,
-        "mimic_proxy_connections_total{direction=\"outbound\",protocol=\"h2\"",
+        &common::on_side("mimic_proxy_connections_total{direction=\"outbound\",protocol=\"h2\""),
     )
     .await;
 }
@@ -275,7 +275,7 @@ async fn prx_07_h2_destination_reset_resets_only_that_stream() {
         }
     })
     .await;
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let sender = client(f.addr).await;
     let call = |path: &'static str| {
         let mut sender = sender.clone();
@@ -305,7 +305,7 @@ async fn prx_07_h2_destination_reset_resets_only_that_stream() {
     assert_eq!(passed["result"], "ok");
     counted(
         &f.metrics,
-        "mimic_http_requests_total{direction=\"outbound\",protocol=\"h2\",authority=\"a.example\",status_class=\"none\"} 1",
+        &common::on_side("mimic_http_requests_total{direction=\"outbound\",protocol=\"h2\",authority=\"a.example\",status_class=\"none\"} 1"),
     )
     .await;
 }
@@ -315,7 +315,7 @@ async fn prx_07_h2_refused_destination_closes_without_a_byte() {
     // Every test that drives the sidecar captures: see `capture_logs`.
     let _logs = common::capture_logs();
     let dst = closed_port().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dst)).await;
+    let f = fixture(common::side(), move |_| Some(dst)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(PREFACE).await.unwrap();
     closed_by_peer(c).await;
@@ -325,7 +325,7 @@ async fn prx_07_h2_refused_destination_closes_without_a_byte() {
 async fn prx_23_h2_authority_wins_over_host() {
     let logs = capture_logs();
     let (addr, _) = dest(|_req: Request<Incoming>| async { Ok(Response::new(full("ok"))) }).await;
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let mut sender = client(f.addr).await;
     let req = Request::get("http://a.example/")
         .header("host", "b.example")
@@ -338,7 +338,7 @@ async fn prx_23_h2_authority_wins_over_host() {
     res.into_body().collect().await.unwrap();
     counted(
         &f.metrics,
-        "mimic_http_requests_total{direction=\"outbound\",protocol=\"h2\",authority=\"a.example\",status_class=\"2xx\"} 1",
+        &common::on_side("mimic_http_requests_total{direction=\"outbound\",protocol=\"h2\",authority=\"a.example\",status_class=\"2xx\"} 1"),
     )
     .await;
     let lines = logs.access_exactly(1).await;
@@ -385,7 +385,7 @@ async fn prx_16_h2_adds_no_content_length() {
         }
     })
     .await;
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let tcp = TcpStream::connect(f.addr).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
         .handshake::<_, Unsized>(TokioIo::new(tcp))
@@ -434,7 +434,7 @@ async fn prx_19_h2_silent_destination_is_waited_for_without_timeout() {
     let _logs = common::capture_logs();
     let silent = silent().await;
     let (live, _) = dest(|_| async { Ok(Response::new(full("ok"))) }).await;
-    let f = fixture(Direction::Outbound, move |_| Some(silent)).await;
+    let f = fixture(common::side(), move |_| Some(silent)).await;
     let mut sender = client(f.addr).await;
     let req = Request::get("http://silent.example/")
         .body(full(""))
@@ -448,7 +448,7 @@ async fn prx_19_h2_silent_destination_is_waited_for_without_timeout() {
         "still pending, not failed"
     );
     // Other destinations are served meanwhile.
-    let g = fixture(Direction::Outbound, move |_| Some(live)).await;
+    let g = fixture(common::side(), move |_| Some(live)).await;
     let mut other = client(g.addr).await;
     let req = Request::get("http://live.example/").body(full("")).unwrap();
     let response = tokio::time::timeout(TIMEOUT, other.send_request(req))
@@ -465,7 +465,7 @@ async fn prx_19_h2_client_closing_releases_the_destination_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted = tokio::spawn(async move { listener.accept().await.unwrap().0 });
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(PREFACE).await.unwrap();
     // An empty SETTINGS frame, then a request that is never answered.
@@ -499,7 +499,7 @@ const MALFORMED: &[u8] =
 async fn prx_22_malformed_h2_is_answered_with_goaway_and_logged_as_rejected() {
     let logs = capture_logs();
     let (addr, _) = dest(|_| async { Ok(Response::new(full(""))) }).await;
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(PREFACE).await.unwrap();
     c.write_all(MALFORMED).await.unwrap();
@@ -531,9 +531,9 @@ async fn prx_22_malformed_h2_is_answered_with_goaway_and_logged_as_rejected() {
     }
     counted(
         &f.metrics,
-        &format!(
+        &common::on_side(&format!(
             "mimic_http_requests_total{{direction=\"outbound\",protocol=\"h2\",authority=\"{addr}\",status_class=\"none\"}} 1"
-        ),
+        )),
     )
     .await;
 }

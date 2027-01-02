@@ -164,7 +164,7 @@ warning below gives one exception), and refuses these requests:
 - a change, an addition or a removal of this annotation on a pod that exists, also through its status or its binding;
 - the same for the label `mimic.platform.io/gateway`, which selects the pods of a [gateway](Gateway);
 - a change of the label `mimic.platform.io/application` on a pod with the annotation;
-- the label `mimic.platform.io/mesh-tls` on each new pod.
+- the label `mimic.platform.io/mesh-tls` on a new pod whose sidecar cannot read encrypted connections, and a change of this label.
 
 > **Warning: a user of `mesh.trustedSchedulers` can choose the application of each pod that has no node yet.** The policy does not
 > check the bindings of these users, and the API server copies the annotations and the labels of a binding to the pod. The

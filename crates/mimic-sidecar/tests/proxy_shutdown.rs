@@ -164,7 +164,7 @@ async fn prx_13_idle_http1_connection_is_closed() {
         });
         addr
     };
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n")
         .await
@@ -270,7 +270,7 @@ async fn sees_closed(s: &mut TcpStream) -> bool {
 async fn prx_20_grace_expiry_closes_tunnels_detections_and_pending_exchanges() {
     let logs = common::capture_logs();
     let (dest, mut accepted) = handing_destination().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dest)).await;
+    let f = fixture(common::side(), move |_| Some(dest)).await;
 
     // An opaque tunnel, carrying bytes.
     let mut tunnel = TcpStream::connect(f.addr).await.unwrap();
@@ -347,7 +347,7 @@ async fn prx_20_grace_expiry_closes_tunnels_detections_and_pending_exchanges() {
 async fn prx_20_drain_returns_zero_when_everything_ended_in_time() {
     let _logs = common::capture_logs();
     let echo = common::echo_server().await;
-    let f = fixture(Direction::Outbound, move |_| Some(echo)).await;
+    let f = fixture(common::side(), move |_| Some(echo)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"\x00\x01hi").await.unwrap();
     let mut buf = [0u8; 4];

@@ -39,11 +39,11 @@ pub fn uri(id: &str) -> SanType {
     SanType::URI(id.try_into().unwrap())
 }
 
-/// A certificate of the form of §7.13 "Leaf certificate" that ends in `lifetime` seconds.
-pub fn leaf(lifetime: u64) -> CertificateParams {
+/// A certificate of the form of §7.13 "Leaf certificate" for `id` that ends in `lifetime` seconds.
+pub fn leaf(id: &str, lifetime: u64) -> CertificateParams {
     let mut params = CertificateParams::default();
     params.distinguished_name = DistinguishedName::new();
-    params.subject_alt_names = vec![uri(IDENTITY)];
+    params.subject_alt_names = vec![uri(id)];
     params.is_ca = IsCa::ExplicitNoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![

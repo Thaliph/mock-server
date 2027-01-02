@@ -17,6 +17,7 @@ mod router;
 mod serve;
 mod signal;
 mod store;
+mod tls_signals;
 
 #[cfg(test)]
 mod tests;
@@ -25,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mimic_core::mesh::tls::{ModeTracker, TlsMode};
@@ -43,6 +44,7 @@ use crate::discovery::Target;
 use signal::Signals;
 
 pub(crate) use admit::{Admitter, Slot};
+pub(crate) use dial::Dialed;
 pub use follow::Follower;
 pub(crate) use gate::{Gate, Progress};
 pub(crate) use metrics::{INVALID_BACKEND, NO_BACKEND, REDIRECT_BACKEND};
@@ -56,6 +58,7 @@ pub(crate) use serve::{
     execute_route, field_list, head_kind, own_answer, redirect_answer, request_parts, serve,
     strip_headers, strip_hop_by_hop,
 };
+pub use tls_signals::MeshTlsSignals;
 
 const MESH_VAR: &str = "MIMIC_MESH";
 const TLS_VAR: &str = "MIMIC_MESH_TLS";
@@ -590,10 +593,13 @@ struct Inner {
     pod: Option<String>,
     /// Set once a view is held: readiness stays.
     seen: AtomicBool,
+    certificate: OnceLock<certificate::CertificateState>,
     /// The pod's admission contract, from the view held (spec §4.1 "Admission contract").
     admitter: Admitter,
     /// `mimic_admission_*` (spec §4.1 "Signals").
     signals: Signals,
+    /// `mimic_mesh_tls_*` (spec §9).
+    tls_signals: MeshTlsSignals,
 }
 
 /// The view held by the sidecar, shared between the client, the listeners and the probes.
@@ -655,8 +661,10 @@ impl MeshState {
                 config.retry_buffer,
             ),
             seen: AtomicBool::new(false),
+            certificate: OnceLock::new(),
             admitter: Admitter::new(),
             signals: Signals::default(),
+            tls_signals: MeshTlsSignals::default(),
         }))
     }
 
@@ -706,6 +714,12 @@ impl MeshState {
     /// `SIGTERM` came: no copy starts any more (spec §7.9 "Mirrors").
     pub fn stop(&self) {
         self.0.env.stop();
+    }
+
+    /// The counters and the lines of the mesh connections, in the two directions. A process that opens
+    /// or accepts them registers it.
+    pub fn tls_signals(&self) -> &MeshTlsSignals {
+        &self.0.tls_signals
     }
 
     pub(crate) fn env(&self) -> &MeshEnv {
@@ -800,6 +814,12 @@ impl MeshState {
         self.0.opaque_ports.contains(&port)
     }
 
+    /// The certificate whose readiness (`/readyz/mesh`) does not wait any more once a view says
+    /// `off` (spec §7.13 "Readiness").
+    pub fn set_certificate(&self, certificate: certificate::CertificateState) {
+        let _ = self.0.certificate.set(certificate);
+    }
+
     /// The target mesh TLS mode in force (spec §7.13, MTL-41).
     pub fn current_tls_mode(&self) -> TlsMode {
         lock(&self.0.tls).tracker.current()
@@ -884,11 +904,22 @@ impl MeshState {
                     let now = tls.now();
                     tls.tracker.apply_view(mode, now, false);
                 }
+                if tls.tracker.current() == TlsMode::Off
+                    && let Some(certificate) = self.0.certificate.get()
+                {
+                    certificate.mode_is_off();
+                }
                 view
             } else if view.format == FORMAT
                 && let Some(prev_v2) = tls.last_v2.as_ref()
             {
-                Arc::new(merge_format1_onto_format2(&view, prev_v2))
+                let whole = if view.mesh { &view } else { prev_v2 }.services.len();
+                let merged = merge_format1_onto_format2(&view, prev_v2, &self.0.limits);
+                let left_out = whole - merged.services.len();
+                if left_out > 0 {
+                    tracing::warn!(target: "mesh", left_out, etag, "mesh view truncated");
+                }
+                Arc::new(merged)
             } else {
                 view
             }
@@ -1162,16 +1193,22 @@ impl MeshState {
         }
     }
 
-    /// Writes the view held to the state file; a failure is a warning and nothing else.
+    /// Writes the view held to the state file; a failure is a warning and nothing else. The next
+    /// start reads the file with the same bounds: a view that it would refuse does not replace the
+    /// last one, which holds the mode (spec §7.13 "Saved view").
     pub(crate) async fn save(&self, view: &View) {
         let path = self.0.state_file.clone();
         if path.as_os_str().is_empty() {
             return;
         }
         let json = view.to_json();
-        let written = tokio::task::spawn_blocking(move || store::write(&path, unix_now(), &json))
-            .await
-            .unwrap_or_else(|_| Err("write task failed".to_string()));
+        let limits = self.0.limits.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            View::from_json(&json, &limits)?;
+            store::write(&path, unix_now(), &json)
+        })
+        .await
+        .unwrap_or_else(|_| Err("write task failed".to_string()));
         if let Err(reason) = written {
             tracing::warn!(target: "mesh", reason, "mesh state not saved");
         }

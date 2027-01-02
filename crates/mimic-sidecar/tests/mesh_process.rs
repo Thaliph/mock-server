@@ -1,4 +1,4 @@
-//! MSH-31, MSH-35, MSH-36 and MSH-37 on the real binary against a fake sidecar API: exit codes,
+//! MSH-31, MSH-35, MSH-36, MSH-37 and MTL-11 on the real binary against a fake sidecar API: exit codes,
 //! readiness, and a restart with the controller silent (spec §7.9, §8 "Mode state").
 
 #[path = "common/mesh_api.rs"]
@@ -228,4 +228,43 @@ async fn adm_28_the_binary_warns_once_when_no_view_comes() {
     wait_status(process.admin_addr(), "/readyz", 200, Duration::from_secs(5));
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(process.logs().iter().filter(|v| unknown(v)).count(), 0);
+}
+
+/// A view of format 2 with this mode of the mesh connections.
+fn view_v2(mode: &str) -> String {
+    serde_json::json!({
+        "cluster": "local", "format": 2, "generations": {}, "identities": {}, "mesh": true,
+        "mode": "discovery", "pending": {}, "services": {}, "tls": {"mode": mode},
+    })
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mtl_11_a_view_with_off_makes_a_sidecar_without_a_certificate_ready() {
+    // The start value encrypts, or the saved view does. The controller gives no certificate.
+    for (start, saved) in [("permissive", None), ("off", Some("strict"))] {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(mode) = saved {
+            persist(dir.path(), &view_v2(mode), unix_now());
+        }
+        // A view that still encrypts changes nothing; the next one says `off`.
+        let api = mesh_api(
+            vec![Reply::View(view_v2("permissive"), "\"2-a\"")],
+            Reply::Hold,
+        )
+        .await;
+        let mut process = sidecar(&api, dir.path(), &[("MIMIC_MESH_TLS", start)]);
+        let admin = process.admin_addr();
+        process.wait_log(Duration::from_secs(10), |v| {
+            v["message"] == "mesh view applied" && v["etag"] == "\"2-a\""
+        });
+        assert_eq!(http_get(admin, "/readyz/mesh").0, 503, "{start} {saved:?}");
+        drop(process);
+
+        let api = mesh_api(vec![Reply::View(view_v2("off"), "\"2-b\"")], Reply::Hold).await;
+        let mut process = sidecar(&api, dir.path(), &[("MIMIC_MESH_TLS", start)]);
+        let admin = process.admin_addr();
+        wait_status(admin, "/readyz/mesh", 200, Duration::from_secs(5));
+        assert_eq!(http_get(admin, "/readyz/mesh").1, "ready\n");
+    }
 }

@@ -124,7 +124,7 @@ async fn prx_03_chunked_bodies_and_trailers_pass_through() {
         tx.send(got).unwrap();
         s.write_all(response).await.unwrap();
     });
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(request).await.unwrap();
     let got = tokio::time::timeout(TIMEOUT, seen.recv())
@@ -165,7 +165,7 @@ async fn prx_03_host_naming_another_server_still_goes_to_the_original_destinatio
     let response: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
     let mut dest = scripted(vec![response], 0).await;
     let addr = dest.addr;
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     let request: &[u8] = b"GET http://elsewhere.example:9/x HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n";
     c.write_all(request).await.unwrap();
@@ -221,7 +221,7 @@ async fn prx_06_websocket_upgrade_carries_bytes_both_ways() {
 async fn prx_06_connect_answered_200_carries_bytes_both_ways() {
     let reply: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
     let addr = upgrading(reply).await;
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"CONNECT db.example:5432 HTTP/1.1\r\nHost: db.example:5432\r\n\r\n")
         .await
@@ -242,7 +242,7 @@ async fn prx_06_connect_answered_200_carries_bytes_both_ways() {
 #[tokio::test]
 async fn prx_07_refused_destination_closes_the_client_without_a_byte() {
     let dead = closed_port().await;
-    let f = fixture(Direction::Outbound, move |_| Some(dead)).await;
+    let f = fixture(common::side(), move |_| Some(dead)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .await
@@ -319,7 +319,7 @@ async fn prx_11_idle_keep_alive_connection_carries_the_next_request_after_35_sec
     let r: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     let dest = scripted(vec![r, r], 0).await;
     let addr = dest.addr;
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\n")
         .await
@@ -366,7 +366,7 @@ async fn prx_11_destination_closing_an_idle_keep_alive_connection_reaches_the_cl
         tokio::time::sleep(Duration::from_millis(500)).await;
         drop(s);
     });
-    let f = fixture(Direction::Outbound, move |_| Some(addr)).await;
+    let f = fixture(common::side(), move |_| Some(addr)).await;
     let mut c = TcpStream::connect(f.addr).await.unwrap();
     c.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
         .await

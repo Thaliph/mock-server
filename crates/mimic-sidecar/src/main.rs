@@ -244,18 +244,26 @@ async fn run(
     let certificate = mesh.enabled.then(|| {
         let state = CertificateState::new(mesh_tls);
         state.register(&mut metrics);
-        state
-    });
-    let receiver = mesh.enabled.then(|| {
-        let state = mimic_sidecar::mesh::receiver::ReceiverState::new();
-        state.register(&mut metrics);
-        state
-    });
-    let certificates = match &certificate {
-        Some(state) => {
-            CertificateClient::new(&mesh, state.clone()).map_err(std::io::Error::other)?
+        if let Some(mesh) = &mesh_state {
+            mesh.set_certificate(state.clone());
         }
-        None => None,
+        state
+    });
+    if let Some(mesh) = &mesh_state {
+        mesh.tls_signals().register(&mut metrics);
+    }
+    let certificates = match (&certificate, &mesh.target) {
+        (Some(state), Some(target)) => Some(
+            CertificateClient::new(
+                &target.url,
+                &target.ca,
+                target.server_name.as_deref(),
+                target.token_file.clone(),
+                state.clone(),
+            )
+            .map_err(std::io::Error::other)?,
+        ),
+        _ => None,
     };
     let follower = match &mesh_state {
         Some(state) => {
@@ -343,9 +351,6 @@ async fn run(
         shared = shared
             .with_mesh_certificate(cert.clone())
             .with_mesh_tls(mesh_tls);
-    }
-    if let Some(receiver) = &receiver {
-        shared = shared.with_mesh_receiver(receiver.clone());
     }
     let shared = Arc::new(shared);
     // The listeners stop accepting and the relays wind down on the signal.

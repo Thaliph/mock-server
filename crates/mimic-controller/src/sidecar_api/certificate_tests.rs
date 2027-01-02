@@ -144,6 +144,11 @@ async fn request_to(router: &Router, mut request: Request<Body>) -> Answer {
     }
 }
 
+/// The refusal of a pod with no identity.
+fn no_identity() -> (u16, Option<String>) {
+    (403, Some("300".to_string()))
+}
+
 struct Rig {
     api: Arc<SidecarApi>,
     router: Router,
@@ -360,7 +365,7 @@ async fn mtl_04_each_refusal_has_its_answer() {
     assert_eq!(rig.reviews.lock().unwrap().len(), reviews, "no review");
     // A token without a pod, as the one that is bound to a Secret, and claims with no UID.
     for bad in ["no-claim", "ns|shop|p|t"] {
-        assert_eq!(rig.refusal(bad).await, (403, None), "{bad}");
+        assert_eq!(rig.refusal(bad).await, no_identity(), "{bad}");
     }
     // The body is not read for these callers.
     let unread = "x".repeat(MAX_REQUEST + 1);
@@ -497,7 +502,6 @@ async fn mtl_57_the_pod_is_found_by_namespace_name_and_uid() {
 #[tokio::test]
 async fn mtl_57_a_pod_with_no_application_is_forbidden() {
     let rig = rig(|_| {});
-    let no = (403, None);
     for (at, mark) in [
         ("none", None),
         ("invalid", Some("Not_A_Name")),
@@ -507,7 +511,11 @@ async fn mtl_57_a_pod_with_no_application_is_forbidden() {
         rig.put("shop", at, pod(at, mark, "cart-1"));
     }
     for name in ["none", "invalid", "load"] {
-        assert_eq!(rig.refusal(&token("shop", name, name)).await, no, "{name}");
+        assert_eq!(
+            rig.refusal(&token("shop", name, name)).await,
+            no_identity(),
+            "{name}"
+        );
     }
 }
 
@@ -569,16 +577,16 @@ async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
     }
     for name in ["other", "api", "lost", "set", "hash", "plain"] {
         let token = token("shop", name, "g");
-        assert_eq!(rig.refusal(&token).await, (403, None), "{name}");
+        assert_eq!(rig.refusal(&token).await, no_identity(), "{name}");
     }
     // Excluded namespaces never get a gateway certificate even if listed in MIMIC_GATEWAY_NAMESPACES (#933).
     for namespace in ["mimic-system", "kube-system"] {
         let token = token(namespace, "marked", "g");
-        assert_eq!(rig.refusal(&token).await, (403, None), "{namespace}");
+        assert_eq!(rig.refusal(&token).await, no_identity(), "{namespace}");
     }
     // `risk` is not in `MIMIC_GATEWAY_NAMESPACES`.
     let token = token("risk", "web", "g");
-    assert_eq!(rig.refusal(&token).await, (403, None));
+    assert_eq!(rig.refusal(&token).await, no_identity());
 }
 
 #[tokio::test]

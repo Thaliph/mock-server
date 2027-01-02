@@ -306,10 +306,7 @@ pub fn build_format(
     let winners = Winners::new(&snapshot.configs);
     let mut fit = Fit {
         bytes,
-        endpoints: 0,
-        skipped: Vec::new(),
-        truncated: 0,
-        identities_truncated: 0,
+        ..Fit::default()
     };
     for key in wanted_services {
         let Some((ns, name)) = key.split_once('/') else {
@@ -347,12 +344,15 @@ pub fn build_format(
             }
             sv
         });
-        if let (Some(ids), Some(pend), Some(join)) = (&mut view.identities, &mut view.pending, join)
-        {
-            fit.place_v2(&mut view.services, ids, pend, &limits, key, sv, join);
+        if let (Some(ids), Some(join)) = (&mut view.identities, join) {
+            fit.place_v2(&mut view.services, ids, &limits, key, sv, join);
         } else {
             fit.place(&mut view.services, &limits, key, sv);
         }
+    }
+
+    if is_v2 {
+        view.pending = Some(fit.take_pending());
     }
 
     // Remove any route that names a Service left out by `Fit`.

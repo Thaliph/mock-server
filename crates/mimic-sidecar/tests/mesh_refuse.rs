@@ -15,7 +15,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mimic_runtime::metrics::Metrics;
-use mimic_sidecar::listener::{Direction, OriginalDst, Shared, TunnelMetrics, spawn_listener};
+use mimic_sidecar::listener::{Direction, OriginalDst, TunnelMetrics, spawn_listener};
 use mimic_sidecar::mesh::{MeshConfig, MeshState};
 use mimic_sidecar::red::ProxyMetrics;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -40,7 +40,7 @@ async fn start(target: SocketAddr, mesh: Option<&MeshState>) -> Rig {
     let at = target.clone();
     let original: OriginalDst = Arc::new(move |_| Ok(*at.lock().unwrap()));
     let proxy = ProxyMetrics::register(&mut metrics, 50);
-    let mut shared = Shared::new(vec![addr], tunnel, original).with_proxy_metrics(proxy);
+    let mut shared = common::shared(vec![addr], tunnel, original).with_proxy_metrics(proxy);
     if let Some(state) = mesh {
         state.register(&mut metrics);
         shared = shared.with_mesh(state.clone());

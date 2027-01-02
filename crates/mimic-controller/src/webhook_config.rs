@@ -7,6 +7,7 @@ use std::time::Duration;
 use k8s_openapi::api::core::v1::ResourceRequirements;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use mimic_core::inject::InjectConfig;
+use mimic_core::mesh::tls::TlsMode;
 use mimic_core::mesh::view::Limits;
 use mimic_runtime::config::{ConfigError, Env};
 
@@ -31,6 +32,8 @@ pub struct WebhookConfig {
     pub secret: String,
     pub configuration: String,
     pub inject: InjectConfig,
+    /// `MIMIC_MESH_TLS` of the controller, which the sidecars get as their start value.
+    pub mesh_tls: TlsMode,
 }
 
 impl WebhookConfig {
@@ -66,6 +69,7 @@ impl WebhookConfig {
                 mesh_env: mesh_env(&mesh),
                 mesh: mesh.enabled,
             },
+            mesh_tls: mesh.tls_mode,
         })
     }
 }

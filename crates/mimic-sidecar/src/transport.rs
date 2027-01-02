@@ -63,6 +63,17 @@ impl Socket {
         }
     }
 
+    /// The same socket, reading `prefix` before anything from it.
+    pub fn replaying(&self, prefix: Vec<u8>) -> Self {
+        Self {
+            tcp: self.tcp.clone(),
+            prefix: Arc::new(Mutex::new(Prefix {
+                bytes: prefix,
+                taken: 0,
+            })),
+        }
+    }
+
     pub fn tcp(&self) -> &TcpStream {
         &self.tcp
     }

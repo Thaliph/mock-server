@@ -19,11 +19,50 @@ pub mod trace;
 
 use http_body_util::Full;
 use hyper::body::Bytes;
+use mimic_core::mesh::tls::TlsMode;
 use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::listener::{Direction, OriginalDst, Shared, TunnelMetrics, spawn_listener};
+use mimic_sidecar::mesh::certificate::CertificateState;
 use mimic_sidecar::red::ProxyMetrics;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+/// With this variable (`off`, `permissive`), each inbound listener of these helpers has the receiver
+/// of the mesh in that mode, as the sidecar of an injected pod, and [`side`] is the inbound side. CI
+/// runs the suites of the connection layer again in the two modes (MTL-17).
+const RECEIVER_VAR: &str = "MIMIC_TEST_MESH_RECEIVER";
+
+fn receiver_mode() -> Option<TlsMode> {
+    let value = std::env::var(RECEIVER_VAR).ok()?;
+    Some(value.parse().expect(RECEIVER_VAR))
+}
+
+/// [`Shared::new`], with the receiver when the variable asks for it.
+pub fn shared(bound: Vec<SocketAddr>, metrics: TunnelMetrics, dst: OriginalDst) -> Shared {
+    let shared = Shared::new(bound, metrics, dst);
+    match receiver_mode() {
+        Some(mode) => shared
+            .with_mesh_certificate(CertificateState::new(mode))
+            .with_mesh_tls(mode),
+        None => shared,
+    }
+}
+
+/// The side of a test that is the same on both: outbound, or inbound with the receiver.
+pub fn side() -> Direction {
+    match receiver_mode() {
+        Some(_) => Direction::Inbound,
+        None => Direction::Outbound,
+    }
+}
+
+/// `line`, a metric of the outbound side, on [`side`].
+pub fn on_side(line: &str) -> String {
+    line.replace(
+        r#"direction="outbound""#,
+        &format!(r#"direction="{}""#, side().as_str()),
+    )
+}
 
 pub struct Fixture {
     pub addr: SocketAddr,
@@ -61,7 +100,7 @@ pub async fn fixture_budget(
         Arc::new(move |_| dst(addr).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
     let proxy = ProxyMetrics::register(&mut metrics, max_authorities);
     let shared =
-        Arc::new(Shared::new(vec![addr], tunnel_metrics, original_dst).with_proxy_metrics(proxy));
+        Arc::new(shared(vec![addr], tunnel_metrics, original_dst).with_proxy_metrics(proxy));
     spawn_listener(listener, direction, shared.clone());
     Fixture {
         addr,
@@ -84,7 +123,7 @@ pub async fn fixture_configured(
         Arc::new(move |_| dst(addr).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
     let proxy = ProxyMetrics::register(&mut metrics, 50);
     let shared = Arc::new(configure(
-        Shared::new(vec![addr], tunnel_metrics, original_dst).with_proxy_metrics(proxy),
+        shared(vec![addr], tunnel_metrics, original_dst).with_proxy_metrics(proxy),
     ));
     spawn_listener(listener, direction, shared.clone());
     Fixture {
@@ -109,7 +148,7 @@ pub async fn fixture_discovery(
     let proxy = ProxyMetrics::register(&mut metrics, 50);
     discovery.register(&mut metrics);
     let shared = Arc::new(
-        Shared::new(vec![addr], tunnel_metrics, original_dst)
+        shared(vec![addr], tunnel_metrics, original_dst)
             .with_proxy_metrics(proxy)
             .with_discovery(discovery.tap()),
     );
@@ -156,7 +195,7 @@ pub async fn fixture_mesh_on(
     let tunnel_metrics = TunnelMetrics::register(&mut metrics);
     let proxy = ProxyMetrics::register(&mut metrics, 50);
     state.register(&mut metrics);
-    let mut shared = Shared::new(vec![addr], tunnel_metrics, original_dst)
+    let mut shared = shared(vec![addr], tunnel_metrics, original_dst)
         .with_proxy_metrics(proxy)
         .with_mesh(state.clone());
     if let Some(discovery) = discovery {
@@ -218,6 +257,31 @@ pub async fn closed_by_peer(mut c: TcpStream) {
         .expect("closed in time")
         .unwrap_or(0);
     assert_eq!(n, 0);
+}
+
+/// Fails when a connection of this process polled a future again after its end: this panic ends the
+/// task of the connection, and nothing else shows it. Call it once before the connections: the
+/// result is the check.
+pub fn no_poll_after_the_end() -> impl Fn() {
+    static SEEN: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<String>>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (hook, sink) = (std::panic::take_hook(), seen.clone());
+        std::panic::set_hook(Box::new(move |info| {
+            let what = info.to_string();
+            if what.contains("resumed after completion") {
+                sink.lock().unwrap().push(what);
+            }
+            hook(info);
+        }));
+        seen
+    });
+    || {
+        // Not under the lock: the hook sees the panic of this assert too.
+        let seen = seen.lock().unwrap().len();
+        assert_eq!(seen, 0, "a finished future was polled again");
+    }
 }
 
 /// Captures this thread's logs as the sidecar writes them (JSON lines). The test runtime is
@@ -474,4 +538,11 @@ pub async fn read_all(c: &mut TcpStream) -> io::Result<Vec<u8>> {
         .await
         .expect("the end of the connection in time")?;
     Ok(out)
+}
+
+/// Closes `s` with a reset.
+pub fn reset(s: TcpStream) {
+    socket2::SockRef::from(&s)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
 }

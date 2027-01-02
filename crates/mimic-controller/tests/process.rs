@@ -1494,8 +1494,6 @@ fn mtl_02_the_controller_signs_for_a_pod_that_it_watches() {
 fn mtl_07_the_client_of_the_sidecar_gets_its_certificate_from_the_controller() {
     use base64::Engine;
     use mimic_core::mesh::tls::TlsMode;
-    use mimic_sidecar::discovery::Target;
-    use mimic_sidecar::mesh::MeshConfig;
     use mimic_sidecar::mesh::certificate::{CertificateClient, CertificateState};
     let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
     let url = format!("redis://{}", valkey.addr);
@@ -1515,22 +1513,16 @@ fn mtl_07_the_client_of_the_sidecar_gets_its_certificate_from_the_controller() {
     let dir = tempfile::tempdir().unwrap();
     let token_file = dir.path().join("token");
     std::fs::write(&token_file, "not-valid").unwrap();
-    let config = MeshConfig {
-        enabled: true,
-        target: Some(Target {
-            url: format!("https://{api}"),
-            ca: String::from_utf8(ca).unwrap(),
-            // The certificate of the controller names its Service, not this address.
-            server_name: Some("mimic.mimic-system.svc".to_string()),
-            token_file: token_file.clone(),
-            workload: "pay".to_string(),
-        }),
-        ..MeshConfig::default()
-    };
     let state = CertificateState::new(TlsMode::Permissive);
-    let client = CertificateClient::new(&config, state.clone())
-        .unwrap()
-        .unwrap();
+    let client = CertificateClient::new(
+        &format!("https://{api}"),
+        &String::from_utf8(ca).unwrap(),
+        // The certificate of the controller names its Service, not this address.
+        Some("mimic.mimic-system.svc"),
+        token_file.clone(),
+        state.clone(),
+    )
+    .unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.spawn(client.run(std::future::pending()));
 

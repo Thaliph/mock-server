@@ -86,8 +86,8 @@ All notable changes to mimic are documented in this file. The format follows
 - **Receiver of the mesh (step 7).** The inbound side of the sidecar now recognises mesh TLS 1.3 connections with ALPN
   `mimic-mesh/1`, checks the caller certificate and negotiated ALPN, logs `mesh_tls: true` and `peer` on access lines,
   treats a missing `close_notify` as a reset, and serves `503` `connect-failed` inside the encrypted stream when the
-  app refuses the connection. **The traffic between pods stays plain:** no pod carries the receiver mark yet, and callers
-  do not open mesh connections yet.
+  app refuses the connection. A new pod gets the label `mimic.platform.io/mesh-tls` if its sidecar can do this. **The traffic
+  between pods stays plain:** callers do not open mesh connections yet.
 - **Gateway.** An `HTTPRoute` rule can have the filter `RequestRedirect`, for example to send HTTP to HTTPS. The gateway
   answers the client itself. The sidecars still refuse a route with this filter.
 - **Gateway (#816).** The `HTTPS` listeners serve HTTP/2, so browsers and gRPC clients can use them. A backend that knows
@@ -115,7 +115,7 @@ All notable changes to mimic are documented in this file. The format follows
   value does not stop the injection or the mocks: the pod gets the annotation `mimic.platform.io/mesh-skipped`.
   - **Upgrade:** a new `ValidatingAdmissionPolicy`, `<release>-mesh-marks`, applies to each user. It refuses a false name on a new
     pod, and a change of the name or of the label `mimic.platform.io/gateway` on a pod that exists. It refuses the label
-    `mimic.platform.io/mesh-tls`, which a later version uses. It does not apply in the release namespace and in the `kube-*`
+    `mimic.platform.io/mesh-tls` on a pod whose sidecar cannot read encrypted connections. It does not apply in the release namespace and in the `kube-*`
     namespaces that mimic excludes. With `mesh.enabled: false`, there is no policy and no annotation.
   - **Upgrade, with another scheduler than the one of Kubernetes:** some schedulers, for example Volcano, copy the annotations of a
     pod to its binding. The policy refuses this binding, and the new injected pods stay `Pending`. Add the user of the
@@ -146,6 +146,8 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- **Mock.** The sidecar no longer panics at the end of its grace period when a client stopped inside the head of a request,
+  after 1 s of silence, with `MIMIC_MOCK_PASSTHROUGH` set. Only this connection was concerned, and it closes as the others do.
 - **`spec.mock.matchHeaders` also compares a header with many values (#1068).** A header with many values, such as a tenant,
   was not compared after three calls. A sample recorded before the header was in the list could answer in place of the
   sample with the right value.
