@@ -362,6 +362,11 @@ class E2eBaselineAndReportingTests(unittest.TestCase):
         self.assertIn("controller.status.podWindow=90s --set controller.status.interval=5s", body)
         self.assertIn("kubectl delete namespace disc-22 disc-22-client egr-19 --ignore-not-found --wait=false", body)
 
+    def test_875_mtc_09_sets_pod_window_for_isolation(self):
+        m = re.search(r"(?m)^sec_mtc_09\(\)\s*\{(.*?)(?=^sec_[a-z0-9_]+\(\)\s*\{)", self.e2e_text, re.S)
+        self.assertIsNotNone(m, "sec_mtc_09() not found")
+        self.assertIn("controller.status.podWindow=30s --set controller.status.interval=5s", m.group(1))
+
 
 if __name__ == "__main__":
     unittest.main()

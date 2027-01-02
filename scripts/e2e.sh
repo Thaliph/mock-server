@@ -5317,6 +5317,8 @@ kubectl delete namespace vm-18 --wait=false >/dev/null
 sec_mtc_09() {
 log "mtc_09: mock TCP policy relay, refuse (client-first and silent), passthrough, and CRD drop refusal"
 MTC_09_CLEANUP=1
+install --set controller.status.podWindow=30s --set controller.status.interval=5s >/dev/null || fail "mtc_09: helm upgrade failed"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
 ns_fresh mtc-09 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 local mtc09_ip mtc09_client mtc09_db_before mtc09_db_after mtc09_relayed mtc09_pt
 kubectl apply -f - >/dev/null <<YAML
