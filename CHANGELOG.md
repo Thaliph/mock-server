@@ -39,6 +39,12 @@ All notable changes to mimic are documented in this file. The format follows
   (up to 16 non-secret ASCII header names, delivered in `Mimic-Mock-Match-Headers` without pod restart). Allowlisted
   headers are kept in outbound request samples and compared as `request.header/<lower-name>` while built-in secret
   names, `spec.discovery.redact` names, value detectors and URL redaction remain enforced.
+- **Isolated e2e section baselines, 5-suite CI split, and `ci-ok` failure breakdown (#875).** `scripts/e2e.sh` now
+  splits the Kubernetes e2e suites into five shards (`core`, `discovery`, `mock`, `mesh`, `resilience`), adds
+  `--list-sections` / `--section <name>`, and resets Helm values to the baseline chart between sections when a prior
+  section installed overrides (`CHART_DIRTY` / `ensure_baseline_chart`). `ci-ok` now prints `FAILED:` vs `CANCELLED:`
+  job lists separately and writes a Markdown summary to `GITHUB_STEP_SUMMARY`. Added
+  `scripts/check-timing-flake.sh` to repeat timing-sensitive `cargo test` runs pinned to 2 CPUs (`taskset -c 0,1`).
 - **Per-stage discovery sample retention and truncation metrics (#987).** Sidecars now count `413`-stripped samples
   per direction in `mimic_discovery_samples_total{direction,result="stripped"}`, and the controller store now exposes
   `mimic_store_samples_total{direction,result}` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`,

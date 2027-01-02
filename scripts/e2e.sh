@@ -9,7 +9,8 @@
 #   INIT_IMAGE=ghcr.io/thaliph/mimic-init:$TAG  mimic-init image (built here unless SKIP_BUILD=1)
 #   CLUSTER=mimic-e2e                           kind cluster name
 #   NODE_IMAGE=kindest/node:v1.33.12@sha256:…    kind node image (default: kind's own)
-#   E2E_SUITE=all                               suite to run: all (default), core, discovery, or mesh-ha
+#   E2E_SUITE=all                               suite to run: all (default), core, discovery, mock, mesh, or resilience
+#   E2E_SECTION=                                optional single sec_* function to run standalone
 #   KEEP_CLUSTER=1                              keep the cluster afterwards (default: keep locally, delete in CI)
 set -Eeuo pipefail
 # A command that fails outside a condition ends the run: name it, so that no exit (141 from a SIGPIPE included) is
@@ -22,15 +23,22 @@ source scripts/e2e/lib.sh
 source scripts/e2e/mesh_marks.sh
 
 E2E_SUITE=${E2E_SUITE:-all}
+E2E_SECTION=${E2E_SECTION:-}
 LIST_SUITES=0
+LIST_SECTIONS=0
+USAGE="usage: $0 [--suite all|core|discovery|mock|mesh|resilience] [--section <sec_name>] [--list-suites] [--list-sections]"
 while (( $# > 0 )); do
   case "$1" in
     --list-suites)
       LIST_SUITES=1
       shift
       ;;
+    --list-sections)
+      LIST_SECTIONS=1
+      shift
+      ;;
     --suite)
-      (( $# >= 2 )) || { echo "usage: $0 [--suite all|core|discovery|mesh-ha] [--list-suites]" >&2; exit 2; }
+      (( $# >= 2 )) || { echo "$USAGE" >&2; exit 2; }
       E2E_SUITE=$2
       shift 2
       ;;
@@ -38,31 +46,63 @@ while (( $# > 0 )); do
       E2E_SUITE=${1#--suite=}
       shift
       ;;
+    --section)
+      (( $# >= 2 )) || { echo "$USAGE" >&2; exit 2; }
+      E2E_SECTION=$2
+      shift 2
+      ;;
+    --section=*)
+      E2E_SECTION=${1#--section=}
+      shift
+      ;;
     -h|--help)
-      echo "usage: $0 [--suite all|core|discovery|mesh-ha] [--list-suites]"
+      echo "$USAGE"
       exit 0
       ;;
     *)
-      echo "usage: $0 [--suite all|core|discovery|mesh-ha] [--list-suites]" >&2
+      echo "$USAGE" >&2
       exit 2
       ;;
   esac
 done
 
-SUITES=(core discovery mesh-ha)
+SUITES=(core discovery mock mesh resilience)
 SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_mesh_marks sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18 sec_trc_06)
-SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress sec_grpc sec_mock_load)
-SUITE_MESH_HA=(sec_mesh_lb sec_retries sec_gateway_routes sec_resilience sec_failure_modes sec_prod_valkey_ha)
+SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress)
+SUITE_MOCK=(sec_grpc sec_mock_load)
+SUITE_MESH=(sec_mesh_lb sec_retries sec_gateway_routes)
+SUITE_RESILIENCE=(sec_resilience sec_failure_modes sec_prod_valkey_ha)
+
+ALL_SECTIONS=("${SUITE_CORE[@]}" "${SUITE_DISCOVERY[@]}" "${SUITE_MOCK[@]}" "${SUITE_MESH[@]}" "${SUITE_RESILIENCE[@]}")
 
 if (( LIST_SUITES == 1 )); then
   printf '%s\n' "${SUITES[@]}"
   exit 0
 fi
 
+if (( LIST_SECTIONS == 1 )); then
+  printf '%s\n' "${ALL_SECTIONS[@]}"
+  exit 0
+fi
+
+if [[ -n $E2E_SECTION ]]; then
+  section_valid=0
+  for sec in "${ALL_SECTIONS[@]}"; do
+    if [[ $sec == "$E2E_SECTION" ]]; then
+      section_valid=1
+      break
+    fi
+  done
+  if (( section_valid == 0 )); then
+    echo "unknown E2E_SECTION: $E2E_SECTION (run --list-sections to see valid names)" >&2
+    exit 2
+  fi
+fi
+
 case "$E2E_SUITE" in
-  all|core|discovery|mesh-ha) ;;
+  all|core|discovery|mock|mesh|resilience) ;;
   *)
-    echo "unknown E2E_SUITE: $E2E_SUITE (expected: all, core, discovery, mesh-ha)" >&2
+    echo "unknown E2E_SUITE: $E2E_SUITE (expected: all, core, discovery, mock, mesh, resilience)" >&2
     exit 2
     ;;
 esac
@@ -264,13 +304,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
+CHART_DIRTY=0
 install() {
   # The injector must use the images under test too: otherwise injected pods pull the chart's default
   # mimic-init tag from the registry. Extra arguments are further helm flags. INSTALL_CHART: another chart directory.
+  if (( $# > 0 )) || [[ -n ${INSTALL_CHART:-} ]]; then
+    CHART_DIRTY=1
+  else
+    CHART_DIRTY=0
+  fi
   helm upgrade --install "$RELEASE" "${INSTALL_CHART:-deploy/helm/mimic}" -n "$NS" \
     --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
     --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
     "$@" --wait --timeout 4m && wait_for 60 controller_settled "$NS"
+}
+
+ensure_baseline_chart() {
+  if [[ ${CHART_DIRTY:-0} == 1 ]]; then
+    install >/dev/null
+    kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
+    admin_forward
+    ui_forward
+  fi
 }
 
 # admin_forward: (re)starts the port-forward to the controller's admin port on localhost:18081.
@@ -571,6 +626,81 @@ rty_count() {
   echo "$total"
 }
 
+# valkey_dump: every value of the store as text, whatever the type of the key.
+valkey_dump() {
+  local key kind
+  for key in $(kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw --scan --pattern 'mimic:v1:*'); do
+    kind=$(kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw TYPE "$key")
+    case $kind in
+      string) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw GET "$key" ;;
+      hash) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw HGETALL "$key" ;;
+      *) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw DUMP "$key" ;;
+    esac
+  done
+}
+
+# mtl_59_identities: each application has its own identity, also when all the pods use the service account `default`.
+mtl_59_identities() {
+  local d p want mode
+  ns_fresh mtl-59 mimic.platform.io/inject=enabled
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $d}
+spec:
+  selector: {matchLabels: {app: $d}}
+  template:
+    metadata: {labels: {app: $d$([[ $d != pay-canary ]] || printf ', %s' "$MTL_36_KEY/application: pay")}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+YAML
+  done
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 rollout status "deployment/$d" --timeout=3m >/dev/null || fail "mtl_59: $d is not ready"
+    p=$(live_pods mtl-59 app=$d)
+    want="spiffe://cluster.local/ns/mtl-59/app/${d%-canary}"
+    tls_line mtl-59 "$p" ".message == \"mesh certificate loaded\" and .identity == \"$want\"" || fail "mtl_59: the pod of $d has no certificate of $want"
+    # The mode is off: no pod waits for its certificate.
+    mode=$(sidecar_get mtl-59 "$p" /readyz/mesh) && [[ $mode == ready ]] || fail "mtl_59: /readyz/mesh of $d answers: $mode"
+  done
+  [[ $(kubectl -n mtl-59 get serviceaccounts -o jsonpath='{.items[*].metadata.name}') == default ]] || fail "mtl_59: mimic changed the service accounts"
+  kubectl delete namespace mtl-59 --wait=false >/dev/null
+  echo "mtl_59: three Deployments with one service account have the identities of two applications"
+}
+
+# ensure_disc_22_apps: creates disc-22 (users, MimicWorkload users-a/users-b) and disc-22-client (client) when sec_mock_load runs without sec_discovery_ctl.
+ensure_disc_22_apps() {
+  if kubectl -n disc-22 get deploy/users >/dev/null 2>&1 \
+    && kubectl -n disc-22 get mimicworkload users-a >/dev/null 2>&1 \
+    && kubectl -n disc-22-client get pod/client >/dev/null 2>&1; then
+    return 0
+  fi
+  ns_fresh disc-22-client
+  ns_fresh disc-22 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: users-a, namespace: disc-22}
+spec: {deployment: users, mode: discovery, discovery: {redact: [x-tenant-key, pin]}}
+---
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: users-b, namespace: disc-22}
+spec: {deployment: users, mode: discovery, discovery: {redact: [pin, badge]}}
+YAML
+  sleep 5
+  for ns in disc-22 disc-22-client; do
+    kubectl -n "$ns" create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
+  done
+  kubectl -n disc-22 apply -f scripts/e2e/apps/users.yaml >/dev/null
+  kubectl -n disc-22-client apply -f scripts/e2e/apps/front.yaml >/dev/null
+  kubectl -n disc-22 rollout status deploy/users --timeout=3m \
+    || { kubectl -n disc-22 describe pods -l app=users >&2 || true; fail "mck_19: deployment users did not roll out"; }
+  kubectl -n disc-22-client wait --for=condition=Ready pod/client --timeout=180s >/dev/null || fail "mck_19: client pod not Ready"
+}
+
 e2e_bootstrap() {
 WORK=$(mktemp -d)
 bash scripts/e2e/test_lib.sh >/dev/null
@@ -599,6 +729,7 @@ admin_forward
 [[ $(curl -s -o /dev/null -w '%{http_code}' localhost:18081/readyz) == 200 ]] || fail "fnd_09: /readyz not 200"
 curl -fs localhost:18081/metrics | grep '^mimic_build_info{component="controller",version="' >/dev/null \
   || fail "fnd_09: mimic_build_info missing"
+ui_forward
 
 # The chart defaults (the install above sets no replica count) and the controller NetworkPolicy. Admission
 # under the policy is exercised by every injection check below, which runs after this install.
@@ -1827,37 +1958,6 @@ echo "ha_08: meshed and plain pods called each other in both directions; $((SECO
 
 }
 
-# mtl_59_identities: each application has its own identity, also when all the pods use the service account `default`.
-mtl_59_identities() {
-  local d p want mode
-  ns_fresh mtl-59 mimic.platform.io/inject=enabled
-  for d in cart pay pay-canary; do
-    kubectl -n mtl-59 apply -f - >/dev/null <<YAML
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: $d}
-spec:
-  selector: {matchLabels: {app: $d}}
-  template:
-    metadata: {labels: {app: $d$([[ $d != pay-canary ]] || printf ', %s' "$MTL_36_KEY/application: pay")}}
-    spec:
-      terminationGracePeriodSeconds: 1
-      containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
-YAML
-  done
-  for d in cart pay pay-canary; do
-    kubectl -n mtl-59 rollout status "deployment/$d" --timeout=3m >/dev/null || fail "mtl_59: $d is not ready"
-    p=$(live_pods mtl-59 app=$d)
-    want="spiffe://cluster.local/ns/mtl-59/app/${d%-canary}"
-    tls_line mtl-59 "$p" ".message == \"mesh certificate loaded\" and .identity == \"$want\"" || fail "mtl_59: the pod of $d has no certificate of $want"
-    # The mode is off: no pod waits for its certificate.
-    mode=$(sidecar_get mtl-59 "$p" /readyz/mesh) && [[ $mode == ready ]] || fail "mtl_59: /readyz/mesh of $d answers: $mode"
-  done
-  [[ $(kubectl -n mtl-59 get serviceaccounts -o jsonpath='{.items[*].metadata.name}') == default ]] || fail "mtl_59: mimic changed the service accounts"
-  kubectl delete namespace mtl-59 --wait=false >/dev/null
-  echo "mtl_59: three Deployments with one service account have the identities of two applications"
-}
-
 sec_mesh_marks() {
 # --- Marks of the mesh (spec §7.13 "Marks", §12.55 MTL-36, MTL-59) -------------------------------------------------------
 # The policy admits mimic.platform.io/mesh-tls: "1" only alongside a valid application mark and mimic-sidecar. The functions of
@@ -2406,18 +2506,6 @@ wait_merged() {
     sleep 3
   done
   return 1
-}
-# valkey_dump: every value of the store as text, whatever the type of the key.
-valkey_dump() {
-  local key kind
-  for key in $(kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw --scan --pattern 'mimic:v1:*'); do
-    kind=$(kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw TYPE "$key")
-    case $kind in
-      string) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw GET "$key" ;;
-      hash) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw HGETALL "$key" ;;
-      *) kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- valkey-cli --raw DUMP "$key" ;;
-    esac
-  done
 }
 
 # The e2e apps (scripts/e2e/apps): B, the users API with two replicas behind the Service users, in an
@@ -3901,6 +3989,12 @@ kubectl -n grpc-28 rollout status deploy/grpc-b --timeout=3m >/dev/null \
 }
 
 sec_mock_load() {
+ensure_disc_22_apps
+CHART_DIRTY=1
+install --set controller.status.podWindow=90s --set controller.status.interval=5s >/dev/null || fail "mck_19: helm upgrade with podWindow=90s"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null || fail "mck_19: the controller did not roll out"
+admin_forward
+ui_forward
 log "mck_19: front in discovery calls users and an HTTPS provider; its egress is pulled"
 ensure_e2e_cas
 ensure_derived_python
@@ -4359,7 +4453,7 @@ CLUSTER=$CLUSTER TAG=$TAG IMAGE=$IMAGE INIT_IMAGE=$INIT_IMAGE scripts/e2e-load.s
 
 kubectl delete namespace mck-19 mck-19-provider --wait=false >/dev/null
 
-kubectl delete namespace disc-22 disc-22-client egr-19 --wait=false >/dev/null
+kubectl delete namespace disc-22 disc-22-client egr-19 --ignore-not-found --wait=false >/dev/null
 
 # --- MON-02 (spec §12.13, §10.7, #378): the Valkey exporter, and a sidecar's /metrics from another pod ----------------
 # The upgrade enables valkey.metrics: the Valkey pod restarts once. The scraper is a pod of the release namespace (the
@@ -5223,6 +5317,8 @@ kubectl delete namespace vm-18 --wait=false >/dev/null
 sec_mtc_09() {
 log "mtc_09: mock TCP policy relay, refuse (client-first and silent), passthrough, and CRD drop refusal"
 MTC_09_CLEANUP=1
+install --set controller.status.podWindow=30s --set controller.status.interval=5s >/dev/null || fail "mtc_09: helm upgrade failed"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
 ns_fresh mtc-09 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 local mtc09_ip mtc09_client mtc09_db_before mtc09_db_after mtc09_relayed mtc09_pt
 kubectl apply -f - >/dev/null <<YAML
@@ -9030,29 +9126,39 @@ echo "ha_14: the failover and the deletion of the primary kept the store, the re
 run_suite() {
   local sec
   for sec in "$@"; do
+    ensure_baseline_chart
     "$sec"
   done
 }
 
 e2e_bootstrap
-case "$E2E_SUITE" in
-  all)
-    run_suite "${SUITE_CORE[@]}"
-    run_suite "${SUITE_DISCOVERY[@]}"
-    # Reset ctl_21 podWindow=30s and e2e-load loadTest.enabled=true before mesh-ha.
-    install >/dev/null
-    kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
-    run_suite "${SUITE_MESH_HA[@]}"
-    ;;
-  core)
-    run_suite "${SUITE_CORE[@]}"
-    ;;
-  discovery)
-    run_suite "${SUITE_DISCOVERY[@]}"
-    ;;
-  mesh-ha)
-    run_suite "${SUITE_MESH_HA[@]}"
-    ;;
-esac
+if [[ -n $E2E_SECTION ]]; then
+  run_suite "$E2E_SECTION"
+else
+  case "$E2E_SUITE" in
+    all)
+      run_suite "${SUITE_CORE[@]}"
+      run_suite "${SUITE_DISCOVERY[@]}"
+      run_suite "${SUITE_MOCK[@]}"
+      run_suite "${SUITE_MESH[@]}"
+      run_suite "${SUITE_RESILIENCE[@]}"
+      ;;
+    core)
+      run_suite "${SUITE_CORE[@]}"
+      ;;
+    discovery)
+      run_suite "${SUITE_DISCOVERY[@]}"
+      ;;
+    mock)
+      run_suite "${SUITE_MOCK[@]}"
+      ;;
+    mesh)
+      run_suite "${SUITE_MESH[@]}"
+      ;;
+    resilience)
+      run_suite "${SUITE_RESILIENCE[@]}"
+      ;;
+  esac
+fi
 
-log "e2e passed on kubernetes $server (suite: $E2E_SUITE)"
+log "e2e passed on kubernetes $server (suite: ${E2E_SECTION:-$E2E_SUITE})"

@@ -15,8 +15,8 @@ hour, and remove a line when a script or a hook makes it impossible.
 
 - **Full CI takes about 35 minutes.** Run the same checks locally first: format, clippy, the tests of the crates that you touched, the
   fuzz target of a parser that you touched, and the scripts of the changed area.
-- **Most CI failures of our own came from tight time limits.** Run a new test with a time limit 20 times on 2 CPUs
-  (`taskset -c 0,1`) before the push.
+- **Most CI failures of our own came from tight time limits.** Run a new test with a time limit 10 to 20 times on 2 CPUs
+  (`scripts/check-timing-flake.sh -n 20 ...`, which pins `taskset -c 0,1`) before the push.
 - **e2e runs are serial on one machine.** `scripts/e2e*.sh` use fixed ports and one kubeconfig. Always set `CLUSTER=`. The cluster
   `mimic-e2e` belongs to the maintainer.
 - **A used cluster hides errors.** Before you trust an order of e2e sections, run once on a new cluster.

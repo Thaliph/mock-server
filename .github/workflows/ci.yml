@@ -643,7 +643,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        suite: [core, discovery, mesh-ha]
+        suite: [core, discovery, mock, mesh, resilience]
         k8s:
           # The Kubernetes floor of the supported range (INJ-17), and kind's default node image.
           - name: kubernetes-1.33
@@ -1068,6 +1068,9 @@ jobs:
       - name: All stages passed
         run: |
           fail=0
+          failed_jobs=()
+          cancelled_jobs=()
+          skipped_unexpected=()
           # check <job> <result> <gate>: the job succeeded, or it was skipped while its gate is off.
           # An empty gate (an ungated job, or a missing output) never accepts a skip.
           check() {
@@ -1076,10 +1079,20 @@ jobs:
               skipped)
                 if [ "$3" != false ]; then
                   echo "$1: skipped, but its gate is '$3'" >&2
+                  skipped_unexpected+=("$1")
                   fail=1
                 fi
                 ;;
-              *) echo "$1: $2" >&2; fail=1 ;;
+              cancelled)
+                echo "$1: cancelled" >&2
+                cancelled_jobs+=("$1")
+                fail=1
+                ;;
+              *)
+                echo "$1: $2" >&2
+                failed_jobs+=("$1")
+                fail=1
+                ;;
             esac
           }
           check changes "$CHANGES" ""
@@ -1110,4 +1123,17 @@ jobs:
           check fuzz "$FUZZ" "$GATE_FUZZ_HTTP1"
           check fuzz-discovery "$FUZZ_DISCOVERY" "$GATE_FUZZ_DISCOVERY"
           echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG chart-images=$GATE_CHART_IMAGES codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING e2e-compose=$GATE_E2E_COMPOSE vm-archive=$GATE_VM_ARCHIVE vm-boot=$GATE_VM_BOOT fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
+          if [ "$fail" -ne 0 ]; then
+            echo "FAILED: ${failed_jobs[*]:-none}" >&2
+            echo "CANCELLED: ${cancelled_jobs[*]:-none}" >&2
+            if [ "${#skipped_unexpected[@]}" -gt 0 ]; then
+              echo "SKIPPED_UNEXPECTED: ${skipped_unexpected[*]}" >&2
+            fi
+          fi
+          {
+            echo "### CI Summary"
+            echo "- **FAILED:** ${failed_jobs[*]:-none}"
+            echo "- **CANCELLED:** ${cancelled_jobs[*]:-none}"
+            echo "- **SKIPPED_UNEXPECTED:** ${skipped_unexpected[*]:-none}"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           exit "$fail"
