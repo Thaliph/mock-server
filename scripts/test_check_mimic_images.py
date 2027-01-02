@@ -270,11 +270,17 @@ class BuildProvenance(unittest.TestCase):
                                              "volumeMounts": [{"name": "mimic-trust", "mountPath": "/mimic"}]}]},
                 "status": {"phase": "Running"},
             })
+        # A Rollout pod can also carry a Deployment hash unrelated to its ReplicaSet.
+        for pod in items:
+            meta = pod["metadata"]
+            meta["labels"]["pod-template-hash"] = "unused"
+            meta["ownerReferences"] = [{"controller": True, "kind": "ReplicaSet", "name": meta["name"]}]
         result = subprocess.run(["helm", "template", "fixture", chart, "-f", "-"],
                                 input=json.dumps({"items": items}), text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         pods = json.loads(result.stdout.split("items: ", 1)[1])
-        self.assertEqual([pod["revision"] for pod in pods], ["ffbb", "aaaa"])
+        projected = runpy.run_path(str(SCRIPT))["pod_list"](pods)
+        self.assertEqual([pod.revision for pod in projected], ["aaaa", "ffbb"])
         self.assertTrue(pods[0]["trust_volume"])
         self.assertTrue(pods[0]["init_containers"][0]["mounts"][0]["trust_volume"])
 
