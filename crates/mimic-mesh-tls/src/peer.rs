@@ -11,7 +11,7 @@ use mimic_core::mesh::tls::Reason;
 use mimic_core::proxy::tls::Validity;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
-use rustls::crypto::{WebPkiSupportedAlgorithms, ring, verify_tls13_signature};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -67,7 +67,7 @@ impl Trust {
             return Err("each root expired");
         }
         let roots = Arc::new(store);
-        let provider = Arc::new(ring::default_provider());
+        let provider = Arc::new(crate::ring_provider());
         let algorithms = provider.signature_verification_algorithms;
         let callers = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider)
             .build()

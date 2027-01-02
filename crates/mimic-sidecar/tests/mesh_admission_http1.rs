@@ -682,7 +682,7 @@ async fn https_app() -> (
     let key: PrivateKeyDer<'static> =
         PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
     let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        mimic_mesh_tls::ring_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -726,7 +726,7 @@ async fn adm_23_tls_opaque_tcp_and_probes_are_not_metered() {
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        mimic_mesh_tls::ring_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

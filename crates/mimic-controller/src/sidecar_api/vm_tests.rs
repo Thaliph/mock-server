@@ -388,7 +388,7 @@ pub(super) fn push_body_with(req_headers: &[(&str, &str)]) -> Vec<u8> {
 }
 
 pub(super) fn intermediate_body(deployment: &str) -> Vec<u8> {
-    let kp = KeyPair::generate().unwrap();
+    let kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     serde_json::to_vec(&json!({
         "deployment": deployment,
         "public_key": base64::engine::general_purpose::STANDARD

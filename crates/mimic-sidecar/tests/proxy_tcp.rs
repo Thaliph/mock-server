@@ -111,7 +111,7 @@ async fn prx_05_tls_handshake_completes_and_shows_the_destination_certificate() 
     let der = cert.cert.der().clone();
     let key: PrivateKeyDer<'static> =
         PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(mimic_mesh_tls::ring_provider());
     let server_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -489,7 +489,7 @@ async fn tls_pair() -> (
     let der = cert.cert.der().clone();
     let key: PrivateKeyDer<'static> =
         PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(mimic_mesh_tls::ring_provider());
     let server_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()

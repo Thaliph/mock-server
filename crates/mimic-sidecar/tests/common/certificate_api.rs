@@ -79,7 +79,7 @@ impl Authority {
         params.not_before = at(unix_now() - 3600);
         params.not_after = at(unix_now() + 24 * 365 * 3600);
         change(&mut params);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = params.self_signed(&key).unwrap();
         let digest = Sha256::digest(cert.der());
         Authority {

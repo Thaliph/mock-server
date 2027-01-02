@@ -29,7 +29,7 @@ use x509_parser::prelude::{FromDer, GeneralName, ParsedExtension, X509Certificat
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
-    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+    Arc::new(mimic_mesh_tls::ring_provider())
 }
 
 /// The deployment root and a `CaState` holding an intermediate under it.
@@ -41,10 +41,10 @@ fn ca_state() -> (Arc<CaState>, CertificateDer<'static>) {
     params
         .distinguished_name
         .push(DnType::CommonName, "mimic root".to_string());
-    let root_key = KeyPair::generate().unwrap();
+    let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let root_der = params.self_signed(&root_key).unwrap().der().clone();
     let root = Issuer::new(params, root_key);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
