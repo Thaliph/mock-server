@@ -670,13 +670,27 @@ YAML
   echo "mtl_59: three Deployments with one service account have the identities of two applications"
 }
 
-# ensure_disc_22_apps: creates disc-22 (users) and disc-22-client (client) when sec_mock_load runs without sec_discovery_ctl.
+# ensure_disc_22_apps: creates disc-22 (users, MimicWorkload users-a/users-b) and disc-22-client (client) when sec_mock_load runs without sec_discovery_ctl.
 ensure_disc_22_apps() {
-  if kubectl -n disc-22 get deploy/users >/dev/null 2>&1 && kubectl -n disc-22-client get pod/client >/dev/null 2>&1; then
+  if kubectl -n disc-22 get deploy/users >/dev/null 2>&1 \
+    && kubectl -n disc-22 get mimicworkload users-a >/dev/null 2>&1 \
+    && kubectl -n disc-22-client get pod/client >/dev/null 2>&1; then
     return 0
   fi
   ns_fresh disc-22-client
   ns_fresh disc-22 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: users-a, namespace: disc-22}
+spec: {deployment: users, mode: discovery, discovery: {redact: [x-tenant-key, pin]}}
+---
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: users-b, namespace: disc-22}
+spec: {deployment: users, mode: discovery, discovery: {redact: [pin, badge]}}
+YAML
+  sleep 5
   for ns in disc-22 disc-22-client; do
     kubectl -n "$ns" create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
   done

@@ -349,6 +349,11 @@ class E2eBaselineAndReportingTests(unittest.TestCase):
         self.assertIsNotNone(helper_def, "ensure_disc_22_apps() not found in scripts/e2e.sh")
         self.assertLess(helper_def, first_sec, "ensure_disc_22_apps() must be defined before the first sec_* function")
 
+        hm = re.search(r"(?m)^ensure_disc_22_apps\(\)\s*\{(.*?)^\}", self.e2e_text, re.S)
+        self.assertIsNotNone(hm, "ensure_disc_22_apps() body not found")
+        self.assertIn("name: users-a, namespace: disc-22", hm.group(1))
+        self.assertIn("mode: discovery", hm.group(1))
+
         m = re.search(r"(?m)^sec_mock_load\(\)\s*\{(.*?)(?=^sec_[a-z0-9_]+\(\)\s*\{)", self.e2e_text, re.S)
         self.assertIsNotNone(m, "sec_mock_load() not found")
         body = m.group(1)
