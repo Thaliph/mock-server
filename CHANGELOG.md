@@ -18,6 +18,11 @@ All notable changes to mimic are documented in this file. The format follows
   counts an inbound HTTP request when the sidecar has written it to the app. A failed connection or a refused request does
   not count. So the tries of the caller, the deliveries and the final status are three separate counts. The dashboard
   `mimic-diagnostic` shows them, and the wiki page Monitoring says how to read them.
+- **Read-only Compose `nftables` and capability preflight check (#993).** Added
+  `MIMIC_REDIRECT_TARGET=netns MIMIC_REDIRECT_ACTION=check` in `mimic-init` (runs `nft -c -f -` with structured
+  `cause`, `hint`, `cap_net_admin`, and sanitized `error` diagnostics without changing rules), pure classifiers in
+  `mimic_core::redirect`, and `examples/docker-compose/preflight.sh` to validate Linux runtime, Compose v2,
+  `CAP_NET_ADMIN`, and kernel `nf_tables` support before starting Compose containers.
 - **Opt-in allowlisted business header matching in mock mode (#989).** `MimicWorkload` adds `spec.mock.matchHeaders`
   (up to 16 non-secret ASCII header names, delivered in `Mimic-Mock-Match-Headers` without pod restart). Allowlisted
   headers are kept in outbound request samples and compared as `request.header/<lower-name>` while built-in secret
