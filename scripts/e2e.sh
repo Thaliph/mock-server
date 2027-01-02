@@ -670,6 +670,23 @@ YAML
   echo "mtl_59: three Deployments with one service account have the identities of two applications"
 }
 
+# ensure_disc_22_apps: creates disc-22 (users) and disc-22-client (client) when sec_mock_load runs without sec_discovery_ctl.
+ensure_disc_22_apps() {
+  if kubectl -n disc-22 get deploy/users >/dev/null 2>&1 && kubectl -n disc-22-client get pod/client >/dev/null 2>&1; then
+    return 0
+  fi
+  ns_fresh disc-22-client
+  ns_fresh disc-22 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+  for ns in disc-22 disc-22-client; do
+    kubectl -n "$ns" create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
+  done
+  kubectl -n disc-22 apply -f scripts/e2e/apps/users.yaml >/dev/null
+  kubectl -n disc-22-client apply -f scripts/e2e/apps/front.yaml >/dev/null
+  kubectl -n disc-22 rollout status deploy/users --timeout=3m \
+    || { kubectl -n disc-22 describe pods -l app=users >&2 || true; fail "mck_19: deployment users did not roll out"; }
+  kubectl -n disc-22-client wait --for=condition=Ready pod/client --timeout=180s >/dev/null || fail "mck_19: client pod not Ready"
+}
+
 e2e_bootstrap() {
 WORK=$(mktemp -d)
 bash scripts/e2e/test_lib.sh >/dev/null
@@ -3958,6 +3975,7 @@ kubectl -n grpc-28 rollout status deploy/grpc-b --timeout=3m >/dev/null \
 }
 
 sec_mock_load() {
+ensure_disc_22_apps
 log "mck_19: front in discovery calls users and an HTTPS provider; its egress is pulled"
 ensure_e2e_cas
 ensure_derived_python
@@ -4416,7 +4434,7 @@ CLUSTER=$CLUSTER TAG=$TAG IMAGE=$IMAGE INIT_IMAGE=$INIT_IMAGE scripts/e2e-load.s
 
 kubectl delete namespace mck-19 mck-19-provider --wait=false >/dev/null
 
-kubectl delete namespace disc-22 disc-22-client egr-19 --wait=false >/dev/null
+kubectl delete namespace disc-22 disc-22-client egr-19 --ignore-not-found --wait=false >/dev/null
 
 # --- MON-02 (spec §12.13, §10.7, #378): the Valkey exporter, and a sidecar's /metrics from another pod ----------------
 # The upgrade enables valkey.metrics: the Valkey pod restarts once. The scraper is a pod of the release namespace (the

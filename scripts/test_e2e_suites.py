@@ -339,6 +339,22 @@ class E2eBaselineAndReportingTests(unittest.TestCase):
                             break
         self.assertEqual(cross_calls, [], f"cross-section calls to section-scoped helpers: {cross_calls}")
 
+    def test_875_mock_load_bootstraps_disc_22_and_ignores_missing_ns(self):
+        lines = self.e2e_text.splitlines()
+        first_sec = next(i for i, l in enumerate(lines, 1) if re.match(r"^sec_[a-z0-9_]+\(\)\s*\{", l))
+        helper_def = next(
+            (i for i, l in enumerate(lines, 1) if re.match(r"^ensure_disc_22_apps\(\)\s*\{", l)),
+            None,
+        )
+        self.assertIsNotNone(helper_def, "ensure_disc_22_apps() not found in scripts/e2e.sh")
+        self.assertLess(helper_def, first_sec, "ensure_disc_22_apps() must be defined before the first sec_* function")
+
+        m = re.search(r"(?m)^sec_mock_load\(\)\s*\{(.*?)(?=^sec_[a-z0-9_]+\(\)\s*\{)", self.e2e_text, re.S)
+        self.assertIsNotNone(m, "sec_mock_load() not found")
+        body = m.group(1)
+        self.assertIn("ensure_disc_22_apps", body)
+        self.assertIn("kubectl delete namespace disc-22 disc-22-client egr-19 --ignore-not-found --wait=false", body)
+
 
 if __name__ == "__main__":
     unittest.main()
