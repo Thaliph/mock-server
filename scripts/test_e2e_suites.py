@@ -358,6 +358,8 @@ class E2eBaselineAndReportingTests(unittest.TestCase):
         self.assertIsNotNone(m, "sec_mock_load() not found")
         body = m.group(1)
         self.assertIn("ensure_disc_22_apps", body)
+        self.assertIn("CHART_DIRTY=1", body)
+        self.assertIn("controller.status.podWindow=90s --set controller.status.interval=5s", body)
         self.assertIn("kubectl delete namespace disc-22 disc-22-client egr-19 --ignore-not-found --wait=false", body)
 
 

@@ -3990,6 +3990,11 @@ kubectl -n grpc-28 rollout status deploy/grpc-b --timeout=3m >/dev/null \
 
 sec_mock_load() {
 ensure_disc_22_apps
+CHART_DIRTY=1
+install --set controller.status.podWindow=90s --set controller.status.interval=5s >/dev/null || fail "mck_19: helm upgrade with podWindow=90s"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null || fail "mck_19: the controller did not roll out"
+admin_forward
+ui_forward
 log "mck_19: front in discovery calls users and an HTTPS provider; its egress is pulled"
 ensure_e2e_cas
 ensure_derived_python
