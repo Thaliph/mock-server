@@ -754,7 +754,7 @@ pub(crate) mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = Arc::new(mimic_mesh_tls::ring_provider());
         let client = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

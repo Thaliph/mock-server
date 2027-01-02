@@ -113,7 +113,7 @@ impl ResolvesServerCert for CertSlot {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(mimic_mesh_tls::ring_provider())
 }
 
 /// How long a keep-alive connection may wait for its next request.

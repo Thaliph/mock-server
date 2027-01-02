@@ -97,7 +97,7 @@ impl CertStore {
         CertStore(Arc::new(Inner {
             dir: config.cert_dir.clone(),
             poll: config.cert_poll,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(mimic_mesh_tls::ring_provider()),
             slots: Mutex::new(BTreeMap::new()),
             gauge: Family::default(),
             wake: Notify::new(),

@@ -147,6 +147,16 @@ The sidecar answers from the **egress snapshot** of its own Deployment, and from
    The destination is still not called. Each distinct miss is logged once per mock period (WARN `mock miss`, the
    path without its query).
 
+## Match tier breakdown
+
+Each sidecar counts mocked requests by match tier (`exact`, `endpoint`, `fallback`, and `miss`) under
+redacted endpoint keys and posts snapshots to the controller (`POST /v1/workloads/<dep>/match-breakdown`).
+Read the merged deployment breakdown and check optional lenient thresholds (`0` to `1000` permille) with:
+
+```bash
+curl -s 'localhost:8080/v1/workloads/demo/front/match-breakdown?maxApproximatePermille=200' | jq
+```
+
 ## Find the calls to record
 
 The controller keeps a list of the calls that got `599` because the recording does not have them. The page of the service
@@ -223,6 +233,12 @@ Limits (§11.1):
 - Changes take effect on the next egress pull (`Mimic-Mock-Match-Headers`), with no pod restart.
 - When several `MimicWorkload`s name one Deployment, mimic uses the sanitized, sorted, deduplicated union
   (capped at 16 entries).
+- Set the list **before** you record. A sample recorded before has a placeholder instead of the header value, so it
+  matches every value. After a change of the list, record **all** the calls again in `discovery`. For a call that you did
+  not record again, an old sample can still answer with the data of another tenant.
+- With `match: strict`, a call without the header, or with a value that has no sample, is a miss. An endpoint keeps at
+  most 20 samples: with more values than that, some are misses. Do not list a header that changes in each call, such as
+  a request id.
 
 ### gRPC calls
 

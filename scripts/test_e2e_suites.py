@@ -47,7 +47,7 @@ class Fnd10E2eSuites(unittest.TestCase):
         suite_arrays = dict(SUITE_ARRAY_RE.findall(self.e2e_text))
         self.assertEqual(
             set(suite_arrays),
-            {"SUITE_CORE", "SUITE_DISCOVERY", "SUITE_MESH_HA"},
+            {"SUITE_CORE", "SUITE_DISCOVERY", "SUITE_MOCK", "SUITE_MESH", "SUITE_RESILIENCE"},
         )
 
         assigned = []
@@ -122,9 +122,9 @@ class Fnd10E2eSuites(unittest.TestCase):
     def test_fnd_10_prod_valkey_ha_runs_last_in_last_suite(self):
         sm = SUITES_RE.search(self.e2e_text)
         self.assertIsNotNone(sm)
-        self.assertEqual(sm.group(1).split()[-1], "mesh-ha")
+        self.assertEqual(sm.group(1).split()[-1], "resilience")
         suite_arrays = dict(SUITE_ARRAY_RE.findall(self.e2e_text))
-        self.assertEqual(suite_arrays["SUITE_MESH_HA"].split()[-1], "sec_prod_valkey_ha")
+        self.assertEqual(suite_arrays["SUITE_RESILIENCE"].split()[-1], "sec_prod_valkey_ha")
 
 
 class JrnTimingJson(unittest.TestCase):
@@ -223,6 +223,149 @@ class Vm586E2eSteps(unittest.TestCase):
             self.assertFalse(calls.exists(), "a refused name reached kind")
             self.assertNotEqual(run("mimic-vm-guard").returncode, 0)
             self.assertEqual(calls.read_text(encoding="utf-8"), "get clusters\n")
+
+
+class E2eBaselineAndReportingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.e2e_text = E2E_SH.read_text(encoding="utf-8")
+        cls.ci_text = CI_YML.read_text(encoding="utf-8")
+
+    def test_875_list_sections_and_invalid_section_exit_two(self):
+        defined = set(SEC_DEF_RE.findall(self.e2e_text))
+        proc = subprocess.run(
+            ["bash", str(E2E_SH), "--list-sections"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        listed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(set(listed), defined)
+
+        bad = subprocess.run(
+            ["bash", str(E2E_SH), "--section", "invalid"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(bad.returncode, 2)
+
+    def test_875_baseline_chart_reset_between_sections(self):
+        self.assertIn("CHART_DIRTY=", self.e2e_text)
+        eb = re.search(r"(?m)^ensure_baseline_chart\(\)\s*\{(.*?)^\}", self.e2e_text, re.S)
+        self.assertIsNotNone(eb, "ensure_baseline_chart() not found")
+        self.assertIn("ui_forward", eb.group(1))
+        boot = re.search(r"(?m)^e2e_bootstrap\(\)\s*\{(.*?)^\}", self.e2e_text, re.S)
+        self.assertIsNotNone(boot, "e2e_bootstrap() not found")
+        self.assertIn("ui_forward", boot.group(1))
+        m = re.search(r"(?m)^run_suite\(\)\s*\{(.*?)^\}", self.e2e_text, re.S)
+        self.assertIsNotNone(m, "run_suite() not found")
+        self.assertIn("ensure_baseline_chart", m.group(1))
+
+    def test_875_ci_ok_reports_failed_vs_cancelled_and_writes_summary(self):
+        m = re.search(r"(?m)^  ci-ok:\n(.*?)\Z", self.ci_text, re.S)
+        self.assertIsNotNone(m, "ci-ok job not found in ci.yml")
+        body = m.group(1)
+        for marker in ("FAILED:", "CANCELLED:", "GITHUB_STEP_SUMMARY"):
+            self.assertIn(marker, body, f"ci-ok lacks {marker}")
+        self.assertIn("fail-fast: true", self.ci_text)
+
+    def test_875_timing_flake_helper_exists_and_pins_two_cpus(self):
+        helper = ROOT / "scripts" / "check-timing-flake.sh"
+        self.assertTrue(helper.exists(), "scripts/check-timing-flake.sh missing")
+        self.assertTrue(os.access(helper, os.X_OK), "scripts/check-timing-flake.sh must be executable")
+        text = helper.read_text(encoding="utf-8")
+        self.assertIn("taskset -c 0,1", text)
+        proc = subprocess.run(
+            [str(helper)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2)
+
+    def test_875_shared_helpers_defined_before_sections(self):
+        lines = self.e2e_text.splitlines()
+        first_sec = next(i for i, l in enumerate(lines, 1) if re.match(r"^sec_[a-z0-9_]+\(\)\s*\{", l))
+        valkey_def = next(
+            (i for i, l in enumerate(lines, 1) if re.match(r"^valkey_dump\(\)\s*\{", l)),
+            None,
+        )
+        self.assertIsNotNone(valkey_def, "valkey_dump() not found in scripts/e2e.sh")
+        self.assertLess(valkey_def, first_sec, "valkey_dump() must be defined before the first sec_* function")
+
+        sec_starts = [
+            (i, m.group(1))
+            for i, l in enumerate(lines, 1)
+            if (m := re.match(r"^(sec_[a-z0-9_]+|run_suite)\(\)\s*\{", l))
+        ]
+        spans = {}
+        for idx, (start, name) in enumerate(sec_starts):
+            if not name.startswith("sec_"):
+                continue
+            end = sec_starts[idx + 1][0] - 1 if idx + 1 < len(sec_starts) else len(lines)
+            spans[name] = (start, end)
+
+        # Ignore words that happen to be sub-test/helper names used only in text or as non-command names.
+        ignore = {"probe", "sidecar_api"}
+        # Collect function definitions that live inside a sec_* block (after the first sec_*).
+        scoped_fns = []
+        for i, line in enumerate(lines, 1):
+            m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{", line)
+            if not m:
+                continue
+            name = m.group(1)
+            if name.startswith("sec_") or name in ignore:
+                continue
+            for sname, (s, e) in spans.items():
+                if s < i <= e:
+                    scoped_fns.append((name, sname, i))
+                    break
+
+        cross_calls = []
+        for fn, owner, def_line in scoped_fns:
+            for sname, (s, e) in spans.items():
+                if sname == owner:
+                    continue
+                for j in range(s, e + 1):
+                    code = lines[j - 1].split("#", 1)[0]
+                    # Match command-position calls (start of line, after ; && || ( | $()).
+                    if re.search(rf"(?:^|[;&|(\s]){re.escape(fn)}(?:$|[;&|)\s])", code):
+                        # Ignore bare words inside double/single-quoted log/fail strings.
+                        stripped = re.sub(r'"[^"]*"|\'[^\']*\'', '""', code)
+                        if re.search(rf"(?:^|[;&|(\s]){re.escape(fn)}(?:$|[;&|)\s])", stripped):
+                            cross_calls.append((fn, owner, def_line, sname, j))
+                            break
+        self.assertEqual(cross_calls, [], f"cross-section calls to section-scoped helpers: {cross_calls}")
+
+    def test_875_mock_load_bootstraps_disc_22_and_ignores_missing_ns(self):
+        lines = self.e2e_text.splitlines()
+        first_sec = next(i for i, l in enumerate(lines, 1) if re.match(r"^sec_[a-z0-9_]+\(\)\s*\{", l))
+        helper_def = next(
+            (i for i, l in enumerate(lines, 1) if re.match(r"^ensure_disc_22_apps\(\)\s*\{", l)),
+            None,
+        )
+        self.assertIsNotNone(helper_def, "ensure_disc_22_apps() not found in scripts/e2e.sh")
+        self.assertLess(helper_def, first_sec, "ensure_disc_22_apps() must be defined before the first sec_* function")
+
+        hm = re.search(r"(?m)^ensure_disc_22_apps\(\)\s*\{(.*?)^\}", self.e2e_text, re.S)
+        self.assertIsNotNone(hm, "ensure_disc_22_apps() body not found")
+        self.assertIn("name: users-a, namespace: disc-22", hm.group(1))
+        self.assertIn("mode: discovery", hm.group(1))
+
+        m = re.search(r"(?m)^sec_mock_load\(\)\s*\{(.*?)(?=^sec_[a-z0-9_]+\(\)\s*\{)", self.e2e_text, re.S)
+        self.assertIsNotNone(m, "sec_mock_load() not found")
+        body = m.group(1)
+        self.assertIn("ensure_disc_22_apps", body)
+        self.assertIn("CHART_DIRTY=1", body)
+        self.assertIn("controller.status.podWindow=90s --set controller.status.interval=5s", body)
+        self.assertIn("kubectl delete namespace disc-22 disc-22-client egr-19 --ignore-not-found --wait=false", body)
+
+    def test_875_mtc_09_sets_pod_window_for_isolation(self):
+        m = re.search(r"(?m)^sec_mtc_09\(\)\s*\{(.*?)(?=^sec_[a-z0-9_]+\(\)\s*\{)", self.e2e_text, re.S)
+        self.assertIsNotNone(m, "sec_mtc_09() not found")
+        self.assertIn("controller.status.podWindow=30s --set controller.status.interval=5s", m.group(1))
 
 
 if __name__ == "__main__":

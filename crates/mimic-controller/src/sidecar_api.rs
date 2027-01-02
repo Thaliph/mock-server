@@ -40,6 +40,7 @@ use crate::tls_ca::{SeedSlot, VM_INTERMEDIATE_LIFETIME, derive_root};
 use crate::workloads::WorkloadCache;
 
 mod admission;
+mod breakdown;
 mod certificate;
 #[cfg(test)]
 mod certificate_tests;
@@ -415,6 +416,7 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
             ),
         )
         .route(missing::ENDPOINT, post(missing::route))
+        .route(breakdown::ENDPOINT, post(breakdown::route))
         .route(
             "/v1/workloads/{deployment}/egress",
             // `any`, not `get`: axum would answer HEAD too and list it in `Allow`.
@@ -1363,7 +1365,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_a_valid_token_gets_an_intermediate_chaining_to_the_deployment_root() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let (status, bytes) = call(&s.router, Method::POST, Some("ok"), body("pay", &key)).await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
         let answer: Value = serde_json::from_slice(&bytes).unwrap();
@@ -1389,7 +1391,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_the_token_review_asks_for_the_mimic_audience() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("ok"), body("pay", &key)).await, 200);
         let reviews = s.reviews.lock().unwrap();
         assert_eq!(reviews.len(), 1);
@@ -1400,7 +1402,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_missing_invalid_and_foreign_audience_tokens_get_401() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         for token in [None, Some(""), Some("bad"), Some("wrong-audience")] {
             assert_eq!(
                 post_status(&s, token, body("pay", &key)).await,
@@ -1425,7 +1427,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_a_pod_of_another_deployment_or_without_claim_gets_403() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         // The token is bound to a `pay` pod.
         assert_eq!(post_status(&s, Some("ok"), body("web", &key)).await, 403);
         assert_eq!(post_status(&s, Some("ok"), body("pa", &key)).await, 403);
@@ -1442,7 +1444,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_malformed_bodies_get_400_oversized_413_other_methods_405() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let p384 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         for bad in [
             b"nope".to_vec(),
@@ -1465,7 +1467,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_a_failing_token_review_or_a_missing_seed_gets_503() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("boom"), body("pay", &key)).await, 503);
         let unseeded = setup_with(Arc::new(SeedSlot::new()));
         assert_eq!(
@@ -1477,7 +1479,7 @@ mod tests {
     /// SPKI of a P-256 key whose point is moved off the curve.
     fn off_curve_body() -> Vec<u8> {
         use base64::Engine;
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut spki = key.subject_public_key_info();
         let last = spki.len() - 1;
         spki[last] ^= 0x01;
@@ -1492,14 +1494,14 @@ mod tests {
     async fn tls_28_a_key_that_is_not_a_p256_point_gets_400() {
         let s = setup();
         assert_eq!(post_status(&s, Some("ok"), off_curve_body()).await, 400);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("ok"), body("pay", &key)).await, 200);
     }
 
     #[tokio::test(start_paused = true)]
     async fn tls_28_token_reviews_are_rate_limited_and_the_budget_refills() {
         let s = setup_limited(seed(), ReviewLimiter::new((2, 1), (100, 100), 16));
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("ok"), body("pay", &key)).await, 200);
         assert_eq!(post_status(&s, Some("bad"), body("pay", &key)).await, 401);
         // Budget spent (with another token: the first one is cached): no call to the API server.
@@ -1515,7 +1517,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn tls_28_one_noisy_source_does_not_get_another_refused() {
         let s = setup_limited(seed(), ReviewLimiter::new((2, 1), (100, 100), 16));
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let post = |peer: &'static str, token: &'static str| {
             let (router, body) = (s.router.clone(), body("pay", &key));
             async move {
@@ -1548,7 +1550,7 @@ mod tests {
     async fn tls_28_a_failing_token_review_writes_one_log_line() {
         let (capture, _guard) = crate::webhook::tests::capture_logs();
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("boom"), body("pay", &key)).await, 503);
         let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<Value> = raw
@@ -1582,7 +1584,7 @@ mod tests {
     async fn tls_10_one_log_line_and_one_counter_per_request_and_no_secret() {
         let (capture, _guard) = crate::webhook::tests::capture_logs();
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let key_b64 = {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD.encode(key.subject_public_key_info())

@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn tls_07_intermediate_chains_to_the_root_for_25_hours() {
         let root = derive_root(&seed(1), "shop", "cart").unwrap();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let pem = root
             .sign_intermediate(&key.subject_public_key_info(), at(100))
             .unwrap();
@@ -469,7 +469,7 @@ mod tests {
     #[test]
     fn tls_07_key_identifiers_link_the_intermediate_to_the_root() {
         let root = derive_root(&seed(1), "shop", "cart").unwrap();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let pem = root
             .sign_intermediate(&key.subject_public_key_info(), at(100))
             .unwrap();
@@ -551,7 +551,7 @@ mod tests {
         let current = slot.get().unwrap();
         assert_eq!(current.bytes[..], replaced.bytes[..]);
 
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let spki = key.subject_public_key_info();
         let signed = derive_root(&current, "shop", "cart")
             .unwrap()

@@ -70,7 +70,7 @@ fn authority(name: &str) -> (Authority, CertificateDer<'static>) {
     params
         .distinguished_name
         .push(DnType::CommonName, name.to_string());
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     (Issuer::new(params, key), cert.der().clone())
 }
@@ -94,7 +94,7 @@ fn pem(der: &CertificateDer<'_>) -> String {
 /// The deployment root and a `CaState` holding an intermediate under it.
 fn ca_state() -> (Arc<CaState>, CertificateDer<'static>) {
     let (root, root_der) = authority("mimic root");
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -152,7 +152,7 @@ async fn destination_full(
     banner: Option<&'static [u8]>,
 ) -> Destination {
     let (ca, ca_der) = authority("destination ca");
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = vec![
         SanType::DnsName("api.test".try_into().unwrap()),
@@ -311,7 +311,7 @@ async fn destination_full(
 }
 
 fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
-    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+    Arc::new(mimic_mesh_tls::ring_provider())
 }
 
 struct Sidecar {
@@ -757,7 +757,7 @@ async fn tls_19_a_destination_asking_for_a_client_certificate_gets_the_clients()
     let dest = destination_with(&[], true, Some(&client_ca_der)).await;
     let (ca, _root) = ca_state();
     let sidecar = sidecar(&dest, Some(ca), "").await;
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = CertificateParams::default()
         .signed_by(&key, &client_ca)
         .unwrap();
@@ -1296,7 +1296,7 @@ async fn egr_11_an_mtls_destination_is_a_tunnel_and_the_client_certificate_still
         Some(&discovery),
     )
     .await;
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = CertificateParams::default()
         .signed_by(&key, &client_ca)
         .unwrap();

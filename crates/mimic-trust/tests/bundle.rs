@@ -19,7 +19,7 @@ fn cert(cn: &str) -> Vec<u8> {
         .distinguished_name
         .push(rcgen::DnType::CommonName, cn);
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     params.self_signed(&key).unwrap().der().to_vec()
 }
 

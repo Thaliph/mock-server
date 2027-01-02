@@ -7,7 +7,6 @@ use mimic_core::mesh::identity::{Application, Identity};
 use mimic_core::mesh::tls::Reason;
 use mimic_core::proxy::tls::Validity;
 use rustls::client::Resumption;
-use rustls::crypto::ring;
 use rustls::server::NoServerSessionStorage;
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::time_provider::TimeProvider;
@@ -105,7 +104,7 @@ impl Credentials {
     /// refuse it after the handshake, when `alpn_protocol()` is not [`ALPN`].
     pub fn receiver(&self, clock: Arc<dyn TimeProvider>) -> Result<ServerConfig, Error> {
         let mut config =
-            ServerConfig::builder_with_details(Arc::new(ring::default_provider()), clock)
+            ServerConfig::builder_with_details(Arc::new(crate::ring_provider()), clock)
                 .with_protocol_versions(&[&TLS13])?
                 .with_client_cert_verifier(Arc::new(CallerVerifier(self.trust.clone())))
                 .with_cert_resolver(self.resolver());
@@ -129,7 +128,7 @@ impl Credentials {
         clock: Arc<dyn TimeProvider>,
     ) -> Result<ClientConfig, Error> {
         let mut config =
-            ClientConfig::builder_with_details(Arc::new(ring::default_provider()), clock)
+            ClientConfig::builder_with_details(Arc::new(crate::ring_provider()), clock)
                 .with_protocol_versions(&[&TLS13])?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(ReceiverVerifier {

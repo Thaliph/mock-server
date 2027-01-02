@@ -59,7 +59,7 @@ async fn https_app() -> SocketAddr {
     let key: PrivateKeyDer<'static> =
         PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
     let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        mimic_mesh_tls::ring_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

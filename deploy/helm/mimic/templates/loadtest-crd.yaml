@@ -325,6 +325,18 @@ spec:
                       format: int64
                       minimum: 0
                       maximum: 100
+                    maxApproximatePercent:
+                      description: Maximum allowed approximate mock match share (endpoint + fallback, 0 to 100, MCK-27).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      maximum: 100
+                    maxFallbackPercent:
+                      description: Maximum allowed fallback mock match share (0 to 100, MCK-27).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      maximum: 100
                 isolation:
                   description: Optional immutable egress isolation profile enforced before and during a run (spec §7.8, #967).
                   type: object

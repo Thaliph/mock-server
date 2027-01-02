@@ -17,6 +17,8 @@ pub struct Params {
     pub timeout_ms: u64,
     pub max_refusal_percent: Option<u64>,
     pub max_error_percent: Option<u64>,
+    pub max_approximate_percent: Option<u64>,
+    pub max_fallback_percent: Option<u64>,
     pub max_consecutive_refusals: Option<u64>,
 }
 
@@ -135,6 +137,18 @@ pub fn validate(params: &Params, limits: &Limits) -> Result<(), Invalid> {
         return invalid(
             "spec.thresholds.maxErrorPercent",
             "spec.thresholds.maxErrorPercent must be 0 to 100".to_string(),
+        );
+    }
+    if params.max_approximate_percent.is_some_and(|p| p > 100) {
+        return invalid(
+            "spec.thresholds.maxApproximatePercent",
+            "spec.thresholds.maxApproximatePercent must be 0 to 100".to_string(),
+        );
+    }
+    if params.max_fallback_percent.is_some_and(|p| p > 100) {
+        return invalid(
+            "spec.thresholds.maxFallbackPercent",
+            "spec.thresholds.maxFallbackPercent must be 0 to 100".to_string(),
         );
     }
     if params.max_consecutive_refusals == Some(0) {
