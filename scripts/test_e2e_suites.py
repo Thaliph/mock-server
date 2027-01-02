@@ -253,7 +253,12 @@ class E2eBaselineAndReportingTests(unittest.TestCase):
 
     def test_875_baseline_chart_reset_between_sections(self):
         self.assertIn("CHART_DIRTY=", self.e2e_text)
-        self.assertRegex(self.e2e_text, r"(?m)^ensure_baseline_chart\(\)\s*\{")
+        eb = re.search(r"(?m)^ensure_baseline_chart\(\)\s*\{(.*?)^\}", self.e2e_text, re.S)
+        self.assertIsNotNone(eb, "ensure_baseline_chart() not found")
+        self.assertIn("ui_forward", eb.group(1))
+        boot = re.search(r"(?m)^e2e_bootstrap\(\)\s*\{(.*?)^\}", self.e2e_text, re.S)
+        self.assertIsNotNone(boot, "e2e_bootstrap() not found")
+        self.assertIn("ui_forward", boot.group(1))
         m = re.search(r"(?m)^run_suite\(\)\s*\{(.*?)^\}", self.e2e_text, re.S)
         self.assertIsNotNone(m, "run_suite() not found")
         self.assertIn("ensure_baseline_chart", m.group(1))

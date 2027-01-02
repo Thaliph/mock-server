@@ -323,6 +323,8 @@ ensure_baseline_chart() {
   if [[ ${CHART_DIRTY:-0} == 1 ]]; then
     install >/dev/null
     kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
+    admin_forward
+    ui_forward
   fi
 }
 
@@ -652,6 +654,7 @@ admin_forward
 [[ $(curl -s -o /dev/null -w '%{http_code}' localhost:18081/readyz) == 200 ]] || fail "fnd_09: /readyz not 200"
 curl -fs localhost:18081/metrics | grep '^mimic_build_info{component="controller",version="' >/dev/null \
   || fail "fnd_09: mimic_build_info missing"
+ui_forward
 
 # The chart defaults (the install above sets no replica count) and the controller NetworkPolicy. Admission
 # under the policy is exercised by every injection check below, which runs after this install.
