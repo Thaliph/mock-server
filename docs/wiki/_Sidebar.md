@@ -21,6 +21,7 @@
 
 **Run**
 - [Production checks](Production-checks)
+- [Mock readiness](Mock-readiness)
 - [Configuration](Configuration)
 - [Operations](Operations)
 - [Build provenance](Build-provenance)
