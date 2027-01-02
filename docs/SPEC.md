@@ -10400,7 +10400,7 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   parameter behind prom-label-proxy (the wiki says so).
 - (M5, #818, #821) **KEDA images include vulnerable Go packages.** The optional autoscaling
   example uses KEDA 2.21.1 and the 2.21.2 admission webhooks. Each image has CVE-2026-97044 in both the Go standard library
-  and `golang.org/x/net`. The library also has CVE-2026-97048, CVE-2026-97049, CVE-2026-97050
+  and `golang.org/x/net`. The Go standard library also has CVE-2026-97048, CVE-2026-97049, CVE-2026-97050
   and CVE-2026-97053. These include risks of denial of service and disclosure through a proxy.
   The scan does not establish which code paths KEDA uses. Limit who can configure scalers.
   Review by **2027-01-20** or at the next KEDA release, whichever comes first. Check for builds
