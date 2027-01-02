@@ -55,7 +55,7 @@
 
 ## Provider, Model, and Quota Context
 
-- **Provider used**: `antigravity` | `claude-code`
+- **Provider used**: `antigravity` | `claude-code` | `codex`
 - **Model(s) / tier(s) used**: <e.g. `Orchestrator (Neon)` + `rust-dev (flash)`>
 - **Escalations occurred**: `none` | `<from -> to and why>`
 - **Quota / interruption limitations**: `none` | `<exact quota pool/limit hit or environment limitation>`

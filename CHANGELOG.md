@@ -9,6 +9,15 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Paths that you declare (#986).** `spec.discovery.paths` of a `MimicWorkload` holds the paths that you know, such as
+  `/products/{sku}`, for the calls that the service gets and, with `<host>:<port>` before the path, for the calls that it
+  makes. They come before the automatic templates: short values become one endpoint, and a fixed route such as
+  `/products/product-search-1` keeps its own. The read API now tells why a segment is a parameter. The read API and the
+  page of the deployment show the places that are near the limit before their paths merge.
+- **Count of the requests that reached the app (#977).** The new metric `mimic_inbound_delivered_total{protocol,mesh_tls}`
+  counts an inbound HTTP request when the sidecar has written it to the app. A failed connection or a refused request does
+  not count. So the tries of the caller, the deliveries and the final status are three separate counts. The dashboard
+  `mimic-diagnostic` shows them, and the wiki page Monitoring says how to read them.
 - **Read-only Compose `nftables` and capability preflight check (#993).** Added
   `MIMIC_REDIRECT_TARGET=netns MIMIC_REDIRECT_ACTION=check` in `mimic-init` (runs `nft -c -f -` with structured
   `cause`, `hint`, `cap_net_admin`, and sanitized `error` diagnostics without changing rules), pure classifiers in
@@ -142,6 +151,20 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- **`spec.mock.matchHeaders` also compares a header with many values (#1068).** A header with many values, such as a tenant,
+  was not compared after three calls. A sample recorded before the header was in the list could answer in place of the
+  sample with the right value.
+- **Gateway.** The memory of a gateway pod stays in its documented limit when many HTTP/2 clients send large request
+  heads or bodies that wait. **New limits for HTTP/2, in the gateway, the sidecars and the controller:** a head or trailers have at most
+  128 field lines, and the trailers of a request at most 8 field lines and 1 KiB. A request head over the limit gets
+  `431`. For the other cases, the stream is reset, so a response of a pod over the limit is an error. In the gateway, an
+  HTTP/2 request head is at most 48 KiB (it was 64 KiB), the heads in progress on one connection use at most 96 KiB of
+  memory, a request with a head of more than about 15 KiB (less with many field lines) is not mirrored, and a request with a method of more than
+  64 bytes gets `400`.
+  - **Upgrade:** the memory rule is now `gateway.maxConnections` × 768 KiB + 48 MiB (it was 384 KiB), and the default
+    memory limit of a gateway pod is `448Mi` (it was `256Mi`). The memory request does not change. If you set
+    `gateway.resources.limits.memory` yourself, the chart and the controller refuse a limit that is too small: 512
+    connections need `432Mi`.
 - **Status of `HTTPRoute`, `Gateway` and `GatewayClass` (#1038).** When the two replicas of the controller did not have the
   same view of the cluster for some time, each one replaced the status of the other without end. A replica now writes the
   same status again after 30 seconds at the earliest. A status that another tool changes comes back in this time too.

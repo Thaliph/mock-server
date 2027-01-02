@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 
 use crate::Mode;
 use crate::asset::subdomain;
+use crate::discovery::paths::{MAX_PATHS, Paths};
 use crate::discovery::policy::{MAX_EXCLUDE_DEPLOYMENTS, NAMESPACE_WILDCARD, parse_rfc3339_utc};
 use crate::mock::{
     MAX_MATCH_HEADERS, MatchPolicy, TcpPolicy, is_valid_match_header_name, valid_asset_digest,
@@ -65,14 +66,18 @@ type Key = (&'static str, &'static str, fn(&Value) -> bool);
 
 /// The schema of `spec` in the `MimicWorkload` CRD (`deploy/helm/mimic/templates/crd.yaml`), without
 /// `vm`. `local/spec_keys.txt` lists the same paths, and `scripts/check-chart.sh` compares it with
-/// the CRD. A change of a pattern, a range or an enumeration of the CRD must also change this table.
-const KEYS: [Key; 16] = [
+/// the CRD. `Paths::valid` also refuses a path that a redaction detector catches, which a pattern of
+/// the CRD cannot do. A change of a pattern, a range or an enumeration of the CRD must also change this table.
+const KEYS: [Key; 17] = [
     ("spec", "deployment", |v| {
         text(v, |s| s == NAMESPACE_WILDCARD || subdomain(s))
     }),
     ("spec", "discovery", Value::is_object),
     ("spec.discovery", "excludeDeployments", |v| {
         list(v, MAX_EXCLUDE_DEPLOYMENTS, subdomain)
+    }),
+    ("spec.discovery", "paths", |v| {
+        list(v, MAX_PATHS, Paths::valid)
     }),
     ("spec.discovery", "redact", |v| {
         list(v, MAX_REDACT, redact_name)

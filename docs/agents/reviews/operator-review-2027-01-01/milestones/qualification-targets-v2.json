@@ -1,0 +1,114 @@
+{
+  "schema": 2,
+  "decision_date": "2027-01-01",
+  "source_commit": "47f276ef4093322e3685e292a98b68759f0200dc",
+  "stage": "provisional V1 acceptance targets and qualification method",
+  "latency": {
+    "metric": "p99 E2E complete response delta vs bare equivalent scenario",
+    "target_delta_ms": 10,
+    "diagnostic_threshold_ms": 50,
+    "diagnostic_is_not_pass": true,
+    "nominal_only": true,
+    "modes": [
+      "none",
+      "discovery",
+      "mtls once implemented"
+    ],
+    "mock_comparison": "separate, replacement of backend invalidates same-work overhead comparison",
+    "feature_variants": [
+      "proxy spans",
+      "JWT",
+      "Wasm",
+      "Guard v0"
+    ],
+    "breakdown": [
+      "TTFB",
+      "response completion",
+      "actual proxy/backend spans if present",
+      "queue wait",
+      "retry attempts",
+      "handshake and pooling"
+    ],
+    "status": "provisional target; actual measurement pending"
+  },
+  "capacity": {
+    "production_design_target": {
+      "pods_min": 3000,
+      "pods_max": 4000,
+      "useful_calls_per_minute": 300000,
+      "useful_rps": 5000,
+      "qualification_status": "WARNING: architectural aspiration only; not measured, not V1 lab gate, cannot infer from lab"
+    },
+    "lab": {
+      "aim_pods": 100,
+      "not_required_if_resource_bound": true,
+      "host_inventory_required": true,
+      "example_host_description": "approximately 8 physical cores / up to 16 logical CPUs and 32 GB RAM, unverified",
+      "staged_pod_counts": [
+        10,
+        25,
+        50,
+        100
+      ],
+      "stop_guard": "existing benchmark safe host guardrail, report actual limit",
+      "rps": "100 useful RPS nominal, report offered/useful/attempt/error/refusal rates and actual maximum if safe; no inferred pass if target not achieved",
+      "control_plane_simulated_clients": "separate optional synthetic scale test; not proof of actual pod count",
+      "nominal_target_useful_rps": 100,
+      "pod_and_rps_axes_independent": true
+    }
+  },
+  "resources": {
+    "target_cpu_millicores_per_sidecar": 52,
+    "target_memory_mib_per_sidecar": 64,
+    "chart_default_requests_cpu_m": 50,
+    "chart_default_memory_mib": 64,
+    "chart_default_memory_limit_mib": 128,
+    "change_chart": false,
+    "measurement": "real CPU usage at declared nominal per-proxy mix and duration, working set/RSS, idle/loaded/peak, throttling and OOM; report average and distribution",
+    "memory_limit_is_not_target": true,
+    "threads_pool_queue": "profile actual runtime workers, bounded connections/pools, H2 streams, admission wait and refusal, retry buffers, queue pressure and metrics; no arbitrary default change"
+  },
+  "propagation": {
+    "target_p99_seconds": 10,
+    "operator": "less than",
+    "scope": [
+      "endpoints",
+      "routes",
+      "policies"
+    ],
+    "workload": "normal supported condition at measured lab population",
+    "measure_max": true,
+    "unapplied_is_not_pass": true,
+    "security_revocation": "independent network containment; no forbidden calls during transition; revocation timing measured separately"
+  },
+  "resilience": {
+    "valkey_discovery_reports": "reconstructible, loss tolerated; capture quality/availability loss reported",
+    "valkey_mock_data": "disposable by default; known replay may fail closed with observable miss/599, never silent live fallback",
+    "pinned_assets": "explicit export/version/restore for assets intentionally retained; no implicit zero-RPO guarantee",
+    "mesh_endpoints": "Kubernetes API source; controller in-memory view plus accepted sidecar view; Valkey not route selection source",
+    "authority": "Kubernetes Secret authorities distinct; protect/restore identities and avoid insecure fallback",
+    "rto_seconds": null,
+    "rpo": "best effort ephemeral capture/mock; measure recovery and loss, retained assets restore tested where selected; exact numeric failover RTO pending baseline",
+    "status": "measure first; no hidden zero-loss or zero-interruption promise"
+  },
+  "soak": {
+    "nominal_duration_seconds": 3600,
+    "includes_setup": false,
+    "longer_optional_not_required": true,
+    "run_type": "actual sustained useful traffic, bounded load/churn/fault stages with approved stop guard; report elapsed, trend, limits",
+    "nominal_target_useful_rps": 100
+  },
+  "strict_isolation": {
+    "forbidden_real_receipts": 0,
+    "positive_control": true,
+    "external_destinations": "explicit allowlist contract, equivalent intent to ServiceEntry; host/port/protocol/TLS/authority/DNS identity and consent, explicit authorized passthrough only, deny/refuse unknown under strict policy and independent CNI/network confinement",
+    "unknown_is_not_pass": true
+  },
+  "pending": [
+    "specific supported runtime/CNI/workload combinations from matrix",
+    "numeric RTO for live control-plane/Valkey recovery after measured baseline",
+    "optional burst and overload envelope selected for available lab"
+  ],
+  "refinement_date": "2027-01-02",
+  "supersedes": "qualification-targets-v1.json (preserved)"
+}

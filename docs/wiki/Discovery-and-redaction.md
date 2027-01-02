@@ -39,6 +39,42 @@ the node **absorbing**: its literals merge into one parameter. gRPC paths are ne
 result does not depend on the order in which paths were seen. The controller re-applies templating on
 the union of all pods (`MIMIC_STORE_MAX_LITERALS`, 32).
 
+### Paths that you declare
+
+The rules above do not know your API. Two cases go wrong: short identifiers (`/products/ab`) stay one endpoint for each
+value, and a fixed route that looks like an identifier (`/products/product-search-1`) becomes a parameter. If you have an
+OpenAPI document, copy these paths from it:
+
+```yaml
+spec:
+  deployment: shop
+  discovery:
+    paths:
+      - /products/{sku}
+      - /products/product-search-1
+      - catalog.shop.svc:8080/items/{id}
+```
+
+- An entry without a host is for the calls that the service gets. With `<host>:<port>` before the path, it is for the
+  calls that the service makes to this destination. Use the authority that the endpoint list shows.
+- A fixed segment comes before a parameter. A fixed segment that you declare never merges with the others.
+- With `/products/{sku}`, each other value at this place is the parameter. Declare each fixed route that you want to keep
+  there. The list `/products/` with a slash at the end stays apart.
+- The name in `{…}` has no effect: the endpoint list shows `{products_id}`.
+- At most 64 entries for each deployment. gRPC paths need none.
+- In Kubernetes, the entries apply to pods created afterwards (`kubectl rollout restart`). The controller applies them
+  to the stored data at the next push: old values go into the declared parameter. The reverse is not possible: calls that
+  are in a parameter already stay there. To separate them, [reset the data](Operations) and record again.
+
+To see why a segment is a parameter, and which places are near the limit of 32 values:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/workloads/<ns>/<deployment>/endpoints | jq '.merges, (.endpoints[] | {template, parameters})'
+```
+
+`parameters` is `declared`, `limit` (too many values) or `value` (the values look like identifiers). The page of the
+deployment shows the same list under **Merged paths**.
+
 ## Schemas and volatile fields
 
 Bodies of `application/json`, `*/*+json` and `application/x-www-form-urlencoded` get a schema: types

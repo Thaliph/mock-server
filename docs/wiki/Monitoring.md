@@ -221,6 +221,71 @@ with `matchNames` fails the render, and `matchLabels` is not supported by Promet
 If your Prometheus Operator filters monitors by labels (for example `release: kube-prometheus-stack`), set
 `metrics.serviceMonitor.labels` and `metrics.podMonitor.labels` (and optional `annotations`).
 
+## Test alerts before you route them
+
+The repository includes five example alerts in `deploy/monitoring/mimic.rules.yml`.
+The chart does not load the file or configure a receiver.
+Use a separate Prometheus with synthetic targets first. Keep its notifications away from production receivers.
+
+### Check the labels
+
+1. Inspect the active targets and the result of `count by (cluster, namespace, job) (up)`.
+   The [bundled jobs](#the-bundled-prometheus-and-grafana) use `<release>-controller` and `mimic-sidecar`.
+   The examples use release `mimic` and namespace `mimic-system`.
+   For an external stack, check the labels from the [monitors](#scrape-objects-of-a-production-monitoring-stack).
+   Replace the job names in the rules if your Prometheus Operator changes them.
+2. Set a stable `cluster` target label on each scrape. Use a distinct value for each cluster.
+   A Prometheus external label alone is absent from local queries.
+   The rules require `cluster`, `namespace` and `job`. Sidecars also need `deployment`.
+3. Give `MimicControllerMissing` one exact selector per expected controller job.
+   Replace `pilot` with the cluster name. Copy the rule for each additional cluster, namespace or release.
+   A regular expression across clusters can hide the loss of one cluster.
+4. Add the target label `isolation="strict"` only to sidecars in a campaign that prohibits real traffic.
+   Use your trusted workload inventory to select them. This label does not change traffic.
+   The chart does not add it. A deliberate relay outside this selection does not trigger the alert.
+
+### Check the rules
+
+Run the checks from the repository root with `promtool` from your Prometheus version.
+
+```bash
+promtool check rules deploy/monitoring/mimic.rules.yml
+promtool test rules deploy/monitoring/mimic.rules.test.yml
+```
+
+Add the rule file to `rule_files` in your test Prometheus configuration.
+Check the configuration with `promtool check config` and the file name. Reload it and inspect the Rules page.
+Use a scrape interval of 30 seconds or less. Each condition must stay true for two minutes.
+Adjust the selectors, thresholds, windows and `for` periods in a copy. Update the test cases with each change.
+
+| Alert | Condition | Response and recovery check |
+|---|---|---|
+| `MimicControllerDown` | At least one controller scrape has `up=0`. | Check the target error, controller pods and access to the admin port. Restore the scrape. Verify `up=1` for every expected replica. |
+| `MimicControllerMissing` | No `up` series matches the expected job. | Check discovery permissions, selectors and target labels. Restore discovery and compare the targets with the expected replicas. |
+| `MimicValkeyDown` | A controller has `up=1` and `mimic_valkey_up=0`. | Pause changes to recordings. Check [Valkey](Operations#valkey), the primary and network access. Restore connectivity. Verify the gauge returns to 1 and the read API works. |
+| `MimicNoCA` | The estimated increase of `mimic_tls_connections_total{interception="no_ca"}` is at least three in two minutes. | Pause HTTPS replay. Check the controller connection and [TLS trust](TLS-interception). Restore the certificate path. Repeat a synthetic HTTPS call and check that `no_ca` stops increasing. |
+| `MimicUnexpectedRelay` | The relay counter increases over two minutes in a strict scope. | Stop the campaign. Check [mock policy](Mock-mode), TCP refusal and [pods without a sidecar](Operations#pods-without-a-sidecar). Verify coverage and zero upstream calls with a synthetic dependency before you resume. |
+
+The counter rules use `increase` per series before they sum the results. A process restart can reset a counter.
+A first event can create the series. A single event or a short burst can escape the alert.
+**Stop a strict test on any real call.** Check the upstream counters even when no alert fires.
+A missing sidecar emits no series. Check pod coverage and the expected targets separately.
+The optional Valkey exporter is unnecessary. The controller can stay Ready during a Valkey outage.
+
+### Rehearse delivery and recovery
+
+1. Use a disposable controller and Valkey with synthetic data. Connect the test Prometheus to a separate Alertmanager.
+   Route only to a local test receiver with `send_resolved: true`.
+2. Verify `up=1` and `mimic_valkey_up=1` on the same controller. Stop only the disposable Valkey.
+   Verify that the gauge falls to zero while the scrape succeeds.
+3. Wait for the next evaluation after the hold period. Check that `MimicValkeyDown` fires.
+   Confirm that the test receiver gets the firing notification.
+4. Start Valkey again. Verify the gauge returns to one and the alert clears.
+   Check the resolved notification separately. Record only the alert name and state.
+5. Remove the test route and the rule file entry. Reload both configurations and verify the rules are absent.
+
+This rehearsal covers the test receiver. Verify your own notification route separately before you rely on it.
+
 ## The bundled Prometheus and Grafana
 
 For demo and dev clusters, both are **on by default** and rendered by the chart's own templates: there is no
@@ -283,7 +348,7 @@ minutes later.
 | `mimic_mesh_retry_budget_exhausted_total` | counter, retries refused because the retry budget of the Service was used up (see [Mesh](Mesh#retries)) | `backend` |
 | `mimic_mesh_retries_skipped_total` | counter, failures of a retried kind that were not retried | `backend`, `reason` (`exhausted`: no try left; `method`: a `reset` of a method that is not idempotent; `buffer`: the body was not held) |
 | `mimic_mesh_retry_buffer_bytes` | gauge, request body bytes held for replay, at most `MIMIC_MESH_RETRY_BUFFER_TOTAL` | none |
-| `mimic_mesh_mirrored_total` | counter, one per drawn mirror of a routed request ([Mesh](Mesh#mirroring)); the series appears at the first copy | `backend` (the mirror Service port, bounded by the view), `result` (`sent`: a response head came back, any status; `error`: none did, or the deadline passed; `skipped_body`: the body did not fit the replay buffer or did not end in time; `skipped_limit`: no free slot, 256 per mirror Service port and 1024 per sidecar) |
+| `mimic_mesh_mirrored_total` | counter, one per drawn mirror of a routed request ([Mesh](Mesh#mirroring)); the series appears at the first copy | `backend` (the mirror Service port, bounded by the view), `result` (`sent`: a response head came back, any status; `error`: none did, or the deadline passed; `skipped_body`: the body did not fit the replay buffer or did not end in time; `skipped_limit`: no free slot, 256 per mirror Service port and 1024 per sidecar, or, in the gateway, a request head of more than about 15 KiB, or less with many field lines) |
 | `mimic_mesh_ejections_total` | counter, one per ejection of a pod by the caller's sidecar ([Mesh](Mesh#outlier-detection)); the series appears at the first ejection | `backend`, `reason` (`consecutive_failures`, `consecutive_5xx`) |
 | `mimic_mesh_ejected_endpoints` | gauge, pods of the Service port ejected now, updated every second and at each ejection; 0 for every Service port of the view | `backend` |
 | `mimic_mesh_breaker_max_requests` | gauge, configured `circuitBreaker.maxRequests` for this caller pod and Service | `service` |
@@ -333,6 +398,30 @@ have different label sets:
 `sum by (service, kind) (rate(mimic_mesh_faults_total[1m])) / on(service) group_left sum by (service) (rate(mimic_mesh_requests_total[1m]))`.
 A series that rises outside a planned test is a `MimicConfig` with `faults` left behind. Injected aborts are also in
 `mimic_mesh_requests_total{reason="fault-injected"}`.
+
+### Did the other app get my request?
+
+Three counters answer three questions. Read each one on the sidecar in the table.
+
+| Question | Metric | Sidecar |
+|---|---|---|
+| Did the caller try? | `mimic_mesh_attempts_total{backend,result}`: each try, also `connect_failed` | caller |
+| Did the request go to the app? | `mimic_inbound_delivered_total{protocol,mesh_tls}`: the sidecar wrote it to the connection of the app | called pod |
+| How did the call end? | `mimic_mesh_requests_total{status_class,reason}`: one for each request, after all its tries | caller |
+
+- Attempts go up and deliveries do not: the requests stop before the app. Look at `result` of the attempts, then at
+  `mimic_mesh_inbound_refusals_total` and `mimic_admission_requests_total` of the called pod.
+- Deliveries go up and the status is `5xx` or `none`: the app got the requests, and its answer is the problem.
+- Deliveries can be more than the calls of one caller: other callers and clients without a sidecar count too. The
+  probes that mimic rewrites do not count. The metric has no label for the caller. The access lines of the called pod have it
+  (`peer`) when the call used the mutual TLS of the mesh.
+- A delivery says that the sidecar wrote the request. It does not say that the app processed it. For HTTP/2, a request
+  that waits because the app limits its streams counts already. If the app then closes the connection, it did not get
+  this request: compare with the statuses.
+- What the sidecar does not read as HTTP has no delivery: `tcp` and `tls` connections, the bytes after an upgrade, and
+  an HTTP/1 request with both `Content-Length` and `Transfer-Encoding`.
+
+The dashboard `mimic-diagnostic` shows the attempts and the deliveries side by side, for the selected deployment.
 
 A retry rate to watch: `rate(mimic_mesh_retries_total[5m])` by `reason`; `mimic_mesh_retries_skipped_total`
 with `reason="exhausted"` rising means requests ran out of tries; `mimic_mesh_retry_budget_exhausted_total`
