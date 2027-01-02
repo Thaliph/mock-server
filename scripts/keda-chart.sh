@@ -6,8 +6,8 @@
 # Exit 0 on success, 1 when the download fails or the archive is not the pinned one, 2 on a usage error.
 set -euo pipefail
 
-version=2.21.1
-sha256=76b45621e48e18c9872cdc0c46295e4cbac1236fd379d06bca38ef91d8fb883e
+version=2.21.2
+sha256=29e054e2e65804f60c2dc988c0f0f3963217f36785051d558ef7933b806cb622
 
 case ${1:-} in
   --pin) echo "$version $sha256"; exit 0 ;;

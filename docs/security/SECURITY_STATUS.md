@@ -110,8 +110,9 @@ image also holds CVEs of a lower level with no fix. The table gives only one of 
 | RUSTSEC-2026-0383 | A root in `webpki-root-certs` | Not examined | 1.0.11 (#59) | Fixed |
 | RUSTSEC-2024-0449 | `unsafe-libyaml`, which nobody maintains | Not examined | Another YAML crate (#95) | Fixed |
 | CVE-2026-107561, CVE-2026-88960 | Grafana | Not examined | 13.3.2 (#752) | Fixed |
+| GHSA-g2j2-cwr8-7p65, GHSA-cq2x-jhr2-mfr4, GHSA-3873-j865-m24m | KEDA MySQL file access, restricted Secrets and trust of service certificates | The example uses restricted Secrets and the internal metrics service. It has no MySQL scaler. | [KEDA 2.21.2](https://github.com/kedacore/keda/releases/tag/v2.21.2) (#818, #821) | Fixed |
 | CVE-2026-97044, CVE-2026-97048, CVE-2026-97049, CVE-2026-97050, CVE-2026-97053 | Go packages in all three KEDA images | Reachability in the optional autoscaling example is unknown | Check the next KEDA build and scan again by 2027-01-20 (§11.1) | **Open** |
-| CVE-2026-77524 | KEDA, only in the example of autoscaling: its own token goes to an address that a user gives | No, from 2.21.0. The example uses 2.21.1 | 2.21.1. The same class of flaw for the token of an external Prometheus (#562) needs `deploy/autoscaling/keda-auth-policy.yaml` | Fixed |
+| CVE-2026-77524 | KEDA, only in the example of autoscaling: its own token goes to an address that a user gives | No, from 2.21.0. The example uses 2.21.2 | 2.21.1. The same class of flaw for the token of an external Prometheus (#562) needs `deploy/autoscaling/keda-auth-policy.yaml` | Fixed |
 | CVE-2025-69720 | `libtinfo6` in `mimic-init` | No: the flaw is in the program `infocmp`, which the image does not have (#856) | None: Debian 13 has no fix | **Open** |
 | CVE-2026-95690 | OpenSSL in the base image | No: it concerns DTLS, and mimic uses `rustls` | None: Debian 13 has no fix | **Open** |
 | CVE-2021-25740 | Kubernetes, by design | Yes, for a user who can write EndpointSlices | The gateway refuses loopback, link-local and multicast addresses | Accepted (§11.1) |
