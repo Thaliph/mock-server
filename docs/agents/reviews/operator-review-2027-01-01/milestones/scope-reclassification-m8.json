@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "approval_date": "2027-01-01",
+  "base_main_sha": "47f276ef4093322e3685e292a98b68759f0200dc",
+  "target_total": 77,
+  "previous_execution": 67,
+  "target_execution": 68,
+  "rollups": 7,
+  "release_decisions": 1,
+  "historical_outside_milestones": 1,
+  "m8_open_implementation_issues": 0,
+  "changes": [
+    {
+      "issue": 581,
+      "previous": {
+        "preferred_owner": "chef",
+        "milestone": "m8-deferred",
+        "kind": "deferred_or_historical",
+        "priority": "P3"
+      },
+      "updated": {
+        "title": "guard(v0): bounded normalized pattern detection and optional sampled classifier",
+        "preferred_owner": "claude",
+        "milestone": "m3-secure-mesh",
+        "kind": "execution",
+        "priority": "P1",
+        "owner_label_present": true,
+        "milestone_label_present": true
+      },
+      "reason": "Maintainer promotes existing bounded Guard v0 to V1 foundation; no duplicate issue."
+    },
+    {
+      "issue": 763,
+      "previous": {
+        "preferred_owner": "chef",
+        "milestone": "m8-deferred",
+        "kind": "deferred_or_historical"
+      },
+      "updated": {
+        "preferred_owner": null,
+        "milestone": null,
+        "kind": "historical_outside_milestones",
+        "owner_label_present": false,
+        "milestone_label_present": false,
+        "excluded_from_native": true
+      },
+      "reason": "Weekly status is historical, not planned work; leave normal lifecycle untouched."
+    }
+  ],
+  "milestone_title_overrides": {
+    "m8-deferred": "M8 — Future architecture and explorations"
+  },
+  "scope": "Empty implementation milestone M8; documentation-only futures: ambient, multicluster, VM/Compose hybrid discovery and mesh membership, serverless, agent-to-agent mesh/mock/quality and lifecycle research."
+}

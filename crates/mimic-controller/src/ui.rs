@@ -346,6 +346,10 @@ fn build_with_limits(
             get(missing),
         )
         .route(
+            "/v1/workloads/{namespace}/{deployment}/match-breakdown",
+            get(match_breakdown),
+        )
+        .route(
             "/v1/workloads/{namespace}/{deployment}/openapi",
             get(openapi_index),
         )
@@ -1187,14 +1191,22 @@ async fn map(
     let unreadable_meta = usize::try_from(skipped).unwrap_or(usize::MAX);
     let svg = parsed_query.svg;
     let ns_filter = parsed_query.namespace.clone();
+    let age_seconds = latest_push_ms.map(|last| now_ms.saturating_sub(last) / 1000);
+    let window_str = parsed_query.window.as_str().to_string();
+    let retention = mimic_core::ui::map::compute_retention(
+        &window_str,
+        age_seconds,
+        Some(ui.store.retention_seconds()),
+    );
     let meta = mimic_core::ui::map::MapMeta {
-        window: parsed_query.window.as_str().to_string(),
+        window: window_str,
         data_source: parsed_query.window.data_source().to_string(),
         namespace: parsed_query.namespace,
         generated_at: Some(rfc3339(now_ms)),
         latest_push_at: latest_push_ms.map(rfc3339),
-        age_seconds: latest_push_ms.map(|last| now_ms.saturating_sub(last) / 1000),
+        age_seconds,
         mesh_synced,
+        retention,
     };
     let body = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -1803,6 +1815,68 @@ async fn gateway_routes(
         })),
     )
         .into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchBreakdownQuery {
+    max_approximate_permille: Option<String>,
+    max_fallback_permille: Option<String>,
+    max_miss_permille: Option<String>,
+}
+
+fn parse_permille(raw: Option<&str>, name: &str) -> Result<Option<u16>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let val = raw
+        .parse::<u16>()
+        .ok()
+        .filter(|&v| v <= mimic_core::mock::MAX_PERMILLE)
+        .ok_or_else(|| format!("{name} must be an integer from 0 to 1000"))?;
+    Ok(Some(val))
+}
+
+/// `GET /v1/workloads/{namespace}/{deployment}/match-breakdown` (`MCK-27`, #988).
+async fn match_breakdown(
+    State(Ui { store, .. }): State<Ui>,
+    Path((namespace, deployment)): Path<(String, String)>,
+    Query(query): Query<MatchBreakdownQuery>,
+) -> Response {
+    let thresholds = match (
+        parse_permille(
+            query.max_approximate_permille.as_deref(),
+            "maxApproximatePermille",
+        ),
+        parse_permille(
+            query.max_fallback_permille.as_deref(),
+            "maxFallbackPermille",
+        ),
+        parse_permille(query.max_miss_permille.as_deref(), "maxMissPermille"),
+    ) {
+        (Ok(max_approximate_permille), Ok(max_fallback_permille), Ok(max_miss_permille)) => {
+            mimic_core::mock::MatchThresholds {
+                max_approximate_permille,
+                max_fallback_permille,
+                max_miss_permille,
+            }
+        }
+        (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => return bad_request(&msg),
+    };
+    let pods = match store.match_breakdown(&namespace, &deployment).await {
+        Ok(pods) => pods,
+        Err(err) => return err.into_response(),
+    };
+    let (merged, truncated) = mimic_core::mock::merge_pod_breakdowns(pods);
+    let report = match mimic_core::mock::evaluate_match_breakdown(merged, thresholds) {
+        Ok(report) => report,
+        Err(err) => return bad_request(&err.to_string()),
+    };
+    let mut value = report.to_json();
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("truncated".to_string(), json!(truncated));
+    }
+    Json(value).into_response()
 }
 
 struct Json(Value);

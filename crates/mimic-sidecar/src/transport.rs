@@ -450,12 +450,12 @@ mod mesh_eof_tests {
     use super::{ServerTlsStream, Socket};
 
     fn test_configs() -> (Arc<ServerConfig>, Arc<ClientConfig>) {
-        let kp = KeyPair::generate().unwrap();
+        let kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         let cert = params.self_signed(&kp).unwrap();
         let cert_der = CertificateDer::from(cert.der().to_vec());
         let key: PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(kp.serialize_der()).into();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(mimic_mesh_tls::ring_provider());
         let server = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()

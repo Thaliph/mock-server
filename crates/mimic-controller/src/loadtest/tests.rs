@@ -373,6 +373,8 @@ impl Fx {
                 secret_name: None,
                 max_refusal_percent: None,
                 max_error_percent: None,
+                max_approximate_percent: None,
+                max_fallback_percent: None,
                 isolation: mimic_core::load::isolation::IsolationSpec::default(),
                 isolation_mode_raw: None,
                 allowed_passthrough_raw: Vec::new(),
@@ -1934,4 +1936,100 @@ async fn ldt_24_controller_defaults_omitted_rate_to_capped_open_model_and_valida
     f.rec.tests.apply(zero_cap.clone());
     f.pass(t0 + 900).await;
     assert_eq!(f.phase(&zero_cap), ("Failed".into(), "Invalid".into()));
+}
+
+#[tokio::test]
+async fn mck_27_loadtest_lenient_match_thresholds_fail_when_exceeded_and_pass_within_limit() {
+    use mimic_core::mock::breakdown::{MatchTierCounts, PodMatchBreakdown};
+    use std::collections::BTreeMap;
+
+    let make_breakdown = || {
+        let mut by_endpoint = BTreeMap::new();
+        by_endpoint.insert(
+            "GET pay.test:80/charge".to_string(),
+            MatchTierCounts {
+                exact: 4,
+                endpoint: 1,
+                fallback: 1,
+                miss: 0,
+            },
+        );
+        PodMatchBreakdown {
+            by_endpoint,
+            truncated: false,
+        }
+    };
+    let make_stats = || {
+        let mut s = Stats::default();
+        for _ in 0..6 {
+            s.response(200, 1_500);
+        }
+        s
+    };
+
+    // Approximate share is 333 permille (33.3%). With maxApproximatePercent=20 -> ThresholdExceeded.
+    let f = fx(None, |c| c.status_interval = Duration::from_secs(1)).await;
+    let ns = running_fixture_ns();
+    f.deployment(&ns, "pay", true).await;
+    f.rec
+        .store
+        .write_match_breakdown(&ns, "pay", "pay-0", &make_breakdown())
+        .await
+        .unwrap();
+    let t0 = now_ms();
+    let mut test = f.test(&ns, "t-approx-fail", "pay", t0);
+    test.spec.max_approximate_percent = Some(20);
+    f.rec.tests.apply(test.clone());
+    f.pass(t0 + 1_000).await;
+    f.post_stats(&test, 0, true, Some("Completed"), make_stats())
+        .await;
+    f.pass(t0 + 11_000).await;
+    let status = f.status(&test);
+    assert_eq!(
+        (status["phase"].as_str(), status["reason"].as_str()),
+        (Some("Failed"), Some("ThresholdExceeded")),
+        "33.3% approximate with 20% limit must fail ThresholdExceeded: {status}"
+    );
+    assert!(
+        status["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("maxApproximatePercent"),
+        "message must name maxApproximatePercent: {status}"
+    );
+
+    // With maxApproximatePercent=40 and maxFallbackPercent=20 (fallback 16.6% <= 20%) -> Succeeded.
+    let f2 = fx(None, |c| c.status_interval = Duration::from_secs(1)).await;
+    let ns2 = running_fixture_ns();
+    f2.deployment(&ns2, "pay", true).await;
+    f2.rec
+        .store
+        .write_match_breakdown(&ns2, "pay", "pay-0", &make_breakdown())
+        .await
+        .unwrap();
+    let t1 = now_ms();
+    let mut test2 = f2.test(&ns2, "t-approx-ok", "pay", t1);
+    test2.spec.max_approximate_percent = Some(40);
+    test2.spec.max_fallback_percent = Some(20);
+    f2.rec.tests.apply(test2.clone());
+    f2.pass(t1 + 1_000).await;
+    f2.post_stats(&test2, 0, true, Some("Completed"), make_stats())
+        .await;
+    f2.pass(t1 + 11_000).await;
+    assert_eq!(
+        f2.phase(&test2),
+        ("Succeeded".into(), "Completed".into()),
+        "within lenient thresholds must succeed"
+    );
+
+    // maxApproximatePercent > 100 -> Invalid.
+    let f3 = fx(None, |_| {}).await;
+    let ns3 = running_fixture_ns();
+    f3.deployment(&ns3, "pay", true).await;
+    let t2 = now_ms();
+    let mut bad = f3.test(&ns3, "t-approx-bad", "pay", t2);
+    bad.spec.max_approximate_percent = Some(101);
+    f3.rec.tests.apply(bad.clone());
+    f3.pass(t2 + 1_000).await;
+    assert_eq!(f3.phase(&bad), ("Failed".into(), "Invalid".into()));
 }

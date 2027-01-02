@@ -17,9 +17,9 @@ FROM quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244
 # config), outside the 14-day cooldown.
 FROM docker.io/grafana/grafana:13.3.3-distroless@sha256:e4466e781be0f09ba040cf51b5d0c40e7eda18ba3680f3f296e76ff3fd8ca41d AS grafana
 
-# Dashboard sidecar of the bundled Grafana (#379): the chart's monitoring.grafana.sidecarImage, 2.14.3 published
-# 2026-11-02 (GitHub release), outside the 14-day cooldown.
-FROM quay.io/kiwigrid/k8s-sidecar:2.14.3@sha256:52d311dcedd587421a236c4d6c621f05614c40a51386e955e0699dca97ec0880 AS k8s-sidecar
+# Dashboard sidecar of the bundled Grafana (#379): the chart's monitoring.grafana.sidecarImage, 2.20.1 (published
+# 2026-12-28; fixes the 14 prior k8s-sidecar 2.14.3 CVEs; supersedes #1064).
+FROM quay.io/kiwigrid/k8s-sidecar:2.20.1@sha256:3260acaa04490c2dcab11f08040cf4267ee7212a4320d8e86f608ee51078ca42 AS k8s-sidecar
 
 # Valkey: the stage `valkey` is in images/valkey/Dockerfile (#570), which CI builds, scans and publishes.
 
@@ -33,7 +33,7 @@ FROM docker.io/library/python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e
 FROM curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93 AS e2e-curl
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS e2e-python
 FROM node:22-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS e2e-node
-FROM eclipse-temurin:21-jdk@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a AS e2e-jdk
+FROM eclipse-temurin:21-jdk@sha256:a23dfdaf46f0fed2a5332565fe504fc02cfe0149ca68f6a58722ab96020cf68d AS e2e-jdk
 
 # e2e: headless Chromium of the UI check (UI-12, scripts/e2e/ui_browser.py). The digest is the multi-arch index
 # of the pinned tag. Dependabot proposes later releases after its cooldown.

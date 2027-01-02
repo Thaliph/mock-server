@@ -1,0 +1,36 @@
+# Opt-in examples. Adapt the expected controller inventory and labels before use.
+# See docs/wiki/Monitoring.md for prerequisites, response steps and limits.
+groups:
+  - name: mimic
+    rules:
+      - alert: MimicControllerDown
+        expr: |
+          min by (cluster, namespace, job) (
+            up{cluster!="",namespace!="",job="mimic-controller"}
+          ) == 0
+        for: 2m
+      # Keep one exact selector per expected cluster, namespace and controller job.
+      - alert: MimicControllerMissing
+        expr: absent(up{cluster="pilot",namespace="mimic-system",job="mimic-controller"})
+        for: 2m
+      - alert: MimicValkeyDown
+        expr: |
+          min by (cluster, namespace, job) (
+            (mimic_valkey_up{cluster!="",namespace!="",job="mimic-controller"} == 0)
+            and (up{job="mimic-controller"} == 1)
+          ) == 0
+        for: 2m
+      - alert: MimicNoCA
+        expr: |
+          sum by (cluster, namespace, job, deployment) (
+            increase(mimic_tls_connections_total{cluster!="",namespace!="",job="mimic-sidecar",
+              deployment!="",interception="no_ca"}[2m])
+          ) >= 3
+        for: 2m
+      - alert: MimicUnexpectedRelay
+        expr: |
+          sum by (cluster, namespace, job, deployment) (
+            increase(mimic_mock_relayed_total{cluster!="",namespace!="",job="mimic-sidecar",
+              deployment!="",isolation="strict"}[2m])
+          ) > 0
+        for: 2m

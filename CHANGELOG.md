@@ -9,19 +9,42 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **UI saved filters, retention-window indicators, keyboard navigation, and non-color cues (`EXP-28`, #1007).**
+  `GET /v1/map` now includes `retention` (`windowed_hours`, `report_retention_seconds`, `out_of_retention`,
+  `boundary_reason`). The UI persists filter state under `mimic.ui.filters.v1` (URL wins) across tab navigation, adds
+  Reset, Copy link, and Reduced motion controls, displays a live retention boundary notice (`#map-retention`), adds a
+  skip link, keyboard shortcuts (`1`–`4`, `/`, `?`, `Escape`), focusable SVG links, `prefers-reduced-motion: reduce`,
+  and non-color status badges (`[ERR]`, `[WARN]`, `[MOCK]`, `[OK]`, `[RUN]`).
 - **Paths that you declare (#986).** `spec.discovery.paths` of a `MimicWorkload` holds the paths that you know, such as
   `/products/{sku}`, for the calls that the service gets and, with `<host>:<port>` before the path, for the calls that it
   makes. They come before the automatic templates: short values become one endpoint, and a fixed route such as
   `/products/product-search-1` keeps its own. The read API now tells why a segment is a parameter. The read API and the
   page of the deployment show the places that are near the limit before their paths merge.
+- **Match tier breakdown API and lenient load-test thresholds (`MCK-27`, #988).** Sidecars now record per-endpoint
+  mock match tiers (`exact`, `endpoint`, `fallback`, `miss`) under redacted bounded keys and push snapshots to
+  `POST /v1/workloads/{deployment}/match-breakdown`. The controller stores per-pod `:match_breakdown`, exposes read-only
+  `GET /v1/workloads/{namespace}/{deployment}/match-breakdown` (optional `maxApproximatePermille`,
+  `maxFallbackPermille`, `maxMissPermille` query parameters), and evaluates optional immutable
+  `MimicLoadTest` `spec.thresholds.{maxApproximatePercent,maxFallbackPercent}` on `Completed` runs.
 - **Count of the requests that reached the app (#977).** The new metric `mimic_inbound_delivered_total{protocol,mesh_tls}`
   counts an inbound HTTP request when the sidecar has written it to the app. A failed connection or a refused request does
   not count. So the tries of the caller, the deliveries and the final status are three separate counts. The dashboard
   `mimic-diagnostic` shows them, and the wiki page Monitoring says how to read them.
+- **Read-only Compose `nftables` and capability preflight check (#993).** Added
+  `MIMIC_REDIRECT_TARGET=netns MIMIC_REDIRECT_ACTION=check` in `mimic-init` (runs `nft -c -f -` with structured
+  `cause`, `hint`, `cap_net_admin`, and sanitized `error` diagnostics without changing rules), pure classifiers in
+  `mimic_core::redirect`, and `examples/docker-compose/preflight.sh` to validate Linux runtime, Compose v2,
+  `CAP_NET_ADMIN`, and kernel `nf_tables` support before starting Compose containers.
 - **Opt-in allowlisted business header matching in mock mode (#989).** `MimicWorkload` adds `spec.mock.matchHeaders`
   (up to 16 non-secret ASCII header names, delivered in `Mimic-Mock-Match-Headers` without pod restart). Allowlisted
   headers are kept in outbound request samples and compared as `request.header/<lower-name>` while built-in secret
   names, `spec.discovery.redact` names, value detectors and URL redaction remain enforced.
+- **Isolated e2e section baselines, 5-suite CI split, and `ci-ok` failure breakdown (#875).** `scripts/e2e.sh` now
+  splits the Kubernetes e2e suites into five shards (`core`, `discovery`, `mock`, `mesh`, `resilience`), adds
+  `--list-sections` / `--section <name>`, and resets Helm values to the baseline chart between sections when a prior
+  section installed overrides (`CHART_DIRTY` / `ensure_baseline_chart`). `ci-ok` now prints `FAILED:` vs `CANCELLED:`
+  job lists separately and writes a Markdown summary to `GITHUB_STEP_SUMMARY`. Added
+  `scripts/check-timing-flake.sh` to repeat timing-sensitive `cargo test` runs pinned to 2 CPUs (`taskset -c 0,1`).
 - **Per-stage discovery sample retention and truncation metrics (#987).** Sidecars now count `413`-stripped samples
   per direction in `mimic_discovery_samples_total{direction,result="stripped"}`, and the controller store now exposes
   `mimic_store_samples_total{direction,result}` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`,
@@ -146,6 +169,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- **`spec.mock.matchHeaders` also compares a header with many values (#1068).** A header with many values, such as a tenant,
+  was not compared after three calls. A sample recorded before the header was in the list could answer in place of the
+  sample with the right value.
 - **Gateway.** The memory of a gateway pod stays in its documented limit when many HTTP/2 clients send large request
   heads or bodies that wait. **New limits for HTTP/2, in the gateway, the sidecars and the controller:** a head or trailers have at most
   128 field lines, and the trailers of a request at most 8 field lines and 1 KiB. A request head over the limit gets

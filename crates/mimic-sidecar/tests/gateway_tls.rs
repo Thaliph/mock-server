@@ -166,7 +166,7 @@ impl ServerCertVerifier for ExactCertVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &mimic_mesh_tls::ring_provider().signature_verification_algorithms,
         )
     }
 
@@ -180,12 +180,12 @@ impl ServerCertVerifier for ExactCertVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &mimic_mesh_tls::ring_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        mimic_mesh_tls::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -512,7 +512,7 @@ async fn gw_108_tls_termination_sni_default_listener_access_line_and_http_coexis
     }
 
     let mut cfg_nosni =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ClientConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .dangerous()

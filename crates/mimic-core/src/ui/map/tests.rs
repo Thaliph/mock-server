@@ -1225,6 +1225,7 @@ fn exp_27_json_includes_window_data_source_namespace_and_freshness() {
         latest_push_at: Some("2026-12-29T09:59:30Z".to_string()),
         age_seconds: Some(30),
         mesh_synced: true,
+        retention: MapRetention::default(),
     };
     let parsed: serde_json::Value = serde_json::from_str(&map.to_json()).expect("valid JSON");
     assert_eq!(parsed["window"], "5m");
@@ -1237,4 +1238,50 @@ fn exp_27_json_includes_window_data_source_namespace_and_freshness() {
     );
     assert_eq!(parsed["freshness"]["age_seconds"], 30);
     assert_eq!(parsed["freshness"]["mesh_synced"], true);
+}
+
+#[test]
+fn exp_28_map_retention_flags_out_of_window_and_preserves_determinism() {
+    assert_eq!(WINDOWED_RETENTION_HOURS, 24);
+
+    // Fresh call inside 5m window is within retention.
+    let fresh = compute_retention("5m", Some(120), Some(86_400));
+    assert_eq!(fresh.windowed_hours, 24);
+    assert_eq!(fresh.report_retention_seconds, Some(86_400));
+    assert!(!fresh.out_of_retention);
+    assert_eq!(fresh.boundary_reason, None);
+
+    // Call older than 24h windowed retention is flagged out_of_retention.
+    let stale_window = compute_retention("5m", Some(25 * 3_600), Some(7 * 86_400));
+    assert!(stale_window.out_of_retention);
+    assert!(
+        stale_window
+            .boundary_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("24h")),
+        "boundary_reason must cite 24h window: {stale_window:?}"
+    );
+
+    // Cumulative call older than report TTL is flagged out_of_retention.
+    let stale_report = compute_retention("cumulative", Some(3_601), Some(3_600));
+    assert!(stale_report.out_of_retention);
+    assert!(
+        stale_report
+            .boundary_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("retention")),
+        "boundary_reason must cite retention TTL: {stale_report:?}"
+    );
+
+    // JSON includes retention object deterministically.
+    let mut map = build(&[], None, &Limits::default());
+    map.meta.retention = stale_window;
+    let first = map.to_json();
+    let second = map.to_json();
+    assert_eq!(first, second);
+    let parsed: serde_json::Value = serde_json::from_str(&first).expect("valid JSON");
+    assert_eq!(parsed["retention"]["windowed_hours"], 24);
+    assert_eq!(parsed["retention"]["report_retention_seconds"], 7 * 86_400);
+    assert_eq!(parsed["retention"]["out_of_retention"], true);
+    assert!(parsed["retention"]["boundary_reason"].is_string());
 }

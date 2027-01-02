@@ -376,6 +376,8 @@ pub struct Keys {
     pub sets: String,
     /// The calls of each pod in `mock` that the recording does not have (#1027).
     pub missing: String,
+    /// Per-pod mock match tier breakdown hash for the deployment (#988).
+    pub match_breakdown: String,
     /// Sorted set of live pinned mock asset digests for the deployment (#611).
     pub assets: String,
     /// Hash of the `source` of each imported asset, by digest (#709).
@@ -388,6 +390,8 @@ pub struct Keys {
     pub ns_index: String,
     /// The deployments of the namespace that have a `missing` key (#1027).
     pub missing_index: String,
+    /// The deployments of the namespace that have a `match_breakdown` key (#988).
+    pub match_breakdown_index: String,
     /// The deployments without a `MimicWorkload` whose pulls are noted (spec §7.7).
     pub pulls_index: String,
     pub workloads: String,
@@ -426,6 +430,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         relayed: format!("{base}:relayed"),
         sets: format!("{base}:sets"),
         missing: format!("{base}:missing"),
+        match_breakdown: format!("{base}:match_breakdown"),
         assets: format!("{base}:assets"),
         asset_sources: format!("{base}:asset-sources"),
         seq: format!("{base}:seq"),
@@ -433,6 +438,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         map_buckets: format!("{base}:map_buckets"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
         missing_index: format!("mimic:v1:ns:{namespace}:missing"),
+        match_breakdown_index: format!("mimic:v1:ns:{namespace}:match_breakdown"),
         pulls_index: format!("mimic:v1:ns:{namespace}:pulls"),
         workloads: WORKLOADS_KEY.to_string(),
         deployment: deployment.to_string(),
@@ -1623,6 +1629,11 @@ impl Store {
         &self.config.limits
     }
 
+    /// The configured report retention TTL in seconds (`MIMIC_STORE_TTL`).
+    pub fn retention_seconds(&self) -> u64 {
+        self.config.ttl.as_secs()
+    }
+
     /// Merges the push into the deployment's report. Answered after the write that holds it.
     #[cfg(test)]
     pub async fn push(
@@ -2044,6 +2055,68 @@ impl Store {
             .write_missing
             .key(&k.missing)
             .key(&k.missing_index)
+            .arg(pod)
+            .arg(json)
+            .arg(MAX_MISSING_PODS)
+            .arg(ttl_ms.min(FIELD_TTL_MS))
+            .arg(ttl_ms)
+            .arg(now_ms())
+            .arg(&k.deployment)
+            .arg(self.config.max_deployments)
+            .invoke_async::<i64>(&mut conn)
+            .await;
+        match written {
+            Ok(1) => Ok(()),
+            Ok(-1) => Err(StoreError::Deployments),
+            Ok(_) => Err(StoreError::TooLarge),
+            Err(e) => Err(self.failed(e).await),
+        }
+    }
+
+    /// Per-pod mock match tier breakdowns for a deployment (`MCK-27`, #988). Unreadable entries
+    /// are skipped with one ERROR per streak.
+    pub async fn match_breakdown(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<Vec<mimic_core::mock::PodMatchBreakdown>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let fields = self.hash(&k.match_breakdown).await?;
+        let stored = fields.len();
+        let lists: Vec<mimic_core::mock::PodMatchBreakdown> = fields
+            .into_values()
+            .filter_map(|json| mimic_core::mock::PodMatchBreakdown::parse(json.as_bytes()))
+            .collect();
+        self.unreadable_streak(
+            namespace,
+            deployment,
+            "stored match breakdown unreadable",
+            (stored - lists.len()) as u64,
+        );
+        Ok(lists)
+    }
+
+    /// Replaces the match tier breakdown of `pod`; an empty breakdown removes it (`MCK-27`, #988).
+    /// Reuses the generic `write_missing` Lua script with identical pod/deployment bounds.
+    pub async fn write_match_breakdown(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        pod: &str,
+        snap: &mimic_core::mock::PodMatchBreakdown,
+    ) -> Result<(), StoreError> {
+        let k = keys(namespace, deployment).map_err(|_| StoreError::Name)?;
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
+        let json = if snap.by_endpoint.is_empty() {
+            Vec::new()
+        } else {
+            snap.to_json()
+        };
+        let mut conn = self.connection().await?;
+        let written = self
+            .write_missing
+            .key(&k.match_breakdown)
+            .key(&k.match_breakdown_index)
             .arg(pod)
             .arg(json)
             .arg(MAX_MISSING_PODS)
