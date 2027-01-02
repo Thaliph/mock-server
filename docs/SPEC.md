@@ -8190,11 +8190,15 @@ random numbers it hands to the draw.
   message, no body) gives no body fields, as a request without body. As for a JSON body, a leaf that the endpoint's exchanges give volatile values (at least 3 observations, at least half of them distinct, §6) is not compared: with a few calls recorded, a message field that differs between them is volatile, and the first sample answers. A field whose §6
   name (array indices written `*`) is in the endpoint's `volatile` or `redacted` list, or whose
   value holds a placeholder (or the legacy marker `<redacted>`), is left out on both sides: it
-  is never compared.
+  is never compared. The two lists do not apply to a header of `spec.mock.matchHeaders` (#1068): only a
+  placeholder leaves it out.
 - **Tiers**, first that gives a sample wins, samples taken in snapshot order, `1xx` samples
   never used:
-  1. `exact`: the first sample whose fields are exactly the request's (same names, same
-     values; same body media type, or both without body);
+  1. `exact`: a sample whose fields are exactly the request's (same names, same
+     values; same body media type, or both without body). If there is more than one, the sample with the most
+     compared fields answers; ties go to the first. A placeholder leaves its field out. Thus a sample recorded
+     before a header was in `spec.mock.matchHeaders` is `exact` for each value of the header. It answers when no other
+     `exact` sample has more compared fields;
   2. `endpoint`: the sample that shares the most fields (same name and value) with the
      request, at least one; ties go to the first;
   3. `fallback`: the endpoint's most frequent status other than `1xx` (ties: the lowest); the
@@ -8210,7 +8214,7 @@ random numbers it hands to the draw.
   The policy does not change the misses `authority`, `endpoint`, `connect`, `upgrade` and
   `overload`. The pure lookup of `mimic-core` takes the policy as an input. An `exact` sample
   can differ from the request in the fields that the tiers do not compare: volatile and
-  redacted fields, placeholders and header values (§11.1).
+  redacted fields, placeholders, and the headers that are not in `spec.mock.matchHeaders` (§11.1).
 - **Answer.** The sample's status and response headers in their order, without
   `content-length`, `content-encoding`, `transfer-encoding`, `connection`, `keep-alive`,
   `te`, `trailer`, `upgrade` and `proxy-connection`, plus `content-length` of the body sent and
@@ -9940,7 +9944,7 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `no_match`. To keep the old answers, set `spec.mock.match: lenient`. The maintainer chose
   this default on #607.
 - (#607) **`strict` compares only the fields of §8.** The tiers do not compare volatile fields,
-  redacted fields, placeholders and header values. Thus an `exact` sample can hold the values
+  redacted fields, placeholders, and the headers that are not in `spec.mock.matchHeaders`. Thus an `exact` sample can hold the values
   of another recorded request in these fields.
 - (#607) **The match policy can lag a change.** A sidecar applies the policy of its last pull
   answer. A change reaches a pod within one pull interval while the controller answers. A view
@@ -11607,6 +11611,8 @@ Controller integration tests run against a real Valkey and the fake API server a
 | MCK-24 | **I** (controller, Valkey). Limit of the notes of the pulls (§7.7), with `MIMIC_STORE_MAX_DEPLOYMENTS` at 2. <ul><li>One pod pulls for 5 deployment names that TLS-06 accepts for it. Each answer is `200`. Only 2 names have a key `:pulls`, `:relayed` or `:sets`, `mimic_store_writes_total{result="refused"}` is 3, and the log has one WARN.</li><li>A name that has a place keeps it: its next pull is noted.</li><li>In the same full namespace, the pull of a deployment that a `MimicWorkload` names is noted, and it takes no place.</li><li>Another namespace has its own places.</li><li>A place is free again when its last pull is older than min(24 h, `MIMIC_STORE_TTL`), also while another deployment pulls. A deployment that pulls again keeps its place.</li></ul> |
 | MCK-25 | **U/I** (#989). Opt-in allowlisted business header matching without secrets (§6.1, §7.7, §8). <ul><li>**U (`mimic-core`)**: allowlisted non-secret headers (`x-tenant`, `x-api-version`) distinguish samples in `Index::lookup_with_headers` (`exact` vs `no_match` in `strict`, `endpoint`/`fallback` in `lenient`), non-allowlisted headers do not affect matching, secret header names (`authorization`, `cookie`, `x-api-key`, `x-auth-token`, `x-signature`, custom `spec.discovery.redact` name) are always rejected by `sanitize_match_headers` and `Redactor::with_allowed_outbound_headers`, secret values (JWT or token prefix) inside an allowlisted header are redacted by `value_hit` and dropped from comparison, and `parse_match_headers_header` accepts empty and valid sorted/lower-case lists while rejecting invalid or over-cap values.</li><li>**I (controller, Valkey)**: `Mimic-Mock-Match-Headers` is emitted on `200`, `304` and authorized `503` (absent on `400`, `401`, `403`, `405` and `429`), lower-cased, sorted and deduplicated across multiple `MimicWorkload`s, strips built-in and `spec.discovery.redact` secrets, clears via an empty header when removed, and push re-redaction preserves allowlisted non-secret outbound headers while still redacting secret headers and secret values.</li><li>**U (sidecar `mode.rs`)**: `Announced::from_headers` and `ModeState::observe` apply `Mimic-Mock-Match-Headers` on both in-cluster and external sidecars (including `304` pulls where mode, factor, TCP policy and match policy did not change), keep the previous list on absent or invalid headers, clear on an empty header, update `lists.redactor` for in-cluster sidecars, and keep external sidecar `gate_recording()` closed until `Mimic-Discovery-Redact` arrives.</li></ul> |
 | MCK-26 | **U** (#988, #1047). Pure `mimic-core::mock::breakdown` aggregates mock match tier counts (`exact`, `endpoint`, `fallback`, `miss`) with saturating arithmetic, computes integer floor permille shares (`0..=1000`) in `u128` using the combined floor `((endpoint + fallback) * 1000) / total` for `approximate` (for example `4, 1, 1, 0` gives `endpoint=166`, `fallback=166`, `approximate=333`), validates optional `MatchThresholds` (`None` or `Some(0..=1000)`) in field order returning `MatchThresholdError::OutOfRange { field, value }` whose `Display` names both `field` and `value`, evaluates thresholds overall then per ascending `BTreeMap` endpoint key (skipping zero-total endpoints) in fixed order `approximate`, `fallback`, `miss` (`observed <= limit` passes), sets `passed = violations.is_empty()`, and serialises deterministic camelCase JSON with `byEndpoint` as an object `{ "<key>": { "total", "counts", "sharesPermille" } }`. |
+| MCK-30 | **U** (#1068). Two samples of one endpoint: one recorded before `x-tenant` was in `matchHeaders` (it holds the placeholder), one recorded after, with `x-tenant: beta`. In `strict`, a request with `beta` gets the second one, whatever the order of the two samples. A request with `alpha` gets the first one, because no sample has its value. Both answers have the tier `exact`. When each `exact` sample has a placeholder, the one with more compared fields answers, and a tie goes to the first. |
+| MCK-31 | **U** (#1068). Three samples with a different `x-tenant` each make the header volatile (§6). With `x-tenant` in `matchHeaders`, a `strict` request of each tenant gets its own sample, and a request with another tenant is a miss `no_match`. |
 
 ### 12.12 F11 — Load test of a mocked deployment
 
