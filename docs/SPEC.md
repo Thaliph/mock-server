@@ -9462,11 +9462,12 @@ later, above mimic's floor of 1.33 (INJ-17).
   The HPA follows the larger replica count. The limit gauge is absent without a contract, so
   both queries are empty then, and the HPA holds as above. The window is at least four scrape
   intervals. The variant has no 15 s smoothing of its own.
-- **Image scans** (Trivy, 2026-11-24). The three 2.21.1 images show no finding at any
-  severity (Debian 13.7 distroless base). The 2.21.0 images, outside the cooldown, have 7, 7
-  and 6 HIGH (Go standard library, `golang.org/x/net`, `go-jose`), all fixed in 2.21.1.
-  2.21.1 was published on 2026-11-15 (images) and 2026-11-16 (chart), so the PR that pins it
-  merges on or after **2026-11-30**, when the 14-day cooldown ends.
+- **Image scans** (ADM-72, 2027-01-02, Trivy 0.77.0, database of 2026-12-31). On both amd64
+  and arm64, KEDA 2.21.2 has these findings per image. The counts also apply to 2.21.1.
+  The operator and the admission webhooks each have 6 HIGH and 8 MEDIUM. The metrics server
+  has 6 HIGH and 12 MEDIUM. All three have zero CRITICAL, LOW and UNKNOWN. See §11.1.
+  The chart render has the same 13 configuration findings as the audit in ADM-72.
+  The four Kubernetes manifests in `deploy/autoscaling/` have none. The render includes the values file.
 
 ## 11. Security baseline
 
@@ -10397,6 +10398,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   so namespace `edit` and `admin` do not grant `keda.sh` objects: granting them is the cluster
   admin's decision. An external Prometheus can scope the query with KEDA's `namespace`
   parameter behind prom-label-proxy (the wiki says so).
+- (M5, #818, #821) **KEDA images include vulnerable Go packages.** The optional autoscaling
+  example uses KEDA 2.21.1 and the 2.21.2 admission webhooks. Each image has CVE-2026-97044 in both the Go standard library
+  and `golang.org/x/net`. The library also has CVE-2026-97048, CVE-2026-97049, CVE-2026-97050
+  and CVE-2026-97053. These include risks of denial of service and disclosure through a proxy.
+  The scan does not establish which code paths KEDA uses. Limit who can configure scalers.
+  Review by **2027-01-20** or at the next KEDA release, whichever comes first. Check for builds
+  with Go 1.27.5 and `golang.org/x/net` 0.64.0 or later and scan all three images again.
 - (M5, #455) **KEDA's operator is a cluster-wide scaler.** Its chart grants it, in every namespace:
   - `get`, `list` and `watch` on pods, services, ConfigMaps, ServiceAccounts, EndpointSlices,
     Deployments, ReplicaSets and StatefulSets;
