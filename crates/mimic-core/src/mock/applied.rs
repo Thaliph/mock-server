@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use super::coverage::{Coverage, CoverageState};
 use crate::Mode;
 use crate::discovery::status::rfc3339_seconds;
 
@@ -85,10 +86,18 @@ pub struct ModeAppliedInput<'a> {
     pub pods: u64,
     /// `status.mode.otherPods`.
     pub other_pods: u64,
+    /// `status.mode.instances`.
+    pub instances: u64,
+    /// `status.mode.otherInstances`.
+    pub other_instances: u64,
+    /// Whether any `MimicWorkload` of the workload has `spec.vm` (§7.11, #586).
+    pub vm: bool,
     /// `status.mode.readyReplicas`.
     pub ready_replicas: u64,
     /// `status.discovery.pods`.
     pub discovery_pods: u64,
+    /// Per-pod UID injection coverage from the pod cache when enabled (spec §7.4, #966).
+    pub coverage: Option<Coverage>,
     /// `metadata.generation` of the `MimicWorkload`.
     pub generation: i64,
     /// The condition the cache holds.
@@ -109,23 +118,42 @@ pub struct Applied {
 /// The first row of the table applies; the mode does not change the row. The time of the
 /// condition is the cached one while its `status` stays the same.
 pub fn mode_applied(input: &ModeAppliedInput<'_>) -> Applied {
-    let (status, reason, message) = if input.other_pods > 0 {
+    let known_cov = input
+        .coverage
+        .filter(|cov| cov.state != CoverageState::Unknown && cov.expected > 0);
+    let (status, reason, message) = if input.other_pods > 0
+        || known_cov.is_some_and(|cov| cov.other_mode > 0)
+    {
         (
             ConditionStatus::False,
             "PodsNotFollowing",
             "Some pods pulled a mode that is not the effective mode.",
         )
-    } else if input.pods == 0 && input.ready_replicas > 0 && input.discovery_pods > 0 {
+    } else if !input.vm && input.pods == 0 && input.ready_replicas > 0 && input.discovery_pods > 0 {
         (
             ConditionStatus::False,
             "NoPulls",
             "Pods push reports, but no pod pulled the mode.",
         )
-    } else if input.pods < input.ready_replicas {
+    } else if known_cov.is_some_and(|cov| cov.uninjected > 0 || cov.active < cov.expected)
+        || input.pods < input.ready_replicas
+    {
         (
             ConditionStatus::False,
             "PodsWithoutSidecar",
             "Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.",
+        )
+    } else if input.vm && input.other_instances > 0 {
+        (
+            ConditionStatus::False,
+            "InstancesNotFollowing",
+            "Some instances pulled a mode that is not the effective mode.",
+        )
+    } else if input.vm && input.instances == 0 {
+        (
+            ConditionStatus::False,
+            "NoInstancePulls",
+            "No instance pulled the mode.",
         )
     } else {
         (

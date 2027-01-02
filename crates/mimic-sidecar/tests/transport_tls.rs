@@ -39,7 +39,7 @@ fn pki(alpn: &[&[u8]]) -> Pki {
     let der: CertificateDer<'static> = cert.cert.der().clone();
     let key: PrivateKeyDer<'static> =
         PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(mimic_mesh_tls::ring_provider());
     let mut server = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -232,10 +232,13 @@ fn ctx(dst: std::net::SocketAddr) -> Ctx {
         direction: Direction::Outbound,
         dst,
         tls: true,
+        mesh_tls: false,
+        peer: None,
         sni: None,
         proxy,
         aborted,
         refusals: Default::default(),
+        decision: None,
     }
 }
 

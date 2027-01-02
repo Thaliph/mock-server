@@ -130,6 +130,7 @@ impl Rig {
             controller: Some(GatewayController {
                 url: format!("https://{}", api.addr),
                 ca: api.ca_pem.clone(),
+                server_name: None,
                 token_file: auth_file,
                 gateway_name: "web-gw".into(),
             }),
@@ -192,6 +193,7 @@ async fn gw_61_access_lines_and_metrics_direction_gateway_bounded_authority_and_
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*.example.com".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -395,6 +397,7 @@ fn x_example_view(port: u16, pod_vip: SocketAddr) -> GatewayView {
     gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -695,6 +698,53 @@ async fn gw_72_http1_refusals_are_limited_per_reason_and_all_counted() {
     assert_eq!(refusals_logged(&lines, "unsupported"), 31);
     assert_eq!(requests_total(&rig, "5xx") - before_5xx, 31.0);
 
+    rig.gw.shutdown();
+    rig.gw.drain(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn gw_156_the_refusals_count_in_the_mesh_metrics() {
+    let _logs = capture_logs();
+    let port = free_port();
+    let view = x_example_view(port, vip(10));
+    let rig = Rig::start(port, view, BTreeMap::new(), TIMEOUT).await;
+    // The head reader refuses the first request, the edge check the second one.
+    for (head, count) in [
+        (
+            "GET / HTTP/1.1\r\nHost: a.example.com\r\nHost: b.example.com\r\n",
+            1,
+        ),
+        ("GET /a/../b HTTP/1.1\r\nHost: x.example.com\r\n", 1),
+        ("GET / HTTP/1.1\r\nHost: other.test\r\n", 20),
+    ] {
+        for _ in 0..count {
+            let mut client = TcpStream::connect(rig.addr).await.unwrap();
+            let head = format!("{head}Connection: close\r\n\r\n");
+            client.write_all(head.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            tokio::time::timeout(TIMEOUT, client.read_to_end(&mut answer))
+                .await
+                .expect("the connection closes")
+                .unwrap();
+            assert!(answer.starts_with(b"HTTP/1.1 40"));
+        }
+    }
+    let encoded = rig.metrics.encode();
+    for (reason, count) in [("invalid-request", 2.0), ("no-route", 20.0)] {
+        let reason = format!("reason=\"{reason}\"");
+        let labels = [
+            "service=\"shop/web-gw\"",
+            "route=\"none\"",
+            "backend=\"none\"",
+            "status_class=\"4xx\"",
+            reason.as_str(),
+        ];
+        assert_eq!(
+            counter_for(&encoded, "mimic_mesh_requests_total", &labels),
+            count,
+            "{reason}"
+        );
+    }
     rig.gw.shutdown();
     rig.gw.drain(Duration::from_secs(2)).await;
 }

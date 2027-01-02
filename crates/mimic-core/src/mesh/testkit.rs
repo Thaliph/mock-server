@@ -19,6 +19,7 @@ pub fn svc(ns: &str, name: &str, ip: &str, ports: &[(u16, Option<&str>, TargetPo
                 port: *port,
                 name: name.map(Into::into),
                 target_port: target_port.clone(),
+                app_protocol: None,
             })
             .collect(),
     }
@@ -41,6 +42,7 @@ pub fn ep(ip: &str, ready: bool) -> Endpoint {
         serving: ready,
         terminating: false,
         zone: None,
+        pod: None,
     }
 }
 
@@ -90,6 +92,7 @@ pub fn cfg(ns: &str, name: &str, created: i64, targets: &[(TargetKind, &str)]) -
             .collect(),
         destinations: None,
         mesh_enabled: None,
+        mesh_tls: None,
         slow_start: None,
         retries: None,
         retry_budget: None,

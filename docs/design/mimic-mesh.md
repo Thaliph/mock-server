@@ -54,8 +54,12 @@ for HTTP traffic between workloads, without a second proxy and without a change 
 - kill switches: the whole mesh (chart `mesh.enabled`) and one workload
   (`MimicConfig.spec.mesh.enabled: false`) fall back to today's byte-exact relay (§3.4).
 
-**Non-goals** (v2 of the mesh or never): mTLS, workload identity and authorization policies;
-multi-cluster (only a `cluster` field is kept in mind, §16); Gateway API experimental channel;
+**Not in this design, but necessary for the stable v1** (`docs/PRODUCT.md`, 2026-12-24): mTLS, workload
+identity and authorization policies. [`mesh-security.md`](mesh-security.md) is the design of the identity and of mTLS. The
+design of the authorization policies is [`access-rules.md`](access-rules.md).
+
+**Non-goals** (v2 of the mesh or never): multi-cluster (only a `cluster` field is
+kept in mind, §16); Gateway API experimental channel;
 `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`; locality/zone-aware routing; rate limiting
 across pods (the contract is per pod, §9); app-status retries (`5xx`); traces (logs and metrics
 only, as everywhere in mimic); a general-purpose service mesh feature set.
@@ -243,7 +247,8 @@ asserts exactly the stated difference, and the head reader has a fuzz target):
 Both controller replicas run `kube-runtime` reflectors (no leader, every step idempotent, as
 today) on: `Service`, `EndpointSlice` (`discovery.k8s.io/v1`), `HTTPRoute` and
 `ReferenceGrant` (`gateway.networking.k8s.io`, when the CRDs exist), `MimicConfig`,
-`MimicWorkload`, and from M6 `GatewayClass` and `Gateway`. Only metadata and the fields used are
+`MimicWorkload`, and from M6 `GatewayClass` and `Gateway`. The mesh identity adds the metadata of `Pod`
+([`mesh-security.md`](mesh-security.md) §6). Only metadata and the fields used are
 kept in memory (selectors and annotations dropped).
 
 ### 4.2 The scope of one sidecar
@@ -358,7 +363,8 @@ explorer UI (§17.2) shows outbound authorities that look like Services of other
   `backendRefs` (Service-level canary: `cart-v1` 90, `cart-v2` 10); filters
   `RequestHeaderModifier` and `ResponseHeaderModifier` (Core), `RequestMirror`; `timeouts.request`
   and `timeouts.backendRequest`. A route using anything else (`RegularExpression` matches,
-  `URLRewrite`, `RequestRedirect`, `CORS`, `ExtensionRef`) is **not programmed**: its parent
+  `URLRewrite`, `RequestRedirect` (a Gateway parent supports it, `docs/SPEC.md` §7.10),
+  `CORS`, `ExtensionRef`) is **not programmed**: its parent
   status gets `Accepted: False`, reason `UnsupportedValue`, a message naming the field, and the
   Service keeps its default behaviour. `retry` (promoted to Standard in v1.7.0, released
   2026-10-29: `codes`, `attempts`, `backoff`) is ignored with condition message `retry is
@@ -398,7 +404,7 @@ explorer UI (§17.2) shows outbound authorities that look like Services of other
     HelloRetryRequest included), never during a socket read or write. So a handshake flood
     cannot stop the probes.
   - `rustls` (already in the sidecar, `ring` provider) terminates TLS: TLS 1.2 and 1.3, AEAD
-    with ECDHE, no early data, ALPN `http/1.1`. A certificate resolver gets the SNI from
+    with ECDHE, no early data, ALPN `http/1.1` (from #816: `h2`, then `http/1.1`). A certificate resolver gets the SNI from
     `rustls` and selects the listener with the order of `gateway::table`. A request whose host
     selects another listener gets `421`.
   - A ref to another namespace is `RefNotPermitted`, also with a ReferenceGrant: a pod cannot

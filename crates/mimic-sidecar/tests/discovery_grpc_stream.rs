@@ -7,8 +7,9 @@ mod common;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{capture_logs, counted, fixture_discovery};
 use http_body_util::{BodyExt, Full};
@@ -22,7 +23,7 @@ use mimic_core::grpc::wire::{Field, Message, Value};
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig};
 use mimic_sidecar::listener::Direction;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const GAP: Duration = Duration::from_millis(100);
@@ -64,49 +65,63 @@ impl Body for Paced {
 /// `grpc-status: 0`, `x-trace-bin` and `x-request-id`; the messages are the same whatever the
 /// request holds, and `size` bytes of padding go into each when it is not 0.
 async fn server(count: u64, size: usize) -> SocketAddr {
-    server_as(count, size, "application/grpc").await
+    server_as(count, size, "application/grpc", None).await
 }
 
-/// As [`server`], with the `content-type` the server answers with.
-async fn server_as(count: u64, size: usize, content_type: &'static str) -> SocketAddr {
+/// As [`server`], with the `content-type` the server answers with. With `received`, a message
+/// follows the one before it only after the client got that one (one permit), then `GAP`: a relay
+/// that holds a message back never ends the call, however slow the machine is.
+async fn server_as(
+    count: u64,
+    size: usize,
+    content_type: &'static str,
+    received: Option<Arc<Semaphore>>,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
             let (s, _) = listener.accept().await.unwrap();
+            let received = received.clone();
             tokio::spawn(async move {
-                let service = service_fn(move |req: Request<Incoming>| async move {
-                    let _ = req.into_body().collect().await;
-                    let (tx, rx) = mpsc::channel(8);
-                    tokio::spawn(async move {
-                        for n in 1..=count {
-                            let mut data = message(n);
-                            if size > 0 {
-                                data = framed(vec![Field {
-                                    number: 1,
-                                    value: Value::Bytes(vec![0xff; size]),
-                                }]);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let received = received.clone();
+                    async move {
+                        let _ = req.into_body().collect().await;
+                        let (tx, rx) = mpsc::channel(8);
+                        tokio::spawn(async move {
+                            for n in 1..=count {
+                                let mut data = message(n);
+                                if size > 0 {
+                                    data = framed(vec![Field {
+                                        number: 1,
+                                        value: Value::Bytes(vec![0xff; size]),
+                                    }]);
+                                }
+                                if tx.send(Frame::data(Bytes::from(data))).await.is_err() {
+                                    return;
+                                }
+                                if n < count {
+                                    if let Some(received) = &received {
+                                        received.acquire().await.unwrap().forget();
+                                    }
+                                    tokio::time::sleep(GAP).await;
+                                }
                             }
-                            if tx.send(Frame::data(Bytes::from(data))).await.is_err() {
-                                return;
-                            }
-                            if n < count {
-                                tokio::time::sleep(GAP).await;
-                            }
-                        }
-                        let mut trailers = HeaderMap::new();
-                        trailers.insert("grpc-status", "0".parse().unwrap());
-                        trailers.insert("x-trace-bin", "Q0FOQVJZVFJBQ0U".parse().unwrap());
-                        trailers.insert("x-request-id", "r-1".parse().unwrap());
-                        let _ = tx.send(Frame::trailers(trailers)).await;
-                    });
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(200)
-                            .header("content-type", content_type)
-                            .body(Paced(rx))
-                            .unwrap(),
-                    )
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            trailers.insert("x-trace-bin", "Q0FOQVJZVFJBQ0U".parse().unwrap());
+                            trailers.insert("x-request-id", "r-1".parse().unwrap());
+                            let _ = tx.send(Frame::trailers(trailers)).await;
+                        });
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .header("content-type", content_type)
+                                .body(Paced(rx))
+                                .unwrap(),
+                        )
+                    }
                 });
                 let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                     .auto_date_header(false)
@@ -128,24 +143,25 @@ async fn client(proxy: SocketAddr) -> SendRequest<Full<Bytes>> {
     sender
 }
 
-/// One call; when each chunk of the response arrived, the body and the trailers.
+/// One call; the number of chunks of the response, the body and the trailers. Each chunk adds a
+/// permit to `received`.
 async fn call(
     sender: &mut SendRequest<Full<Bytes>>,
     body: Vec<u8>,
-) -> (Vec<(Duration, usize)>, Vec<u8>, HeaderMap) {
+    received: Option<&Semaphore>,
+) -> (usize, Vec<u8>, HeaderMap) {
     let req = Request::post("http://svc.ns:50051/pkg.Users/Watch")
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .body(Full::new(Bytes::from(body)))
         .unwrap();
-    let started = Instant::now();
     let response = tokio::time::timeout(TIMEOUT, sender.send_request(req))
         .await
         .expect("answered")
         .unwrap();
     assert_eq!(response.status(), 200);
     let mut body = response.into_body();
-    let (mut chunks, mut all, mut trailers) = (Vec::new(), Vec::new(), HeaderMap::new());
+    let (mut chunks, mut all, mut trailers) = (0, Vec::new(), HeaderMap::new());
     while let Some(frame) = tokio::time::timeout(TIMEOUT, body.frame())
         .await
         .expect("a frame")
@@ -153,8 +169,11 @@ async fn call(
         let frame = frame.unwrap();
         match frame.into_data() {
             Ok(data) => {
-                chunks.push((started.elapsed(), data.len()));
+                chunks += 1;
                 all.extend_from_slice(&data);
+                if let Some(received) = received {
+                    received.add_permits(1);
+                }
             }
             Err(frame) => {
                 if let Ok(t) = frame.into_trailers() {
@@ -203,7 +222,7 @@ async fn recorded(
     let mut sender = client(f.addr).await;
     let total = requests.len();
     for request in requests {
-        call(&mut sender, request).await;
+        call(&mut sender, request, None).await;
     }
     counted(
         &f.metrics,
@@ -221,21 +240,19 @@ async fn recorded(
 #[tokio::test]
 async fn grp_42_a_server_stream_is_relayed_unchanged_and_recorded_as_steps() {
     let logs = capture_logs();
-    let app = server(5, 0).await;
+    let received = Arc::new(Semaphore::new(0));
+    let app = server_as(5, 0, "application/grpc", Some(received.clone())).await;
     let discovery = Discovery::start(&DiscoveryConfig::default(), Some("pod-a".into())).unwrap();
     let f = fixture_discovery(Direction::Inbound, &discovery, move |_| Some(app)).await;
     let mut sender = client(f.addr).await;
-    let (chunks, body, trailers) = call(&mut sender, message(0)).await;
-    // What the server sent, in order, with its trailers, paced as it was.
+    // Each message reaches the client before the server sends the next one.
+    let (chunks, body, trailers) = call(&mut sender, message(0), Some(&received)).await;
+    // What the server sent, in order, with its trailers.
     let want: Vec<u8> = (1..=5).flat_map(message).collect();
     assert_eq!(body, want);
     assert_eq!(trailers.get("grpc-status").unwrap(), "0");
     assert_eq!(trailers.get("x-trace-bin").unwrap(), "Q0FOQVJZVFJBQ0U");
-    assert_eq!(chunks.len(), 5, "{chunks:?}");
-    // Paced as the server sent them (a gap may be short when the one before was late).
-    let span = chunks[4].0 - chunks[0].0;
-    assert!(span >= 4 * GAP - Duration::from_millis(50), "{span:?}");
-    assert!(span <= 4 * GAP + Duration::from_millis(150), "{span:?}");
+    assert_eq!(chunks, 5);
     counted(
         &f.metrics,
         "mimic_discovery_exchanges_total{direction=\"inbound\",result=\"recorded\"} 1",
@@ -262,8 +279,8 @@ async fn grp_42_a_server_stream_is_relayed_unchanged_and_recorded_as_steps() {
         assert_eq!(delay, mimic_core::grpc::record::bucketed(delay));
         total += delay;
     }
-    // The pace of the stream: 4 gaps of 100 ms.
-    assert!((380..=600).contains(&total), "{total}");
+    // The pace of the stream: 4 gaps of at least 100 ms, with room for a busy machine.
+    assert!((400..=2000).contains(&total), "{total}");
     assert_eq!(
         response["trailers"][0],
         serde_json::json!(["grpc-status", "0"])
@@ -307,7 +324,7 @@ async fn grp_42_a_stream_over_256_kib_is_relayed_whole_and_recorded_without_mess
     let discovery = Discovery::start(&DiscoveryConfig::default(), Some("pod-a".into())).unwrap();
     let f = fixture_discovery(Direction::Inbound, &discovery, move |_| Some(app)).await;
     let mut sender = client(f.addr).await;
-    let (_, body, trailers) = call(&mut sender, message(0)).await;
+    let (_, body, trailers) = call(&mut sender, message(0), None).await;
     assert_eq!(body.len(), 5 * 60_009);
     assert_eq!(trailers.get("grpc-status").unwrap(), "0");
     counted(
@@ -332,11 +349,12 @@ async fn grp_42_a_stream_over_256_kib_is_relayed_whole_and_recorded_without_mess
 #[tokio::test]
 async fn grp_70_a_mixed_case_content_type_is_a_grpc_stream_too() {
     let _logs = capture_logs();
-    let app = server_as(5, 0, "Application/GRPC").await;
+    let received = Arc::new(Semaphore::new(0));
+    let app = server_as(5, 0, "Application/GRPC", Some(received.clone())).await;
     let discovery = Discovery::start(&DiscoveryConfig::default(), Some("pod-a".into())).unwrap();
     let f = fixture_discovery(Direction::Inbound, &discovery, move |_| Some(app)).await;
     let mut sender = client(f.addr).await;
-    let (_, body, _) = call(&mut sender, message(0)).await;
+    let (_, body, _) = call(&mut sender, message(0), Some(&received)).await;
     assert_eq!(body, (1..=5).flat_map(message).collect::<Vec<u8>>());
     counted(
         &f.metrics,
@@ -351,7 +369,7 @@ async fn grp_70_a_mixed_case_content_type_is_a_grpc_stream_too() {
         .as_array()
         .expect("a stream");
     assert_eq!(stream.len(), 4);
-    // The marks hold the pace of the stream: 4 gaps of 100 ms.
+    // The marks hold the pace of the stream: 4 gaps of at least 100 ms.
     let total: u64 = stream.iter().map(|s| s["delay_ms"].as_u64().unwrap()).sum();
-    assert!((380..=600).contains(&total), "{total}");
+    assert!((400..=2000).contains(&total), "{total}");
 }

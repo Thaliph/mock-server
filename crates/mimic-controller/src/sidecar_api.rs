@@ -33,22 +33,34 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::OnceCell;
+use tokio::task::JoinError;
 
 use crate::store::{Outcome, Push, SeqId, Store, StoreError};
-use crate::tls_ca::{SeedSlot, derive_root};
+use crate::tls_ca::{SeedSlot, VM_INTERMEDIATE_LIFETIME, derive_root};
 use crate::workloads::WorkloadCache;
 
 mod admission;
+mod breakdown;
+mod certificate;
+#[cfg(test)]
+mod certificate_tests;
 mod egress;
 mod gateway;
 #[cfg(test)]
 mod gateway_tests;
 pub mod load;
+mod local;
+#[cfg(test)]
+mod local_tests;
 mod mesh;
+mod missing;
+pub mod vm;
 
 pub use admission::{BodyBudget, RateLimiter, ReviewCache};
+pub use certificate::{CertificateMetrics, Certificates};
 pub use egress::Cache as EgressCache;
 pub use egress::Logged as EgressLogged;
+pub use local::LocalToken;
 
 /// Audience of the projected token (spec §7.1).
 pub const AUDIENCE: &str = "mimic.platform.io";
@@ -56,8 +68,9 @@ pub const AUDIENCE: &str = "mimic.platform.io";
 pub const MAX_BODY: usize = 64 * 1024;
 const ENDPOINT: &str = "/v1/tls/intermediate";
 const REPORT_ENDPOINT: &str = "/v1/workloads/{deployment}/report";
-/// Claim holding the pod a service-account token is bound to.
+/// Claims holding the pod a service-account token is bound to.
 const POD_NAME_CLAIM: &str = "authentication.kubernetes.io/pod-name";
+const POD_UID_CLAIM: &str = "authentication.kubernetes.io/pod-uid";
 
 type Labels = Vec<(String, String)>;
 
@@ -104,6 +117,22 @@ impl ApiMetrics {
         );
         metrics
     }
+
+    /// Registers `mimic_vm_api_requests_total` while sharing egress metrics with `shared` (#586).
+    pub fn register_vm(registry: &mut Registry, shared: &ApiMetrics) -> ApiMetrics {
+        let requests = Family::default();
+        registry.register(
+            "vm_api_requests",
+            "Requests answered by the VM sidecar API",
+            requests.clone(),
+        );
+        ApiMetrics {
+            requests,
+            egress_builds: shared.egress_builds.clone(),
+            egress_build_duration: shared.egress_build_duration.clone(),
+            egress_cache_bytes: shared.egress_cache_bytes.clone(),
+        }
+    }
 }
 
 /// What a `TokenReview` says about a token.
@@ -114,6 +143,7 @@ pub struct Review {
     pub username: String,
     /// The pod the token is bound to.
     pub pod: Option<String>,
+    pub pod_uid: Option<String>,
 }
 
 pub type ReviewFuture<'a> = Pin<Box<dyn Future<Output = Result<Review, String>> + Send + 'a>>;
@@ -166,16 +196,12 @@ impl Reviewer for KubeReviewer {
                 .as_ref()
                 .is_some_and(|audiences| audiences.iter().any(|a| a == self.audience));
             let user = status.user.unwrap_or_default();
-            let pod = user
-                .extra
-                .as_ref()
-                .and_then(|extra| extra.get(POD_NAME_CLAIM))
-                .and_then(|values| values.first())
-                .cloned();
+            let claim = |name: &str| user.extra.as_ref()?.get(name)?.first().cloned();
             Ok(Review {
                 authenticated: status.authenticated.unwrap_or(false) && audience,
+                pod: claim(POD_NAME_CLAIM),
+                pod_uid: claim(POD_UID_CLAIM),
                 username: user.username.unwrap_or_default(),
-                pod,
             })
         })
     }
@@ -304,10 +330,36 @@ impl Default for ReviewLimiter {
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub std::net::IpAddr);
 
+/// Whom a listener accepts.
+pub enum Listener {
+    /// Pods, by a `TokenReview` (spec §7.2).
+    Pod(Arc<dyn Reviewer>),
+    /// Virtual machines, by a `TokenReview` (`MIMIC_VM_API_ADDR`, spec §7.11, #586).
+    Vm(Arc<dyn Reviewer>),
+    /// The sidecars of a compose project, by the local token (spec §7.12, #585).
+    Local(LocalToken),
+}
+
+impl Listener {
+    /// The `listener` of the log line; absent for pods.
+    fn name(&self) -> Option<&'static str> {
+        match self {
+            Listener::Pod(_) => None,
+            Listener::Vm(_) => Some("vm"),
+            Listener::Local(_) => Some("local"),
+        }
+    }
+
+    /// Whether the callers are sidecars in the role `external`.
+    fn is_external(&self) -> bool {
+        !matches!(self, Listener::Pod(_))
+    }
+}
+
 /// What the endpoints need.
 pub struct SidecarApi {
     pub seed: Arc<SeedSlot>,
-    pub reviewer: Arc<dyn Reviewer>,
+    pub listener: Listener,
     pub metrics: ApiMetrics,
     /// `TokenReview` calls per source and in total (spec §7.2).
     pub limiter: ReviewLimiter,
@@ -334,6 +386,8 @@ pub struct SidecarApi {
     pub mesh: Option<Arc<crate::mesh::Hub>>,
     /// The Gateway view (`GW-49`); true only when `gateway` is enabled and `MIMIC_MESH=on`.
     pub gateway_enabled: bool,
+    /// The certificate route (spec §7.13); absent with `MIMIC_MESH=off`: the route answers `404`.
+    pub certificates: Option<Certificates>,
 }
 
 pub fn router(api: Arc<SidecarApi>) -> Router {
@@ -361,6 +415,8 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
                 },
             ),
         )
+        .route(missing::ENDPOINT, post(missing::route))
+        .route(breakdown::ENDPOINT, post(breakdown::route))
         .route(
             "/v1/workloads/{deployment}/egress",
             // `any`, not `get`: axum would answer HEAD too and list it in `Allow`.
@@ -403,6 +459,22 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
             ),
         )
         .route(
+            certificate::ENDPOINT,
+            any(
+                |State(api): State<Arc<SidecarApi>>, request: axum::extract::Request| async move {
+                    if api.certificates.is_none() {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if request.method() != Method::POST {
+                        return (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "POST")]).into_response();
+                    }
+                    let peer = request.extensions().get::<Peer>().map(|peer| peer.0);
+                    let headers = request.headers().clone();
+                    api.certificate(&headers, peer, request.into_body()).await
+                },
+            ),
+        )
+        .route(
             gateway::ENDPOINT,
             any(
                 |State(api): State<Arc<SidecarApi>>,
@@ -440,55 +512,92 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
         .with_state(api)
 }
 
+/// The `result` label of the log line and metric of a refusal.
+#[derive(Clone, Copy)]
+enum Refused {
+    Unauthenticated,
+    Forbidden,
+    NotFound,
+    Invalid,
+    TooLarge,
+    PushLimit,
+    DeploymentLimit,
+    EgressLimit,
+    WatchLimit,
+    RateLimited,
+    Unavailable,
+    /// A stored object that is not readable.
+    Error,
+}
+
+impl Refused {
+    fn label(self) -> &'static str {
+        match self {
+            Refused::Unauthenticated => "unauthenticated",
+            Refused::Forbidden => "forbidden",
+            Refused::NotFound => "not_found",
+            Refused::Invalid => "invalid",
+            Refused::TooLarge => "too_large",
+            Refused::PushLimit => "push_limit",
+            Refused::DeploymentLimit => "deployment_limit",
+            Refused::EgressLimit => "egress_limit",
+            Refused::WatchLimit => "watch_limit",
+            Refused::RateLimited => "rate_limited",
+            Refused::Unavailable => "unavailable",
+            Refused::Error => "error",
+        }
+    }
+}
+
 /// Why a request was refused: the status and the `result` label of the log line and metric.
 #[derive(Clone, Copy)]
 struct Refusal {
     status: StatusCode,
-    result: &'static str,
-    /// Answered with `Retry-After: 1`.
-    retry: bool,
+    result: Refused,
+    /// The value of `Retry-After`, in seconds.
+    retry: Option<&'static str>,
     /// For `invalid`, why: a fixed string, never part of the request.
     reason: Option<&'static str>,
 }
 
 impl Refusal {
     fn into_response(self) -> Response {
-        if self.retry {
-            (self.status, [(RETRY_AFTER, "1")]).into_response()
-        } else {
-            self.status.into_response()
+        match self.retry {
+            Some(seconds) => (self.status, [(RETRY_AFTER, seconds)]).into_response(),
+            None => self.status.into_response(),
         }
     }
 }
 
-const fn refusal(status: StatusCode, result: &'static str) -> Refusal {
+const fn refusal(status: StatusCode, result: Refused) -> Refusal {
     Refusal {
         status,
         result,
-        retry: false,
+        retry: None,
         reason: None,
     }
 }
 
-const UNAUTHENTICATED: Refusal = refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
-const FORBIDDEN: Refusal = refusal(StatusCode::FORBIDDEN, "forbidden");
-const NOT_FOUND: Refusal = refusal(StatusCode::NOT_FOUND, "not_found");
-const TOO_LARGE: Refusal = refusal(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
-const PUSH_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "push_limit");
-const DEPLOYMENT_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "deployment_limit");
+const UNAUTHENTICATED: Refusal = refusal(StatusCode::UNAUTHORIZED, Refused::Unauthenticated);
+const FORBIDDEN: Refusal = refusal(StatusCode::FORBIDDEN, Refused::Forbidden);
+const NOT_FOUND: Refusal = refusal(StatusCode::NOT_FOUND, Refused::NotFound);
+const TOO_LARGE: Refusal = refusal(StatusCode::PAYLOAD_TOO_LARGE, Refused::TooLarge);
+const PUSH_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, Refused::PushLimit);
+const DEPLOYMENT_LIMIT: Refusal =
+    refusal(StatusCode::INSUFFICIENT_STORAGE, Refused::DeploymentLimit);
 const RATE_LIMITED: Refusal = Refusal {
-    retry: true,
-    ..refusal(StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+    retry: Some("1"),
+    ..refusal(StatusCode::TOO_MANY_REQUESTS, Refused::RateLimited)
 };
 const UNAVAILABLE: Refusal = Refusal {
-    retry: true,
-    ..refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    retry: Some("1"),
+    ..refusal(StatusCode::SERVICE_UNAVAILABLE, Refused::Unavailable)
 };
 
 const fn invalid(reason: &'static str) -> Refusal {
     Refusal {
         reason: Some(reason),
-        ..refusal(StatusCode::BAD_REQUEST, "invalid")
+        ..refusal(StatusCode::BAD_REQUEST, Refused::Invalid)
     }
 }
 
@@ -497,8 +606,11 @@ const fn invalid(reason: &'static str) -> Refusal {
 struct Caller {
     namespace: String,
     pod: String,
+    pod_uid: Option<String>,
     deployment: String,
     gateway: Option<String>,
+    /// The application in the certificate.
+    application: Option<String>,
     /// A push: its session, sequence and declared size.
     session: Option<String>,
     sequence: Option<u64>,
@@ -507,6 +619,18 @@ struct Caller {
     bytes: Option<usize>,
     /// Why the controller could not answer (never the token or the key).
     error: Option<String>,
+}
+
+/// The refusal when the blocking task `task` stopped before its answer. The line never has the text
+/// of the panic, which can hold a part of the request or of a key.
+fn stopped(caller: &mut Caller, task: &str, error: &JoinError) -> Refusal {
+    let end = if error.is_panic() {
+        "panicked"
+    } else {
+        "cancelled"
+    };
+    caller.error = Some(format!("{task} task {end}"));
+    UNAVAILABLE
 }
 
 /// Why the signing task gave no certificate.
@@ -538,7 +662,9 @@ struct PushRequest<'a> {
 /// An authenticated caller.
 struct Identity {
     namespace: String,
+    service_account: Option<String>,
     pod: Option<String>,
+    pod_uid: Option<String>,
 }
 
 impl SidecarApi {
@@ -557,10 +683,13 @@ impl SidecarApi {
                 tracing::$level!(
                     target: "sidecar_api",
                     endpoint,
+                    listener = self.listener.name(),
                     namespace = caller.namespace,
                     pod = caller.pod,
-                    deployment = (endpoint != gateway::ENDPOINT).then_some(caller.deployment.as_str()),
+                    deployment = (!matches!(endpoint, gateway::ENDPOINT | certificate::ENDPOINT))
+                        .then_some(caller.deployment.as_str()),
                     gateway = caller.gateway,
+                    application = caller.application,
                     session = caller.session,
                     sequence = caller.sequence,
                     version = caller.version,
@@ -601,7 +730,11 @@ impl SidecarApi {
         peer: Option<std::net::IpAddr>,
         caller: &mut Caller,
     ) -> Result<Identity, Refusal> {
-        self.authenticate_with(&*self.reviewer, &self.reviews, headers, peer, caller)
+        let reviewer = match &self.listener {
+            Listener::Pod(reviewer) | Listener::Vm(reviewer) => reviewer,
+            Listener::Local(token) => return token.authenticate(headers, caller),
+        };
+        self.authenticate_with(&**reviewer, &self.reviews, headers, peer, caller)
             .await
     }
 
@@ -634,19 +767,76 @@ impl SidecarApi {
                 review
             }
         };
-        let namespace = review
+        let (namespace, service_account) = review
             .username
             .strip_prefix("system:serviceaccount:")
             .and_then(|rest| rest.split_once(':'))
-            .map(|(namespace, _)| namespace)
-            .filter(|namespace| !namespace.is_empty())
+            .filter(|(namespace, sa)| !namespace.is_empty() && !sa.is_empty())
             .ok_or(FORBIDDEN)?;
         caller.namespace = namespace.to_string();
         caller.pod = review.pod.clone().unwrap_or_default();
+        caller.pod_uid = review.pod_uid.clone();
         Ok(Identity {
             namespace: namespace.to_string(),
+            service_account: Some(service_account.to_string()),
             pod: review.pod,
+            pod_uid: review.pod_uid,
         })
+    }
+
+    /// Notes the workload of the request, which is also the instance on the local listener.
+    fn name_workload(&self, caller: &mut Caller, deployment: &str) {
+        caller.deployment = deployment.to_string();
+        if matches!(self.listener, Listener::Local(_)) {
+            caller.pod = deployment.to_string();
+        }
+    }
+
+    /// Steps 3–4 on the VM listener (refuse pod-bound tokens, read Secret-bound instance name
+    /// from the JWT payload and record it as `caller.pod`), or require the pod claim in-cluster.
+    fn authorize_caller(
+        &self,
+        headers: &HeaderMap,
+        identity: &Identity,
+        caller: &mut Caller,
+    ) -> Result<String, Refusal> {
+        match self.listener {
+            Listener::Vm(_) => {
+                if identity.pod.is_some() {
+                    return Err(FORBIDDEN);
+                }
+                let instance = bearer(headers)
+                    .and_then(vm::secret_instance)
+                    .ok_or(FORBIDDEN)?;
+                caller.pod = instance.clone();
+                Ok(instance)
+            }
+            Listener::Pod(_) => identity.pod.clone().ok_or(FORBIDDEN),
+            // Empty for an intermediate, whose workload is in the body.
+            Listener::Local(_) => Ok(caller.pod.clone()),
+        }
+    }
+
+    /// Step 5 on the VM listener (`MimicWorkload` `spec.vm.serviceAccountName` match), the
+    /// in-cluster pod-of-deployment check (§7.2, TLS-06), or an item of the workloads file (§7.12).
+    fn authorize_workload(
+        &self,
+        identity: &Identity,
+        pod_or_instance: &str,
+        deployment: &str,
+    ) -> Result<(), Refusal> {
+        let allowed = match self.listener {
+            Listener::Vm(_) => {
+                let sa = identity.service_account.as_deref().ok_or(FORBIDDEN)?;
+                self.workloads
+                    .allows_vm(&identity.namespace, deployment, sa)
+            }
+            Listener::Pod(_) => pod_of_deployment(pod_or_instance, deployment),
+            Listener::Local(ref token) => {
+                token.has_item(&self.workloads, &identity.namespace, deployment)
+            }
+        };
+        allowed.then_some(()).ok_or(FORBIDDEN)
     }
 
     async fn intermediate(
@@ -659,11 +849,14 @@ impl SidecarApi {
         let outcome = self
             .authorize_and_sign(headers, peer, body, &mut caller)
             .await;
-        let result = outcome.as_ref().map_or_else(|r| r.result, |_| "ok");
+        let result = outcome.as_ref().map_or_else(|r| r.result.label(), |_| "ok");
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(ENDPOINT, &caller, result, reason);
         match outcome {
-            Ok(certificate) => Json(json!({ "certificate": certificate })).into_response(),
+            Ok((certificate, Some(root))) => {
+                Json(json!({ "certificate": certificate, "root": root })).into_response()
+            }
+            Ok((certificate, None)) => Json(json!({ "certificate": certificate })).into_response(),
             Err(refusal) => refusal.into_response(),
         }
     }
@@ -674,47 +867,52 @@ impl SidecarApi {
         peer: Option<std::net::IpAddr>,
         body: Body,
         caller: &mut Caller,
-    ) -> Result<String, Refusal> {
+    ) -> Result<(String, Option<String>), Refusal> {
         self.admit(peer)?;
         let identity = self.authenticate(headers, peer, caller).await?;
+        let pod_or_instance = self.authorize_caller(headers, &identity, caller)?;
 
-        let bytes = read_body(body).await?;
+        let bytes = read_body(body, MAX_BODY).await?;
         // Parse errors quote the offending value: they are never logged or returned.
         let request: IntermediateRequest =
             serde_json::from_slice(&bytes).map_err(|_| invalid("malformed"))?;
         if !valid_name(&request.deployment) {
             return Err(invalid("deployment"));
         }
-        caller.deployment = request.deployment.clone();
+        self.name_workload(caller, &request.deployment);
         let public_key = base64::engine::general_purpose::STANDARD
             .decode(request.public_key.as_bytes())
             .map_err(|_| invalid("public_key"))?;
 
-        let pod = identity.pod.as_deref().ok_or(FORBIDDEN)?;
-        if !pod_of_deployment(pod, &request.deployment) {
-            return Err(FORBIDDEN);
-        }
+        self.authorize_workload(&identity, &pod_or_instance, &request.deployment)?;
         let seed = self.seed.get().ok_or(UNAVAILABLE)?;
         let (namespace, deployment) = (identity.namespace, request.deployment);
+        let external = self.listener.is_external();
         // HKDF and ECDSA are CPU work: not on the threads that serve the fail-closed webhook.
         let signed = tokio::task::spawn_blocking(move || {
             let root = derive_root(&seed, &namespace, &deployment).map_err(Signing::Derive)?;
-            root.sign_intermediate(&public_key, SystemTime::now())
-                .map_err(|_| Signing::Key)
+            if external {
+                let cert = root
+                    .sign_intermediate_for(&public_key, SystemTime::now(), VM_INTERMEDIATE_LIFETIME)
+                    .map_err(|_| Signing::Key)?;
+                Ok((cert, Some(root.certificate_pem().to_string())))
+            } else {
+                let cert = root
+                    .sign_intermediate(&public_key, SystemTime::now())
+                    .map_err(|_| Signing::Key)?;
+                Ok((cert, None))
+            }
         })
         .await;
         match signed {
-            Ok(Ok(certificate)) => Ok(certificate),
+            Ok(Ok(pair)) => Ok(pair),
             // The posted key is not one that can be certified.
             Ok(Err(Signing::Key)) => Err(invalid("public_key")),
             Ok(Err(Signing::Derive(e))) => {
                 caller.error = Some(e);
                 Err(UNAVAILABLE)
             }
-            Err(e) => {
-                caller.error = Some(format!("signing task: {e}"));
-                Err(UNAVAILABLE)
-            }
+            Err(error) => Err(stopped(caller, "signing", &error)),
         }
     }
 
@@ -733,7 +931,7 @@ impl SidecarApi {
         let result = match &outcome {
             Ok(Outcome::Applied) => "ok",
             Ok(Outcome::Duplicate) => "duplicate",
-            Err(refusal) => refusal.result,
+            Err(refusal) => refusal.result.label(),
         };
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(REPORT_ENDPOINT, &caller, result, reason);
@@ -756,11 +954,9 @@ impl SidecarApi {
         if !valid_name(deployment) {
             return Err(invalid("deployment"));
         }
-        caller.deployment = deployment.to_string();
-        let pod = identity.pod.as_deref().ok_or(FORBIDDEN)?;
-        if !pod_of_deployment(pod, deployment) {
-            return Err(FORBIDDEN);
-        }
+        self.name_workload(caller, deployment);
+        let pod = self.authorize_caller(headers, &identity, caller)?;
+        self.authorize_workload(&identity, &pod, deployment)?;
 
         // Authorised: only now is the body announced, bounded and read.
         let length = content_length(headers)?;
@@ -774,24 +970,14 @@ impl SidecarApi {
         })?;
         let bytes = read_exact(body, length).await?;
 
-        let extra = self.workloads.redact(&identity.namespace, deployment);
+        let redactor = self.workloads.redactor(&identity.namespace, deployment);
         let max_push = self.max_push_endpoints;
         let max_authorities = self.store.limits().max_authorities;
-        let (seq, version, is_final, report) =
-            tokio::task::spawn_blocking(move || prepare(&bytes, max_push, max_authorities, &extra))
-                .await
-                .map_err(|e| {
-                    // Never the panic payload: it could hold push content from before re-redaction.
-                    caller.error = Some(
-                        if e.is_panic() {
-                            "push task panicked"
-                        } else {
-                            "push task cancelled"
-                        }
-                        .into(),
-                    );
-                    UNAVAILABLE
-                })?;
+        let (seq, version, is_final, report) = tokio::task::spawn_blocking(move || {
+            prepare(&bytes, max_push, max_authorities, &redactor)
+        })
+        .await
+        .map_err(|error| stopped(caller, "push", &error))?;
         caller.version = version;
         if let Some(seq) = &seq {
             caller.session = Some(seq.session.clone());
@@ -828,7 +1014,7 @@ fn prepare(
     bytes: &[u8],
     max_push_endpoints: usize,
     max_authorities: usize,
-    extra: &[String],
+    redactor: &Redactor,
 ) -> (Option<SeqId>, Option<u64>, bool, Result<String, Refusal>) {
     let Ok(request) = serde_json::from_slice::<PushRequest>(bytes) else {
         return (None, None, false, Err(invalid("malformed")));
@@ -859,7 +1045,7 @@ fn prepare(
             }
         });
     let report = report.map(|mut report| {
-        report.re_redact(&Redactor::new(extra.iter().map(String::as_str)));
+        report.re_redact(redactor);
         let today = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() / 86_400);
@@ -896,13 +1082,13 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
 
-/// Reads the body, refusing more than [`MAX_BODY`] bytes.
-async fn read_body(body: Body) -> Result<Vec<u8>, Refusal> {
+/// Reads the body, refusing more than `max` bytes.
+async fn read_body(body: Body, max: usize) -> Result<Vec<u8>, Refusal> {
     let mut stream = body.into_data_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| invalid("body"))?;
-        if bytes.len() + chunk.len() > MAX_BODY {
+        if bytes.len() + chunk.len() > max {
             return Err(TOO_LARGE);
         }
         bytes.extend_from_slice(&chunk);
@@ -934,6 +1120,8 @@ mod load_tests;
 mod mesh_tests;
 #[cfg(test)]
 mod push_tests;
+#[cfg(test)]
+mod vm_tests;
 
 #[cfg(test)]
 mod tests {
@@ -983,13 +1171,17 @@ mod tests {
                     user
                 };
                 let (code, status) = match token.as_str() {
-                    // `ns|<namespace>|<pod>|<anything>`: a pod of any namespace.
+                    // `ns|<namespace>|<pod>|<anything>`: a pod of any namespace. With
+                    // `|<uid>` after it, the token also has the claim of the UID.
                     t if t.starts_with("ns|") => {
                         let parts: Vec<&str> = t.split('|').collect();
-                        let user = json!({
+                        let mut user = json!({
                             "username": format!("system:serviceaccount:{}:default", parts[1]),
                             "extra": {POD_NAME_CLAIM: [parts[2]]},
                         });
+                        if let Some(uid) = parts.get(4) {
+                            user["extra"][POD_UID_CLAIM] = json!([uid]);
+                        }
                         (
                             200,
                             json!({"authenticated": true, "user": user,
@@ -1067,13 +1259,27 @@ mod tests {
     }
 
     fn setup_limited(seed: Arc<SeedSlot>, limiter: ReviewLimiter) -> Setup {
+        let (api, metrics, reviews) = api(seed.clone(), limiter);
+        Setup {
+            router: router(Arc::new(api)),
+            metrics: Arc::new(metrics),
+            reviews,
+            seed,
+        }
+    }
+
+    /// The API of the pod listener, with no load route and no mesh.
+    pub(super) fn api(
+        seed: Arc<SeedSlot>,
+        limiter: ReviewLimiter,
+    ) -> (SidecarApi, Metrics, Reviews) {
         let (client, reviews) = api_server();
         let mut metrics = Metrics::new("controller", "test");
         let api_metrics = ApiMetrics::register(metrics.registry_mut());
-        let api = Arc::new(SidecarApi {
-            seed: seed.clone(),
-            reviewer: Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(Some(
-                client,
+        let api = SidecarApi {
+            seed,
+            listener: Listener::Pod(Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(
+                Some(client),
             ))))),
             metrics: api_metrics.clone(),
             limiter,
@@ -1105,13 +1311,9 @@ mod tests {
             load: None,
             mesh: None,
             gateway_enabled: false,
-        });
-        Setup {
-            router: router(api),
-            metrics: Arc::new(metrics),
-            reviews,
-            seed,
-        }
+            certificates: None,
+        };
+        (api, metrics, reviews)
     }
 
     fn body(deployment: &str, key: &KeyPair) -> Vec<u8> {
@@ -1163,7 +1365,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_a_valid_token_gets_an_intermediate_chaining_to_the_deployment_root() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let (status, bytes) = call(&s.router, Method::POST, Some("ok"), body("pay", &key)).await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
         let answer: Value = serde_json::from_slice(&bytes).unwrap();
@@ -1189,7 +1391,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_the_token_review_asks_for_the_mimic_audience() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("ok"), body("pay", &key)).await, 200);
         let reviews = s.reviews.lock().unwrap();
         assert_eq!(reviews.len(), 1);
@@ -1200,7 +1402,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_missing_invalid_and_foreign_audience_tokens_get_401() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         for token in [None, Some(""), Some("bad"), Some("wrong-audience")] {
             assert_eq!(
                 post_status(&s, token, body("pay", &key)).await,
@@ -1225,7 +1427,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_a_pod_of_another_deployment_or_without_claim_gets_403() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         // The token is bound to a `pay` pod.
         assert_eq!(post_status(&s, Some("ok"), body("web", &key)).await, 403);
         assert_eq!(post_status(&s, Some("ok"), body("pa", &key)).await, 403);
@@ -1242,7 +1444,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_malformed_bodies_get_400_oversized_413_other_methods_405() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let p384 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         for bad in [
             b"nope".to_vec(),
@@ -1265,7 +1467,7 @@ mod tests {
     #[tokio::test]
     async fn tls_09_a_failing_token_review_or_a_missing_seed_gets_503() {
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("boom"), body("pay", &key)).await, 503);
         let unseeded = setup_with(Arc::new(SeedSlot::new()));
         assert_eq!(
@@ -1277,7 +1479,7 @@ mod tests {
     /// SPKI of a P-256 key whose point is moved off the curve.
     fn off_curve_body() -> Vec<u8> {
         use base64::Engine;
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut spki = key.subject_public_key_info();
         let last = spki.len() - 1;
         spki[last] ^= 0x01;
@@ -1292,14 +1494,14 @@ mod tests {
     async fn tls_28_a_key_that_is_not_a_p256_point_gets_400() {
         let s = setup();
         assert_eq!(post_status(&s, Some("ok"), off_curve_body()).await, 400);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("ok"), body("pay", &key)).await, 200);
     }
 
     #[tokio::test(start_paused = true)]
     async fn tls_28_token_reviews_are_rate_limited_and_the_budget_refills() {
         let s = setup_limited(seed(), ReviewLimiter::new((2, 1), (100, 100), 16));
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("ok"), body("pay", &key)).await, 200);
         assert_eq!(post_status(&s, Some("bad"), body("pay", &key)).await, 401);
         // Budget spent (with another token: the first one is cached): no call to the API server.
@@ -1315,7 +1517,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn tls_28_one_noisy_source_does_not_get_another_refused() {
         let s = setup_limited(seed(), ReviewLimiter::new((2, 1), (100, 100), 16));
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let post = |peer: &'static str, token: &'static str| {
             let (router, body) = (s.router.clone(), body("pay", &key));
             async move {
@@ -1348,7 +1550,7 @@ mod tests {
     async fn tls_28_a_failing_token_review_writes_one_log_line() {
         let (capture, _guard) = crate::webhook::tests::capture_logs();
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         assert_eq!(post_status(&s, Some("boom"), body("pay", &key)).await, 503);
         let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<Value> = raw
@@ -1362,10 +1564,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tls_10_a_task_that_stops_does_not_log_the_text_of_its_panic() {
+        let panicked: tokio::task::JoinHandle<()> =
+            tokio::task::spawn_blocking(|| panic!("{CANARY}"));
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        for (error, end) in [
+            (panicked.await.unwrap_err(), "panicked"),
+            (cancelled.await.unwrap_err(), "cancelled"),
+        ] {
+            let mut caller = Caller::default();
+            let refusal = stopped(&mut caller, "signing", &error);
+            assert_eq!(caller.error, Some(format!("signing task {end}")));
+            assert_eq!((refusal.status.as_u16(), refusal.retry), (503, Some("1")));
+        }
+    }
+
+    #[tokio::test]
     async fn tls_10_one_log_line_and_one_counter_per_request_and_no_secret() {
         let (capture, _guard) = crate::webhook::tests::capture_logs();
         let s = setup();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let key_b64 = {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD.encode(key.subject_public_key_info())

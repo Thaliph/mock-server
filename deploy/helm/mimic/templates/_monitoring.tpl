@@ -34,7 +34,16 @@ valkey.metrics.enabled.
       (dict "source" "__meta_kubernetes_namespace" "target" "namespace")
       (dict "source" "__meta_kubernetes_pod_name" "target" "pod")
       (dict "source" "__meta_kubernetes_pod_label_mimic_platform_io_load_test" "target" "load_test")
+      (dict "source" "__meta_kubernetes_pod_label_mimic_platform_io_load_run" "target" "run")
       (dict "target" "job" "replacement" "mimic-load")))
+  (dict "name" (printf "%s-gateway" $rel) "job" "mimic-gateway"
+    "matchLabels" (dict) "exists" (list "mimic.platform.io/gateway") "port" "mimic-admin"
+    "interval" .Values.metrics.podMonitor.interval "namespaces" $podNamespaces
+    "relabel" (list
+      (dict "source" "__meta_kubernetes_namespace" "target" "namespace")
+      (dict "source" "__meta_kubernetes_pod_name" "target" "pod")
+      (dict "source" "__meta_kubernetes_pod_label_mimic_platform_io_gateway" "target" "gateway")
+      (dict "target" "job" "replacement" "mimic-gateway")))
 -}}
 {{- if .Values.valkey.metrics.enabled -}}
 {{- $targets = append $targets (dict "name" (printf "%s-valkey" $rel) "job" "mimic-valkey"
@@ -112,3 +121,44 @@ scrape_configs:
       {{- end }}
       {{- end }}
 {{- end }}
+
+{{/*
+Whether a Prometheus Operator monitor is rendered (spec §10.7, #958):
+- "true": always render (GitOps / offline helm template).
+- "false": never render.
+- "auto": render when the CRD exists in .Capabilities.APIVersions.
+Any other value fails the render with a clear message.
+*/}}
+{{- define "mimic.monitorEnabled" -}}
+{{- $val := toString .value -}}
+{{- if eq $val "true" -}}
+true
+{{- else if eq $val "false" -}}
+{{- else if eq $val "auto" -}}
+{{- if .root.Capabilities.APIVersions.Has .api -}}true{{- end -}}
+{{- else -}}
+{{- fail (printf "%s must be true, false, or auto (got %q)" .name $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "mimic.serviceMonitorEnabled" -}}
+{{- include "mimic.monitorEnabled" (dict "root" . "name" "metrics.serviceMonitor.enabled" "value" .Values.metrics.serviceMonitor.enabled "api" "monitoring.coreos.com/v1/ServiceMonitor") -}}
+{{- end -}}
+
+{{- define "mimic.podMonitorEnabled" -}}
+{{- include "mimic.monitorEnabled" (dict "root" . "name" "metrics.podMonitor.enabled" "value" .Values.metrics.podMonitor.enabled "api" "monitoring.coreos.com/v1/PodMonitor") -}}
+{{- end -}}
+
+{{/*
+Reject contradictory metrics.podMonitor.namespaceSelector values combining any: true with matchNames or matchLabels (#978).
+*/}}
+{{- define "mimic.validatePodMonitorNamespaceSelector" -}}
+{{- $ns := .Values.metrics.podMonitor.namespaceSelector | default dict -}}
+{{- if $ns.matchLabels -}}
+{{- fail "metrics.podMonitor.namespaceSelector does not support matchLabels (Prometheus Operator NamespaceSelector supports only any and matchNames)" -}}
+{{- end -}}
+{{- if and $ns.any $ns.matchNames -}}
+{{- fail "metrics.podMonitor.namespaceSelector cannot set any: true together with matchNames; set metrics.podMonitor.namespaceSelector.any=false when narrowing namespaces" -}}
+{{- end -}}
+{{- end -}}
+

@@ -26,8 +26,9 @@ inject:
   sidecarLogLevel: info
 
 controller:
-  # Three replicas over zones and nodes: the webhook fails closed, so the controller must survive a drain or a zone
-  # loss. The PodDisruptionBudget (maxUnavailable 1, chart default) keeps two of them up during a drain.
+  # Three replicas over zones and nodes: keep the webhook and sidecar API serving during a drain or a zone loss
+  # (with no replica left, injection fails open after 2 s, spec §7.1). The PodDisruptionBudget (maxUnavailable 1, chart
+  # default) keeps two of them up during a drain.
   replicas: 3
   logLevel: info
   resources:
@@ -114,3 +115,7 @@ loadTest:
 assets:
   import:
     enabled: false
+
+# External VM listener stays off by default (#586, spec §7.11).
+vm:
+  enabled: false

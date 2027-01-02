@@ -42,6 +42,29 @@ pub fn first_certificate(pem: &str) -> Option<Vec<u8>> {
         .filter(|der| X509Certificate::from_der(der).is_ok())
 }
 
+/// Remaining lifetime threshold for renewing a 1 h VM intermediate (spec §7.11, VM-10).
+pub const EXTERNAL_RENEW_BEFORE_SECS: u64 = 30 * 60;
+
+/// Clock hook returning Unix seconds (defaults to wall clock; tests pause/advance it).
+pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// True when an external sidecar must request a new intermediate: none, unusable, or strictly
+/// less than 30 minutes of validity remaining.
+pub fn external_fetch_due(validity: Option<Validity>, now: u64) -> bool {
+    validity.is_none_or(|v| {
+        !v.usable(now) || v.not_after.saturating_sub(now) < EXTERNAL_RENEW_BEFORE_SECS
+    })
+}
+
+/// Sleep duration until an external sidecar's 30-minute renewal window opens.
+pub fn external_until_renewal(validity: Option<Validity>, now: u64) -> Duration {
+    let Some(v) = validity else {
+        return Duration::from_secs(1);
+    };
+    let target = v.not_after.saturating_sub(EXTERNAL_RENEW_BEFORE_SECS);
+    Duration::from_secs((target + 1).saturating_sub(now)).max(Duration::from_millis(100))
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -89,8 +112,8 @@ impl CaMetrics {
 }
 
 /// An accepted intermediate: its window, its issuing handle and its certificate.
-struct Current {
-    validity: Validity,
+pub(crate) struct Current {
+    pub(crate) validity: Validity,
     issuer: Issuer<'static, KeyPair>,
     der: CertificateDer<'static>,
 }
@@ -109,11 +132,18 @@ pub struct CaState {
     leaf_key: KeyPair,
     leaf_signer: Arc<dyn SigningKey>,
     metrics: CaMetrics,
+    clock: ClockFn,
 }
 
 impl CaState {
     pub fn new(metrics: CaMetrics) -> Result<CaState, String> {
-        let leaf_key = KeyPair::generate().map_err(|e| e.to_string())?;
+        CaState::with_clock(metrics, Arc::new(unix_now))
+    }
+
+    #[doc(hidden)]
+    pub fn with_clock(metrics: CaMetrics, clock: ClockFn) -> Result<CaState, String> {
+        let leaf_key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
         let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
         let leaf_signer = any_ecdsa_type(&der).map_err(|e| e.to_string())?;
         Ok(CaState {
@@ -124,7 +154,12 @@ impl CaState {
             leaf_key,
             leaf_signer,
             metrics,
+            clock,
         })
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -139,7 +174,7 @@ impl CaState {
 
     /// An intermediate exists and is within its validity now.
     pub fn usable(&self) -> bool {
-        ca_usable(self.validity(), unix_now())
+        ca_usable(self.validity(), self.now())
     }
 
     /// Installs `pem` as the intermediate for `key` if it chains to `root_der`, as the renewal
@@ -150,13 +185,22 @@ impl CaState {
         key: KeyPair,
         pem: &str,
     ) -> Result<(), String> {
-        match accept(root_der, key, pem, unix_now()) {
+        match accept(root_der, key, pem, self.now()) {
             Ok(current) => {
                 self.install(current);
                 Ok(())
             }
             Err(Failure::Error(e) | Failure::Mismatch(e)) => Err(e),
         }
+    }
+
+    pub(crate) fn install_with_metric(&self, current: Current) {
+        self.metrics.count("ok");
+        tracing::info!(
+            not_after = current.validity.not_after,
+            "intermediate certificate installed"
+        );
+        self.install(current);
     }
 
     fn install(&self, current: Current) {
@@ -170,11 +214,12 @@ impl CaState {
 
     /// Drops an intermediate that is no longer within its validity.
     fn expire(&self) {
+        let now = self.now();
         let mut inner = self.lock();
         if inner
             .current
             .as_ref()
-            .is_some_and(|c| !c.validity.usable(unix_now()))
+            .is_some_and(|c| !c.validity.usable(now))
         {
             inner.current = None;
             inner.leaves.clear();
@@ -186,10 +231,11 @@ impl CaState {
     /// SNI), issued on first use. `None` without a usable intermediate.
     pub fn leaf(&self, name: &str) -> Option<Arc<CertifiedKey>> {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let now = self.now();
         let current = {
             let inner = self.lock();
             let current = inner.current.clone()?;
-            if !current.validity.usable(unix_now()) {
+            if !current.validity.usable(now) {
                 return None;
             }
             if let Some(leaf) = inner.leaves.get(&name) {
@@ -241,30 +287,119 @@ fn at(secs: u64) -> OffsetDateTime {
 }
 
 /// Why a request produced no usable intermediate.
-enum Failure {
+pub(crate) enum Failure {
     /// Transport, status or answer problem: retry.
     Error(String),
     /// The controller's certificate does not chain to `MIMIC_TLS_CA`.
     Mismatch(String),
 }
 
+/// Verifies the controller certificate against a configured DNS name instead of the URL host
+/// (`MIMIC_CONTROLLER_SERVER_NAME`, spec §7.11).
+#[derive(Debug)]
+struct FixedServerNameVerifier {
+    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    server_name: rustls::pki_types::ServerName<'static>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for FixedServerNameVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// The client for the sidecar API: it trusts `controller_ca` only, follows no redirect and
-/// uses no proxy.
+/// uses no proxy. When `server_name` is set, verifies that DNS name in the server certificate
+/// instead of the URL host.
 pub(crate) fn api_client(
     controller_ca: &str,
+    server_name: Option<&str>,
     timeout: Duration,
 ) -> Result<reqwest::Client, String> {
     // Already installed by an earlier call: the existing provider is the same one.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let anchor =
-        reqwest::Certificate::from_pem(controller_ca.as_bytes()).map_err(|e| e.to_string())?;
-    reqwest::Client::builder()
-        .tls_certs_only([anchor])
+    let _ = mimic_mesh_tls::ring_provider().install_default();
+    let builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+        .no_proxy();
+    if let Some(name) = server_name {
+        let mut roots = rustls::RootCertStore::empty();
+        for pem in Pem::iter_from_buffer(controller_ca.as_bytes()).map_while(Result::ok) {
+            if pem.label == "CERTIFICATE" {
+                roots
+                    .add(CertificateDer::from(pem.contents))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if roots.is_empty() {
+            return Err("controller CA has no PEM certificate".into());
+        }
+        let provider = Arc::new(mimic_mesh_tls::ring_provider());
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        let override_name =
+            rustls::pki_types::ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(FixedServerNameVerifier {
+                inner,
+                server_name: override_name,
+            }))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        builder
+            .tls_backend_preconfigured(tls)
+            .build()
+            .map_err(|e| e.to_string())
+    } else {
+        let anchor =
+            reqwest::Certificate::from_pem(controller_ca.as_bytes()).map_err(|e| e.to_string())?;
+        builder
+            .tls_certs_only([anchor])
+            .build()
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// The body of `response`, read chunk by chunk: an endless answer is refused at the cap, not
@@ -289,38 +424,71 @@ pub struct CaClient {
     config: CaConfig,
     state: Arc<CaState>,
     http: reqwest::Client,
+    renew_before_secs: Option<u64>,
+    clock: ClockFn,
 }
 
 impl CaClient {
     pub fn new(config: CaConfig, state: Arc<CaState>) -> Result<CaClient, String> {
-        let http = api_client(&config.controller_ca, REQUEST_TIMEOUT)?;
+        let http = api_client(
+            &config.controller_ca,
+            config.server_name.as_deref(),
+            REQUEST_TIMEOUT,
+        )?;
         Ok(CaClient {
             config,
             state,
             http,
+            renew_before_secs: None,
+            clock: Arc::new(unix_now),
         })
+    }
+
+    /// Builds a client for role `external`: renews when less than 30 minutes of validity remain
+    /// (spec §7.11, VM-10).
+    pub fn for_external(config: CaConfig, state: Arc<CaState>) -> Result<CaClient, String> {
+        let mut client = CaClient::new(config, state)?;
+        client.renew_before_secs = Some(EXTERNAL_RENEW_BEFORE_SECS);
+        Ok(client)
+    }
+
+    #[doc(hidden)]
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn due(&self, validity: Option<Validity>, now: u64) -> bool {
+        if self.renew_before_secs.is_some() {
+            external_fetch_due(validity, now)
+        } else {
+            fetch_due(validity, now)
+        }
+    }
+
+    fn sleep_duration(&self, validity: Option<Validity>, now: u64) -> Duration {
+        if self.renew_before_secs.is_some() {
+            external_until_renewal(validity, now)
+        } else {
+            until_renewal(validity, now)
+        }
     }
 
     /// Keeps an intermediate current for the life of the process.
     pub async fn run(self) {
         let mut backoff = Backoff::default();
         loop {
-            let now = unix_now();
+            let now = (self.clock)();
             self.state.expire();
             let validity = self.state.validity();
-            if !fetch_due(validity, now) {
-                tokio::time::sleep(until_renewal(validity, now)).await;
+            if !self.due(validity, now) {
+                tokio::time::sleep(self.sleep_duration(validity, now)).await;
                 continue;
             }
             match self.fetch().await {
                 Ok(current) => {
                     backoff.success();
-                    self.state.metrics.count("ok");
-                    tracing::info!(
-                        not_after = current.validity.not_after,
-                        "intermediate certificate installed"
-                    );
-                    self.state.install(current);
+                    self.state.install_with_metric(current);
                 }
                 Err(failure) => {
                     let wait = backoff.failure();
@@ -341,39 +509,88 @@ impl CaClient {
     }
 
     async fn fetch(&self) -> Result<Current, Failure> {
-        let key = KeyPair::generate().map_err(|e| Failure::Error(e.to_string()))?;
-        // Read for every request: the kubelet rotates the projected token.
-        let token = tokio::fs::read_to_string(&self.config.token_file)
-            .await
-            .map_err(|e| Failure::Error(format!("token file: {}", e.kind())))?;
-        let body = serde_json::json!({
-            "deployment": self.config.deployment,
-            "public_key": STANDARD.encode(key.subject_public_key_info()),
-        });
-        let response = self
-            .http
-            .post(format!("{}{ENDPOINT}", self.config.controller_url))
-            .bearer_auth(token.trim())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.to_string())
-            .send()
-            .await
-            // Without the URL: it is the configured one, and nothing else is useful here.
-            .map_err(|e| Failure::Error(e.without_url().to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Failure::Error(format!("status {status}")));
-        }
-        let bytes = read_capped(response).await.map_err(Failure::Error)?;
-        let answer: Answer = serde_json::from_slice(&bytes)
-            .map_err(|_| Failure::Error("malformed answer".into()))?;
-        accept(&self.config.root_der, key, &answer.certificate, unix_now())
+        let now = (self.clock)();
+        let (key, answer) = request_intermediate(
+            &self.http,
+            &self.config.controller_url,
+            &self.config.token_file,
+            &self.config.deployment,
+        )
+        .await?;
+        accept(&self.config.root_der, key, &answer.certificate, now)
     }
+}
+
+pub(crate) async fn fetch_intermediate(
+    http: &reqwest::Client,
+    controller_url: &str,
+    token_file: &std::path::Path,
+    deployment: &str,
+    root_der: &[u8],
+    now: u64,
+) -> Result<Current, Failure> {
+    let (key, answer) = request_intermediate(http, controller_url, token_file, deployment).await?;
+    accept(root_der, key, &answer.certificate, now)
+}
+
+pub(crate) async fn fetch_with_root(
+    http: &reqwest::Client,
+    controller_url: &str,
+    token_file: &std::path::Path,
+    deployment: &str,
+    now: u64,
+) -> Result<(String, Vec<u8>, Current), Failure> {
+    let (key, answer) = request_intermediate(http, controller_url, token_file, deployment).await?;
+    let root_pem = answer
+        .root
+        .filter(|r| !r.is_empty() && r.len() <= MAX_RESPONSE)
+        .ok_or_else(|| Failure::Error("missing root certificate".into()))?;
+    let root_der = first_certificate(&root_pem)
+        .ok_or_else(|| Failure::Error("invalid root certificate".into()))?;
+    let current = accept(&root_der, key, &answer.certificate, now)?;
+    Ok((root_pem, root_der, current))
+}
+
+async fn request_intermediate(
+    http: &reqwest::Client,
+    controller_url: &str,
+    token_file: &std::path::Path,
+    deployment: &str,
+) -> Result<(KeyPair, Answer), Failure> {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| Failure::Error(e.to_string()))?;
+    // Read for every request: the operator/kubelet rotates the credential file.
+    let token = tokio::fs::read_to_string(token_file)
+        .await
+        .map_err(|e| Failure::Error(format!("token file: {}", e.kind())))?;
+    let body = serde_json::json!({
+        "deployment": deployment,
+        "public_key": STANDARD.encode(key.subject_public_key_info()),
+    });
+    let response = http
+        .post(format!("{controller_url}{ENDPOINT}"))
+        .bearer_auth(token.trim())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        // Without the URL: it is the configured one, and nothing else is useful here.
+        .map_err(|e| Failure::Error(e.without_url().to_string()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Failure::Error(format!("status {status}")));
+    }
+    let bytes = read_capped(response).await.map_err(Failure::Error)?;
+    let answer: Answer =
+        serde_json::from_slice(&bytes).map_err(|_| Failure::Error("malformed answer".into()))?;
+    Ok((key, answer))
 }
 
 #[derive(serde::Deserialize)]
 struct Answer {
     certificate: String,
+    #[serde(default)]
+    root: Option<String>,
 }
 
 /// Sleep until the renewal is due: half of the validity has elapsed (whole seconds, as

@@ -49,6 +49,12 @@ impl Env {
         }
     }
 
+    /// The snapshot with `var` set to `value`: what a variable that names a file stands for.
+    pub fn with(mut self, var: &str, value: String) -> Env {
+        self.vars.insert(var.into(), value);
+        self
+    }
+
     pub fn optional(&self, var: &str) -> Option<&str> {
         self.vars.get(var).map(String::as_str)
     }

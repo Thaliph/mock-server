@@ -38,6 +38,7 @@ fn parent_gateway(ns: &str, name: &str, accepted: bool, port: u16) -> ParentGate
                 hostname: None,
                 namespaces: RouteNamespaces::Same,
                 http_route: true,
+                certificates: vec![],
             }]
         } else {
             vec![]
@@ -143,6 +144,35 @@ async fn gw_48_set_gateways_equal_input_does_not_publish() {
     hub.set_gateways(vec![gw_a, gw_b_changed]);
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(hub.published().epoch > epoch);
+}
+
+#[tokio::test]
+async fn gw_132_a_change_of_app_protocol_alone_changes_the_gateway_view() {
+    let hub = hub(MeshConfig::default());
+    synced(&hub);
+    put_service(&hub, svc("shop", "api", "10.96.0.1"));
+    put_route(
+        &hub,
+        route_to("shop", "r", vec![gateway_ref(None, "web")], "api"),
+    );
+    hub.set_gateways(vec![parent_gateway("shop", "web", true, 80)]);
+    hub.publish_now();
+    let plain = hub
+        .gateway_view(&hub.published(), "shop", "web")
+        .await
+        .expect("a view");
+    assert!(!plain.json.contains("appProtocol"));
+
+    let mut service = svc("shop", "api", "10.96.0.1");
+    service.ports[0].app_protocol = Some("kubernetes.io/h2c".into());
+    put_service(&hub, service);
+    hub.publish_now();
+    let h2c = hub
+        .gateway_view(&hub.published(), "shop", "web")
+        .await
+        .expect("a view");
+    assert!(h2c.json.contains(r#""appProtocol":"kubernetes.io/h2c""#));
+    assert_ne!(h2c.etag, plain.etag);
 }
 
 #[tokio::test]

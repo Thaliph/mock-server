@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # #364, spec §12.14 (REL-09): the `Artefacts` section of the release notes. Prints the digests of
-# the two images and of the chart and the three `cosign verify` commands, in Markdown.
+# the two images and of the chart, the three `cosign verify` commands, and the `cosign verify-blob`
+# command of each VM archive (VM-15), in Markdown.
 #
 #   scripts/release-artefacts.sh <version> <mimic-digest> <mimic-init-digest> <chart-digest>
 #
@@ -45,4 +46,19 @@ cosign verify ghcr.io/thaliph/charts/mimic@$chart \\
   --certificate-identity $identity \\
   --certificate-oidc-issuer $issuer
 \`\`\`
+
+Verify the archive for a virtual machine before you install it. Download the archive and its
+\`.sigstore.json\` file, and use cosign v3 (with cosign v2.4 or later, add \`--new-bundle-format\`):
+
+\`\`\`sh
 EOF
+for arch in amd64 arm64; do
+  file=mimic-external-$version-linux-$arch.tar.gz
+  cat <<EOF
+cosign verify-blob --bundle $file.sigstore.json \\
+  --certificate-identity $identity \\
+  --certificate-oidc-issuer $issuer \\
+  $file
+EOF
+done
+echo '```'

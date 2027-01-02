@@ -351,11 +351,14 @@ ldt_19_check() {
   [[ $(jq '.requests | length' "$WORK/browse.json") -gt 0 ]] || fail "ldt_19: the browser recorded no request"
   [[ $(jq '[.buttons[] | select(test("try it out|execute"; "i"))] | length' "$WORK/browse.json") == 0 ]] \
     || fail "ldt_19: a Try it out or Execute button is shown"
-  # The rows: run A is Succeeded/Completed with requests, run B is Aborted/ModeLeft (the cells: name, phase, reason, start,
-  # end, requests, missed, statuses, errors, RPS, p99).
-  jq -e --arg a ldt16-a --arg b ldt16-b '
-    ([.rows[] | select(.[0] == $a and .[1] == "Succeeded" and .[2] == "Completed" and ((.[5] | tonumber? // 0) > 0))] | length == 1)
-    and ([.rows[] | select(.[0] == $b and .[1] == "Aborted" and .[2] == "ModeLeft")] | length == 1)' "$WORK/browse.json" >/dev/null \
+  # The rows: run A is Succeeded/Completed with requests, run B is Aborted/ModeLeft (the cells: name, run id, phase,
+  # reason, start, end, requests, missed, statuses, errors, RPS, p99).
+  local id_a id_b
+  id_a=$(job_of mck-19 ldt16-a) || fail "ldt_19: no run id of run A"
+  id_b=$(job_of mck-19 ldt16-b) || fail "ldt_19: no run id of run B"
+  jq -e --arg a ldt16-a --arg b ldt16-b --arg ia "${id_a#mimic-load-}" --arg ib "${id_b#mimic-load-}" '
+    ([.rows[] | select(.[0] == $a and .[1] == $ia and .[2] == "Succeeded" and .[3] == "Completed" and ((.[6] | tonumber? // 0) > 0))] | length == 1)
+    and ([.rows[] | select(.[0] == $b and .[1] == $ib and .[2] == "Aborted" and .[3] == "ModeLeft")] | length == 1)' "$WORK/browse.json" >/dev/null \
     || fail "ldt_19: the Load tests table lacks run A (Succeeded/Completed with requests) or run B (Aborted/ModeLeft)"
   if found -F -e "$canary" "$WORK/browse.json"; then fail "ldt_19: a canary of the credentials Secret is on the deployment page"; fi
   # exp_16: the Load tests tab lists both runs and the link of run A opens its run page with the endpoint table.
@@ -365,9 +368,9 @@ ldt_19_check() {
   [[ $(jq '.violations | length' "$WORK/browse-tab.json") == 0 ]] || fail "exp_16: CSP violations on the Load tests tab"
   [[ $(jq --arg o "http://localhost:$UI_PORT/" '[.requests[] | select((startswith($o) or startswith("data:")) | not)] | length' "$WORK/browse-tab.json") == 0 ]] \
     || fail "exp_16: the Load tests tab requested something outside the read API"
-  jq -e --arg a ldt16-a --arg b ldt16-b '
-    ([.rows[] | select(.[1] == $a and .[2] == "Succeeded" and .[3] == "Completed")] | length == 1)
-    and ([.rows[] | select(.[1] == $b and .[2] == "Aborted" and .[3] == "ModeLeft")] | length == 1)' "$WORK/browse-tab.json" >/dev/null \
+  jq -e --arg a ldt16-a --arg b ldt16-b --arg ia "${id_a#mimic-load-}" --arg ib "${id_b#mimic-load-}" '
+    ([.rows[] | select(.[1] == $a and .[2] == $ia and .[3] == "[OK] Succeeded" and .[4] == "Completed")] | length == 1)
+    and ([.rows[] | select(.[1] == $b and .[2] == $ib and .[3] == "[WARN] Aborted" and .[4] == "ModeLeft")] | length == 1)' "$WORK/browse-tab.json" >/dev/null \
     || fail "exp_16: the Load tests tab lacks run A (Succeeded/Completed) or run B (Aborted/ModeLeft): $(jq -c .rows "$WORK/browse-tab.json")"
   local run_href
   run_href=$(jq -r --arg a ldt16-a '[.links[] | select(.text == $a)][0].href' "$WORK/browse-tab.json")
@@ -730,6 +733,11 @@ if (( SUITE == 1 )); then
 fi
 
 # --- the chart without a cluster (LDT-06) -----------------------------------------------------
+# policies: the names of the ValidatingAdmissionPolicies of the render on stdin, sorted, on one line.
+policies() {
+  awk '/^---/ { policy = 0 } /^kind: / { policy = ($2 == "ValidatingAdmissionPolicy") } policy && /^  name: / { print $2; policy = 0 }' \
+    | sort | paste -sd ' ' -
+}
 log "ldt_06: the default chart installs no load test object and no load test RBAC or policy"
 off=$(helm template "$RELEASE" deploy/helm/mimic -n "$NS")
 for word in MimicLoadTest mimicloadtests networkpolicies "kind: Job" "-load-job" "-load-secret"; do
@@ -739,8 +747,11 @@ done
 # RBAC must not add them, so the check is made on the default chart without the mesh.
 mesh_off=$(helm template "$RELEASE" deploy/helm/mimic -n "$NS" --set mesh.enabled=false)
 if found -F -e endpointslices <<<"$mesh_off"; then fail "ldt_06: the default chart without the mesh renders endpointslices"; fi
-[[ $(grep -c '^kind: ValidatingAdmissionPolicy$' <<<"$off" || true) == 1 ]] \
-  || fail "ldt_06: the default chart renders a ValidatingAdmissionPolicy besides the injector's"
+# The injector's policy, and the one of the marks of the mesh (MTL-36), which goes with the mesh.
+[[ $(policies <<<"$off") == "$RELEASE-injector-cabundle-only $RELEASE-mesh-marks" ]] \
+  || fail "ldt_06: the default chart renders other ValidatingAdmissionPolicies: $(policies <<<"$off")"
+[[ $(policies <<<"$mesh_off") == "$RELEASE-injector-cabundle-only" ]] \
+  || fail "ldt_06: the default chart without the mesh renders other ValidatingAdmissionPolicies: $(policies <<<"$mesh_off")"
 [[ $(awk '/name: MIMIC_LOAD_MAX_RUNS/ { getline; print }' <<<"$off") == *'"0"'* ]] \
   || fail "ldt_06: MIMIC_LOAD_MAX_RUNS is not 0 by default"
 
@@ -754,8 +765,8 @@ found -F -e "image.digest" <<<"$tag_only" || fail "ldt_06: the message does not 
 log "ldt_06: with loadTest.enabled and a digest the chart adds the CRD and the two policies"
 on=$(helm template "$RELEASE" deploy/helm/mimic -n "$NS" --set loadTest.enabled=true \
   --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000)
-[[ $(grep -c '^kind: ValidatingAdmissionPolicy$' <<<"$on" || true) == 3 ]] \
-  || fail "ldt_06: loadTest.enabled does not render the two load test policies"
+[[ $(policies <<<"$on") == "$RELEASE-injector-cabundle-only $RELEASE-load-job $RELEASE-load-secret $RELEASE-mesh-marks" ]] \
+  || fail "ldt_06: loadTest.enabled does not add exactly the two load test policies: $(policies <<<"$on")"
 [[ $(awk '/name: MIMIC_LOAD_MAX_RUNS/ { getline; print }' <<<"$on") == *'"4"'* ]] \
   || fail "ldt_06: loadTest.enabled does not set MIMIC_LOAD_MAX_RUNS to 4"
 
@@ -780,7 +791,9 @@ install() {
   helm upgrade --install "$RELEASE" deploy/helm/mimic -n "$NS" \
     --set image.repository="$repo" --set image.digest="$digest" --set image.pullPolicy=Never \
     --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
-    --set loadTest.enabled=true "$@" --wait --timeout 4m
+    --set loadTest.enabled=true \
+    --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false \
+    "$@" --wait --timeout 4m
 }
 install || fail "ldt_06: helm install"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m

@@ -9,20 +9,27 @@ use serde_json::Value;
 
 pub mod accept;
 pub mod attach;
+pub mod backend;
+pub mod diagnose;
 pub mod edge;
 pub mod host;
 pub mod input;
 pub mod objects;
+pub mod redirect;
 pub mod status;
 pub mod table;
 pub mod view;
 
 #[cfg(test)]
-mod testkit;
+pub(crate) mod testkit;
 #[cfg(test)]
 mod tests_accept;
 #[cfg(test)]
 mod tests_attach;
+#[cfg(test)]
+mod tests_backend;
+#[cfg(test)]
+mod tests_diagnose;
 #[cfg(test)]
 mod tests_edge;
 #[cfg(test)]
@@ -33,6 +40,8 @@ mod tests_names;
 mod tests_objects;
 #[cfg(test)]
 mod tests_prop;
+#[cfg(test)]
+mod tests_redirect;
 #[cfg(test)]
 mod tests_status;
 #[cfg(test)]
@@ -52,6 +61,8 @@ pub const DEFAULT_REPLICAS: u32 = 2;
 pub const MAX_NAME: usize = 63;
 /// Most listeners of a Gateway (the CRD's `maxItems`; `MIMIC_GATEWAY_PORTS` takes at most 64).
 pub const MAX_LISTENERS: usize = 64;
+/// Most distinct certificate Secrets referenced by served `HTTPS` listeners of one Gateway (#458).
+pub const MAX_CERTIFICATES: usize = 16;
 
 /// The label naming the Gateway of a generated object; the selector of its pods.
 pub const GATEWAY_LABEL: &str = "mimic.platform.io/gateway";
@@ -69,7 +80,7 @@ pub const MAX_ADDRESSES: usize = 16;
 /// (process memory and kernel socket buffers together), and the process without any.
 /// `MIMIC_GATEWAY_MAX_CONNECTIONS` × the first + the second must fit the memory limit of the
 /// gateway container.
-pub const MEMORY_PER_CONNECTION: u64 = 384 * 1024;
+pub const MEMORY_PER_CONNECTION: u64 = 768 * 1024;
 pub const MEMORY_BASE: u64 = 48 * 1024 * 1024;
 /// `apiVersion` of `Gateway` and `GatewayClass`.
 pub const GATEWAY_API_VERSION: &str = "gateway.networking.k8s.io/v1";

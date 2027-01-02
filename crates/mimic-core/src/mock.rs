@@ -3,11 +3,15 @@
 //! the sockets and the timers, and hands the draw its random numbers.
 
 mod applied;
+pub mod breakdown;
 mod convergence;
+mod coverage;
 mod effective;
 mod index;
 mod latency;
 mod matching;
+mod missing;
+pub mod otlp;
 mod relayed;
 mod signature;
 mod tcp;
@@ -19,6 +23,12 @@ mod tests_applied;
 #[cfg(test)]
 mod tests_convergence;
 #[cfg(test)]
+mod tests_match_headers;
+#[cfg(test)]
+mod tests_missing;
+#[cfg(test)]
+mod tests_otlp;
+#[cfg(test)]
 mod tests_tcp;
 
 use std::net::SocketAddr;
@@ -27,9 +37,17 @@ use std::sync::Arc;
 use crate::discovery::histogram::Histogram;
 
 pub use applied::{Applied, Condition, ConditionStatus, ModeAppliedInput, mode_applied};
-pub use convergence::{
-    Convergence, MAX_SETS, RelayedStatus, SetsStatus, convergence, relayed_status, sets_status,
+pub use breakdown::{
+    MAX_BREAKDOWN_BYTES, MAX_BREAKDOWN_ENDPOINTS, MAX_BREAKDOWN_KEY_BYTES, MAX_PERMILLE,
+    MatchBreakdownReport, MatchBreakdownTable, MatchSharesPermille, MatchThresholdError,
+    MatchThresholds, MatchTierCounts, OTHER_ENDPOINT, PodMatchBreakdown, ThresholdViolation,
+    evaluate_match_breakdown, merge_pod_breakdowns,
 };
+pub use convergence::{
+    Convergence, MAX_PULL_UID_BYTES, MAX_SETS, RelayedStatus, SetsStatus, VM_PULL_PREFIX,
+    convergence, parse_pull, relayed_status, sets_status,
+};
+pub use coverage::{Coverage, CoverageState, ExpectedPod, evaluate_coverage};
 pub use effective::{
     DEFAULT_FACTOR, Effective, MockSettings, effective, missing_asset_etag, valid_asset_digest,
 };
@@ -38,9 +56,17 @@ pub use latency::{
     MAX_DELAY_MS, MAX_FACTOR, Random, draw, factor_number, format_factor, offsets, parse_factor,
     parse_factor_header, parse_mode_header, scale,
 };
-pub use matching::{MatchPolicy, parse_match_header};
+pub use matching::{
+    MAX_MATCH_HEADER_BYTES, MAX_MATCH_HEADERS, MatchPolicy, format_match_headers_header,
+    is_valid_match_header_name, parse_match_header, parse_match_headers_header,
+    sanitize_match_headers,
+};
+pub use missing::{
+    MAX_MISSING, MAX_MISSING_BYTES, Merged, Missing, MissingCall, MissingCalls, MissingTable,
+    breakdown_key, merge as merge_missing,
+};
 pub use relayed::{Destination, MAX_RELAYED, MAX_RELAYED_BYTES, Relayed, relayed_header};
-pub use signature::{Signature, signature};
+pub use signature::{Signature, is_grpc, signature, signature_with_headers};
 pub use tcp::{Opaque, OpaqueAction, TcpPolicy, opaque, parse_tcp_header};
 
 /// A request as a mocked connection reads it. Bodies are already content-decoded and cut to
@@ -94,6 +120,8 @@ pub enum Miss {
     Overload,
     /// The request is not `exact` and the policy is `strict` (#607).
     NoMatch,
+    /// An external sidecar that does not know its mode yet (spec §7.11, #900).
+    ModeUnknown,
 }
 
 impl Miss {
@@ -105,6 +133,7 @@ impl Miss {
             Miss::Upgrade => "upgrade",
             Miss::Overload => "overload",
             Miss::NoMatch => "no_match",
+            Miss::ModeUnknown => "mode_unknown",
         }
     }
 

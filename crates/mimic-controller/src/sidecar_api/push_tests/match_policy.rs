@@ -29,7 +29,7 @@ fn match_header(answer: &Pulled) -> Option<&str> {
 }
 
 #[tokio::test]
-async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do_not() {
+async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_4xx_do_not() {
     let s = setup(Options::default());
     push_report(&s, "pay", SESSION, 1, &outbound_report(&[AUTHORITY])).await;
 
@@ -170,7 +170,7 @@ async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do
         Some("lenient")
     );
 
-    // Refusals (`400`, `401`, `403`, `405`, `429`, `503` and `507`) carry no `Mimic-Mock-Match`.
+    // Refusals before the caller is authorized, and of a bad request, carry no `Mimic-Mock-Match`.
     let tok = token(&s.ns, "pay", "t");
     for (method, credential, query, status) in [
         (Method::GET, None, "?format=1", 401),
@@ -197,6 +197,7 @@ async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do
     let answer_429 = pull(&limited, "pay", None).await;
     assert_eq!((answer_429.status, match_header(&answer_429)), (429, None));
 
+    // A controller that cannot give the set still gives the policy (#900).
     let down = setup(Options {
         valkey: "redis://127.0.0.1:1".to_string(),
         ..Options::default()
@@ -208,7 +209,10 @@ async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do
         serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "lenient"}}),
     );
     let answer_503 = pull(&down, "pay", None).await;
-    assert_eq!((answer_503.status, match_header(&answer_503)), (503, None));
+    assert_eq!(
+        (answer_503.status, match_header(&answer_503)),
+        (503, Some("lenient"))
+    );
 
     let large = setup(Options {
         max_egress: 64 << 10,
@@ -222,5 +226,157 @@ async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do
     );
     push_report(&large, "pay", SESSION, 1, &super::egress::fat_report("k")).await;
     let answer_507 = pull(&large, "pay", None).await;
-    assert_eq!((answer_507.status, match_header(&answer_507)), (507, None));
+    assert_eq!(
+        (answer_507.status, match_header(&answer_507)),
+        (507, Some("lenient"))
+    );
+}
+
+#[tokio::test]
+async fn mck_25_egress_carries_sanitized_match_headers_and_push_preserves_them() {
+    use mimic_core::discovery::observed::Observation;
+    use mimic_core::discovery::redact::Redactor;
+    use mimic_core::discovery::report::{Direction, Exchange, Report, Via};
+    use mimic_core::discovery::scope::ScopeKey;
+
+    let s = setup(Options::default());
+    let apply_with_spec = |name: &str, spec: serde_json::Value| {
+        let object: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "mimic.platform.io/v1alpha1",
+            "kind": "MimicWorkload",
+            "metadata": {"name": name, "namespace": s.ns},
+            "spec": spec,
+        }))
+        .unwrap();
+        crate::workloads::apply(&s.api.workloads, &object, None);
+    };
+
+    // Two workloads union their allowlists, lower-case, sort, deduplicate and strip secrets.
+    apply_with_spec(
+        "pay-a",
+        serde_json::json!({
+            "deployment": "pay",
+            "mode": "mock",
+            "mock": {"matchHeaders": ["X-Tenant", "Authorization", "X-Api-Key", "X-Custom-Secret"]},
+            "discovery": {"redact": ["X-Custom-Secret"]}
+        }),
+    );
+    apply_with_spec(
+        "pay-b",
+        serde_json::json!({
+            "deployment": "pay",
+            "mode": "mock",
+            "mock": {"matchHeaders": ["X-Api-Version", "x-tenant", "X-Signature"]}
+        }),
+    );
+
+    // Push an outbound exchange with an allowlisted header and a secret header.
+    let mut report = Report::new(Some(pod_of("pay")));
+    let allow_redactor = Redactor::new(["x-custom-secret"])
+        .with_allowed_outbound_headers(["x-tenant", "x-api-version"]);
+    report.record_at(
+        ScopeKey::Authority(AUTHORITY.to_string()),
+        &Via {
+            tls: true,
+            sni: Some("api.example.com"),
+            dst: None,
+        },
+        &LIMITS,
+        &allow_redactor,
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 443,
+            method: "GET",
+            path: "/v1/orders",
+            status: 200,
+            head_ms: 4,
+            host: None,
+            grpc: false,
+            grpc_schema: None,
+            observation: Observation {
+                query: "",
+                req_headers: &[
+                    ("x-tenant", "acme"),
+                    ("x-api-version", "2026-01"),
+                    ("x-custom-secret", "must-not-stay"),
+                ],
+                req_body: None,
+                resp_headers: &[("content-type", "application/json")],
+                resp_body: Some(br#"{"ok":true}"#),
+                resp_trailers: &[],
+                resp_marks: &[],
+            },
+        },
+    );
+    push_report(&s, "pay", SESSION, 1, &report).await;
+
+    let first = pull(&s, "pay", None).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(
+        first.header("mimic-mock-match-headers"),
+        Some("x-api-version,x-tenant")
+    );
+    let body = first.text();
+    assert!(body.contains("acme"), "allowlisted header value kept");
+    assert!(
+        !body.contains("must-not-stay"),
+        "custom redacted header value stripped"
+    );
+
+    let etag = first.etag();
+    let cached = pull(&s, "pay", Some(&etag)).await;
+    assert_eq!(cached.status, 304);
+    assert_eq!(
+        cached.header("mimic-mock-match-headers"),
+        Some("x-api-version,x-tenant")
+    );
+
+    // Clearing matchHeaders emits an empty header on 304.
+    apply_with_spec(
+        "pay-a",
+        serde_json::json!({"deployment": "pay", "mode": "mock"}),
+    );
+    apply_with_spec(
+        "pay-b",
+        serde_json::json!({"deployment": "pay", "mode": "mock"}),
+    );
+    let cleared = pull(&s, "pay", Some(&etag)).await;
+    assert_eq!(cleared.status, 304);
+    assert_eq!(cleared.header("mimic-mock-match-headers"), Some(""));
+
+    // 401/403/400/405/429 carry no header; authorized 503 carries it.
+    let tok = token(&s.ns, "pay", "t");
+    for (method, credential, query, status) in [
+        (Method::GET, None, "?format=1", 401),
+        (Method::GET, Some("other-pod"), "?format=1", 403),
+        (Method::GET, Some(tok.as_str()), "?format=3", 400),
+        (Method::POST, Some(tok.as_str()), "?format=1", 405),
+    ] {
+        let answer = request(&s.router, method, credential, "pay", query, None).await;
+        assert_eq!(
+            (answer.status, answer.header("mimic-mock-match-headers")),
+            (status, None)
+        );
+    }
+
+    let down = setup(Options {
+        valkey: "redis://127.0.0.1:1".to_string(),
+        ..Options::default()
+    });
+    let object: DynamicObject = serde_json::from_value(serde_json::json!({
+        "apiVersion": "mimic.platform.io/v1alpha1",
+        "kind": "MimicWorkload",
+        "metadata": {"name": "pay-down", "namespace": down.ns},
+        "spec": {"deployment": "pay", "mode": "mock", "mock": {"matchHeaders": ["X-Tenant"]}},
+    }))
+    .unwrap();
+    crate::workloads::apply(&down.api.workloads, &object, None);
+    let answer_503 = pull(&down, "pay", None).await;
+    assert_eq!(
+        (
+            answer_503.status,
+            answer_503.header("mimic-mock-match-headers")
+        ),
+        (503, Some("x-tenant"))
+    );
 }

@@ -150,7 +150,7 @@ request to the ClusterIP.
 
 | Value | Default | Env variable | Notes |
 |---|---|---|---|
-| `mesh.enabled` | `true` | `MIMIC_MESH` (`on`/`off`) | `false`: the controller serves no view (`404`), watches nothing and asks for no Service, EndpointSlice, Deployment, `MimicConfig` or `ReferenceGrant`; sidecars keep the plain relay. |
+| `mesh.enabled` | `true` | `MIMIC_MESH` (`on`/`off`) | `false`: the controller serves no view (`404`), watches nothing and asks for no Service, EndpointSlice, Deployment, pod, `MimicConfig` or `ReferenceGrant`; sidecars keep the plain relay. |
 | `mesh.clusterName` | `local` | `MIMIC_CLUSTER_NAME` | Name of the cluster in the view. |
 | `mesh.watchTimeout` | `30s` | `MIMIC_MESH_WATCH_TIMEOUT` | A held view request ends `304` after this; 100ms to 10m. |
 | `mesh.debounce` | `100ms` | `MIMIC_MESH_DEBOUNCE` | Changes coalesced, doubled up to 1s while they keep arriving; 10ms to 1s. |
@@ -161,6 +161,8 @@ request to the ClusterIP.
 | `mesh.maxWatches` | `10000` | `MIMIC_SIDECAR_API_MAX_WATCHES` | Held view requests per replica; over it `503` with `Retry-After`. |
 | `mesh.staleAfter` | `60s` | `MIMIC_MESH_STALE_AFTER` | 1s to 1h. Handed to the injected sidecars. |
 | `mesh.startupWait` | `2s` | `MIMIC_MESH_STARTUP_WAIT` | A sidecar without a view is ready after this long anyway; 0s to 1m. Handed to the sidecars. |
+| `mesh.tls.mode` | `off` | `MIMIC_MESH_TLS` | The encryption between injected pods. `off` is the only value: see [What is coming](#what-is-coming). |
+| `mesh.tls.trustDomain` | `cluster.local` | `MIMIC_MESH_TRUST_DOMAIN` | The first part of the identity of each application, `spiffe://<trust domain>/ns/<namespace>/app/<application>`. 1 to 253 characters of `a-z`, `0-9`, `.`, `-` and `_`. Select it before you use the encryption: a change later needs a restart of each injected workload. |
 
 Sidecar-only variables (the webhook does not set them):
 
@@ -198,13 +200,16 @@ spec:
     concurrency: 64
     rps: 200
   loadBalancer:
-    slowStart: 30s           # Service target: <n>s, 0 to 3600 s, 0s disables
+    slowStart: 30s           # Service target: 0s to 1h, 0s disables
   outlierDetection:          # Service target: see [Outlier detection and circuit breaker](#outlier-detection-and-circuit-breaker)
     consecutiveFailures: 5
     baseEjectionTime: 30s
   circuitBreaker:
     maxRequests: 1024
 ```
+
+A duration (`slowStart`, `retryBudget.window`, `baseEjectionTime`) has one to three parts. A part has 1 to 5 digits and
+the unit `h`, `m` or `s`, for example `90s` or `1m30s`.
 
 Several configs for the same target: the oldest (`creationTimestamp`, then name) wins as a whole, the
 others get `Accepted: False`, reason `Conflicted`. Other `Accepted: False` reasons: `TargetNotFound`,
@@ -344,7 +349,7 @@ spec:
   outlierDetection:
     consecutiveFailures: 5   # 1 to 100; connect failures, resets and the like, in a row
     consecutive5xx: 0        # 0 to 100; 0 = off (the default)
-    baseEjectionTime: 30s    # 1s to 300s
+    baseEjectionTime: 30s    # 1s to 300s (5m)
     maxEjectionPercent: 50   # 0 to 100; 0 = never eject
   circuitBreaker:
     maxRequests: 1024        # 1 to 100000 requests in flight per caller pod
@@ -409,7 +414,9 @@ retried and asks nothing of the retry budget.
 Logs: INFO `endpoint ejected` (`service`, `backend`, `endpoint`, `reason`, `ejection_seconds`, `ejections`) and
 `endpoint restored` (`cause`: `elapsed` or `max_percent`), one line each, written at most 1 s late; WARN
 `breaker open` at most once per second per Service (`cause`, `in_flight`, `max_requests`, `suppressed`).
-Metrics: `mimic_mesh_ejections_total` and `mimic_mesh_ejected_endpoints` ([Observability](#observability)); a
+Metrics: `mimic_mesh_ejections_total`, `mimic_mesh_ejected_endpoints`, `mimic_mesh_outlier_restorations_total`,
+`mimic_mesh_breaker_max_requests`, `mimic_mesh_breaker_active_slots`, `mimic_mesh_breaker_streaming_slots`, and
+`mimic_mesh_breaker_refusals_total` ([Observability](#observability)); a
 `breaker-open` answer is counted in `mimic_mesh_requests_total{reason="breaker-open"}` and its access line has
 `reason`. See [Troubleshooting](Troubleshooting#mesh).
 
@@ -427,7 +434,7 @@ route**, timeouts included ([Timeouts](#timeouts)) and mirrors ([Mirroring](#mir
 is ignored (retries are set by `MimicConfig`, [Retries](#retries)); `hostnames` is ignored.
 
 **Refused**: a route is not programmed, and is in no view, when it has a `RegularExpression` match, a filter
-`URLRewrite`, `RequestRedirect`, `CORS` or `ExtensionRef`, `backendRefs[].filters`, a field the controller does
+`URLRewrite`, `RequestRedirect` (a [gateway](Gateway#redirects) supports it), `CORS` or `ExtensionRef`, `backendRefs[].filters`, a field the controller does
 not know (experimental channel), a modifier naming `host`, `Content-Length`, `Transfer-Encoding`,
 `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Upgrade` or any `x-mimic-*` field, or a
 `spec` over 64 KiB. Its status says which.
@@ -1011,6 +1018,11 @@ Sidecar metrics (only with `MIMIC_MESH=on`; `service` is `<namespace>/<name>`, `
 | `mimic_mesh_unscoped_connections_total` | none |
 | `mimic_mesh_ejections_total` (one per ejection, [Outlier detection](#outlier-detection)) | `backend`, `reason` (`consecutive_failures`, `consecutive_5xx`) |
 | `mimic_mesh_ejected_endpoints` (gauge, ejected now) | `backend` |
+| `mimic_mesh_breaker_max_requests` (gauge, configured `circuitBreaker.maxRequests`) | `service` |
+| `mimic_mesh_breaker_active_slots` (gauge, slots currently held by this caller pod) | `service` |
+| `mimic_mesh_breaker_streaming_slots` (gauge, slots held past the response head while streaming) | `service` |
+| `mimic_mesh_breaker_refusals_total` (counter, `breaker-open` refusals) | `backend`, `cause` (`max_requests`, `all_ejected`) |
+| `mimic_mesh_outlier_restorations_total` (counter, outlier restorations) | `backend`, `cause` (`elapsed`, `max_percent`) |
 | `mimic_mesh_faults_total` (one per injected fault, [Fault injection](#fault-injection)) | `service` (the Service whose policy injected it), `kind` (`delay`, `abort`) |
 | `mimic_mesh_view_pulls_total` | `result` (`ok`, `not_modified`, `older`, `invalid`, `error`) |
 | `mimic_mesh_view_age_seconds`, `mimic_mesh_view_services`, `mimic_mesh_view_endpoints` | none |
@@ -1148,6 +1160,11 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
 
 ## What is coming
 
+- **Encryption between pods (mTLS)**: not delivered. The traffic between pods is plain. This version only prepares the
+  identities: the controller keeps an authority and watches the metadata of the pods, and the webhook writes the
+  [application](Configuration#labels-and-annotations-of-a-pod) of each injected pod. Each new sidecar asks the controller for
+  a certificate of this application, and renews it after 7 to 8 hours. Nothing uses the certificate yet. Without one, a pod
+  starts, becomes Ready and serves its traffic as before.
 - **M2**: retries of proxy-level failures on another pod, the retry budget and `MimicConfig.retries` are in
   ([Retries](#retries)).
 - **M3**: Gateway API `HTTPRoute` (routing, canary, timeouts, mirror): the controller reads, validates and reports routes ([Routes](#routes)); the sidecar applies matches, weights and header modifiers ([Routes](#routes)); timeouts ([Timeouts](#timeouts)) and mirrors ([Mirroring](#mirroring)) are in.
@@ -1158,4 +1175,4 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
   [Monitoring](Monitoring#admission-metrics)), and so are the KEDA examples to scale on it (#455,
   [Autoscaling](Monitoring#autoscaling-on-the-admission-contract)).
 - **M6**: north-south gateway. The GatewayClass `mimic` and the Gateway reconciler are in ([Gateway](Gateway)):
-  each Gateway gets its own gateway pods, which answer `404` `no-route`. Routing comes with #457, HTTPS with #458.
+  each Gateway gets its own gateway pods, which route HTTP and HTTPS.

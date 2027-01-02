@@ -1,9 +1,10 @@
-{{- if .Values.metrics.podMonitor.enabled }}
-# Prometheus Operator PodMonitors (spec §10.7, MON-01, #378). Each scrapes the admin port by its name `mimic-admin`
-# (15100), which the injected sidecar and the load generator declare (MON-03). Pods are selected by a label:
-# the injection label `mimic.platform.io/deployment` (set on every injected pod, LDT-20) and the load test label
-# `mimic.platform.io/load-test` (on every generator pod). The sidecar's series carry no namespace, pod or
-# deployment by design, so the target labels add them.
+{{- if include "mimic.podMonitorEnabled" . }}
+{{- include "mimic.validatePodMonitorNamespaceSelector" . }}
+# Prometheus Operator PodMonitors (spec §10.7, MON-01, #378, #981). Each scrapes the admin port by its name `mimic-admin`
+# (15100), which the injected sidecar, the load generator and the gateway declare (MON-03). Pods are selected by a
+# label: the injection label `mimic.platform.io/deployment` (set on every injected pod, LDT-20), the load test label
+# `mimic.platform.io/load-test` (on every generator pod), and the gateway label `mimic.platform.io/gateway` (on every
+# gateway pod). The sidecar's series carry no namespace, pod or deployment by design, so the target labels add them.
 # The sidecar monitor: injected pods.
 {{- $sidecar := include "mimic.scrapeTarget" (dict "root" . "job" "mimic-sidecar") | fromJson }}
 apiVersion: monitoring.coreos.com/v1
@@ -12,6 +13,13 @@ metadata:
   name: {{ $sidecar.name }}
   labels:
     {{- include "mimic.labels" . | nindent 4 }}
+    {{- with .Values.metrics.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.podMonitor.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   namespaceSelector:
     {{- toYaml .Values.metrics.podMonitor.namespaceSelector | nindent 4 }}
@@ -44,6 +52,13 @@ metadata:
   name: {{ $load.name }}
   labels:
     {{- include "mimic.labels" . | nindent 4 }}
+    {{- with .Values.metrics.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.podMonitor.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   namespaceSelector:
     {{- toYaml .Values.metrics.podMonitor.namespaceSelector | nindent 4 }}
@@ -67,6 +82,45 @@ spec:
           replacement: {{ .replacement }}
         {{- end }}
         {{- end }}
+---
+# The gateway monitor: mimic-gateway pods (§7.10, #981), labelled with their gateway name.
+{{- $gateway := include "mimic.scrapeTarget" (dict "root" . "job" "mimic-gateway") | fromJson }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ $gateway.name }}
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+    {{- with .Values.metrics.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.podMonitor.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  namespaceSelector:
+    {{- toYaml .Values.metrics.podMonitor.namespaceSelector | nindent 4 }}
+  selector:
+    matchExpressions:
+      {{- range $gateway.exists }}
+      - key: {{ . }}
+        operator: Exists
+      {{- end }}
+  podMetricsEndpoints:
+    - port: {{ $gateway.port }}
+      path: /metrics
+      interval: {{ $gateway.interval }}
+      relabelings:
+        {{- range $gateway.relabel }}
+        {{- if .source }}
+        - sourceLabels: [{{ .source }}]
+          targetLabel: {{ .target }}
+        {{- else }}
+        - targetLabel: {{ .target }}
+          replacement: {{ .replacement }}
+        {{- end }}
+        {{- end }}
 {{- if .Values.valkey.metrics.enabled }}
 ---
 # The Valkey exporter monitor (spec §10.7, #378): the Valkey pods of this release, port `metrics` (9121), in the
@@ -78,6 +132,13 @@ metadata:
   name: {{ $valkey.name }}
   labels:
     {{- include "mimic.labels" . | nindent 4 }}
+    {{- with .Values.metrics.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.metrics.podMonitor.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   namespaceSelector:
     matchNames: [{{ .Release.Namespace | quote }}]

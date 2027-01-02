@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "ci_plan.py"
@@ -37,18 +38,22 @@ GATES = [
     "gate_docs",
     "gate_chart",
     "gate_trivy_config",
+    "gate_chart_images",
     "gate_image",
     "gate_e2e",
     "gate_e2e_load",
     "gate_e2e_autoscaling",
+    "gate_vm_archive",
+    "gate_vm_boot",
+    "gate_e2e_compose",
     "gate_fuzz_http1",
     "gate_fuzz_discovery",
 ]
 
 
-def run(paths, event="pull_request"):
+def run(paths, event="pull_request", run_e2e=True):
     """The gates and categories for a list of changed paths of an event."""
-    return plan.classify(event, paths)
+    return plan.classify(event, paths, run_e2e=run_e2e)
 
 
 def on(result, *names):
@@ -142,6 +147,7 @@ class Fnd10Classification(unittest.TestCase):
             ".agents/agents/ops.md",
             ".agents/skills/deliver-feature/SKILL.md",
             "scripts/lib/guard-command.sh",
+            "scripts/lib/guard-containers.py",
         ):
             with self.subTest(path=path):
                 r = run([path])
@@ -192,8 +198,9 @@ class Fnd10Classification(unittest.TestCase):
                 "chart",
                 "trivy_config",
                 "image",
+                "vm_archive",
                 "e2e",
-                "e2e_load",
+                "e2e_load", "e2e_compose",
             )
         )
 
@@ -215,6 +222,13 @@ class Fnd10Classification(unittest.TestCase):
         # The scan must see the known cases, or it is not looking at what it claims to check.
         for known in ("docs/SPEC.md", "deploy/helm/mimic/templates/crd.yaml"):
             self.assertIn(known, outside)
+        # Each new SPEC.md reader needs a review of spec_inputs before CI can skip Rust.
+        self.assertEqual(outside["docs/SPEC.md"], {
+            "crates/mimic-core/src/traffic/tests.rs",
+            "crates/mimic-core/src/mesh/tests_reason.rs",
+            "crates/mimic-controller/src/main.rs",
+            "crates/mimic-controller/src/webhook.rs",
+        })
         for rel, users in sorted(outside.items()):
             with self.subTest(target=rel):
                 self.assertTrue((ROOT / rel).is_file(), f"include target {rel} does not exist")
@@ -224,7 +238,7 @@ class Fnd10Classification(unittest.TestCase):
         # e2e deploys the chart with the images, so a chart change needs both.
         r = run(["deploy/helm/mimic/values.yaml"])
         self.assertFalse(r["full"])
-        self.assertTrue(on(r, "docs", "chart", "trivy_config", "image", "e2e", "e2e_load", "e2e_autoscaling"))
+        self.assertTrue(on(r, "docs", "chart", "trivy_config", "chart_images", "image", "e2e", "e2e_load", "e2e_autoscaling"))
         self.assertFalse(r["gate_lint"])
         self.assertFalse(r["gate_test"])
         self.assertFalse(r["gate_security"])
@@ -244,8 +258,9 @@ class Fnd10Classification(unittest.TestCase):
                 "chart",
                 "trivy_config",
                 "image",
+                "vm_archive",
                 "e2e",
-                "e2e_load",
+                "e2e_load", "e2e_compose",
             )
         )
         self.assertFalse(r["gate_codeql_actions"])
@@ -282,13 +297,102 @@ class Fnd10Classification(unittest.TestCase):
         # "docs-extra/x.md" is a Markdown file, hence docs.
         self.assertFalse(run(["docs-extra/x.md"])["full"])
 
+    def test_vm_15_archive_has_its_own_gate(self):
+        for path in (
+            "scripts/build-external-archive.sh",
+            "scripts/check-external-archive.sh",
+            "scripts/test_check_external_archive.sh",
+            "deploy/vm/mimic-sidecar.service",
+            "Dockerfile",
+        ):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertTrue(r["gate_vm_archive"])
+        for path in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".dockerignore", "crates/mimic-sidecar/src/main.rs"):
+            self.assertTrue(run([path])["gate_vm_archive"], path)
+        for path in ("deploy/helm/mimic/values.yaml", "scripts/e2e.sh", ".trivyignore.yaml", "images/valkey/Dockerfile"):
+            self.assertFalse(run([path])["gate_vm_archive"], path)
+        text = CI_YML.read_text()
+        self.assertIn("needs.changes.outputs.gate_vm_archive == 'true'", job_block(text, "vm-archive"))
+        self.assertIn('check vm-archive "$VM_ARCHIVE" "$GATE_VM_ARCHIVE"', job_block(text, "ci-ok"))
+
+    def test_vm_15_boot_inputs_run_the_boot_job_and_its_archive(self):
+        for path in (
+            "scripts/vm-run.sh", "scripts/e2e-vm-boot.sh", "scripts/vm/boot-guest.sh", "scripts/vm/Dockerfile",
+            "deploy/vm/mimic-redirect.service", "scripts/build-external-archive.sh",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(on(run([path]), "vm_archive", "vm_boot"))
+        for path in (
+            "deploy/vm/mimic-redirect.service",
+            "docs/wiki/VM.md",
+            "scripts/build-external-archive.sh",
+            "crates/mimic-init/src/main.rs",
+            "crates/mimic-core/src/redirect.rs",
+            "scripts/e2e/apps/vm_server.py",
+        ):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertTrue(r["gate_vm_boot"] and r["gate_vm_archive"])
+        for path in ("docs/wiki/Home.md", "deploy/helm/mimic/values.yaml", "crates/mimic-sidecar/src/lib.rs", "scripts/e2e-vm.sh"):
+            with self.subTest(path=path):
+                self.assertFalse(run([path])["gate_vm_boot"])
+
     def test_fnd_10_e2e_scripts_run_the_image_and_e2e_jobs(self):
-        for path in ("scripts/e2e/apps/provider.py", "scripts/test_e2e_suites.py", "scripts/e2e-gateway.sh"):
+        for path in ("scripts/e2e/apps/provider.py", "scripts/test_e2e_suites.py", "scripts/e2e-gateway.sh", "scripts/e2e-vm.sh"):
             with self.subTest(path=path):
                 r = run([path])
                 self.assertFalse(r["full"])
                 self.assertTrue(r["gate_e2e"] and r["gate_image"] and r["gate_e2e_load"])
                 self.assertFalse(r["gate_lint"])
+
+    def test_dcp_19_the_compose_inputs_run_the_compose_job_and_the_checks_of_the_example(self):
+        for path in (
+            "examples/docker-compose/compose.mimic.yaml",
+            "examples/docker-compose/mimic/workloads.json",
+            "scripts/e2e-compose.sh",
+            "scripts/e2e-compose-vm.sh",
+            "scripts/e2e/compose/back.yaml",
+            "docs/wiki/Docker-Compose.md",
+        ):
+            with self.subTest(path=path):
+                # docs has scripts/check-release.sh, chart has scripts/check-pins.sh, image has the images of the suite.
+                self.assertTrue(on(run([path]), "docs", "chart", "image", "e2e_compose"))
+        for path in ("crates/mimic-init/src/main.rs", "Dockerfile", "scripts/e2e/apps/service.py"):
+            with self.subTest(path=path):
+                self.assertTrue(run([path])["gate_e2e_compose"])
+        for path in ("docs/wiki/Home.md", "deploy/helm/mimic/values.yaml"):
+            with self.subTest(path=path):
+                self.assertFalse(run([path])["gate_e2e_compose"])
+
+    def test_dcp_19_the_ci_job_runs_the_two_runtimes_and_gates_ci_ok(self):
+        text = CI_YML.read_text(encoding="utf-8")
+        job = re.search(r"(?m)^  e2e-compose:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n)", text, re.S | re.M)
+        self.assertIsNotNone(job, "no job e2e-compose in ci.yml")
+        for want in ("needs: [changes, image]", "fail-fast: true", "runtime: [docker, podman]",
+                     "scripts/e2e-compose.sh | tee", "scripts/e2e-compose-vm.sh suite image.tar | tee"):
+            self.assertIn(want, job.group(1))
+        self.assertRegex(text, r"(?m)^  ci-ok:\n    if: always\(\)\n    needs: \[.*\be2e-compose\b")
+        self.assertIn('check e2e-compose "$E2E_COMPOSE" "$GATE_E2E_COMPOSE"', text)
+
+    def test_dcp_19_the_suite_and_the_example_cannot_reach_the_host(self):
+        # The suite also runs on the desktop of a developer (spec §12.52, Warning).
+        host = re.compile(
+            r"privileged:|--privileged|--device|devices:|(pid|network|network_mode|net|ipc|userns|userns_mode)[=: ]+\"?host\b"
+            r"|(-v|--volume|source:|src=|-)[ =]*\"?/(dev|run|sys|proc|var/run)\b|(docker|podman)\.sock:"
+        )
+        files = [ROOT / "scripts/e2e-compose.sh"]
+        for top in ("scripts/e2e/compose", "examples/docker-compose"):
+            files += [f for f in (ROOT / top).rglob("*") if f.is_file()]
+        self.assertGreaterEqual(len(files), 6)
+        for file in files:
+            for line in file.read_text(encoding="utf-8").splitlines():
+                self.assertIsNone(host.search(line), f"{file.name}: {line}")
+        for bad in ("    privileged: true", "docker run --pid host x", "    network_mode: host", "      - /dev/kvm:/dev/kvm",
+                    "docker run -v /sys:/sys x", "      - /var/run/docker.sock:/s", 'pid: "host"'):
+            self.assertIsNotNone(host.search(bad), bad)
 
     def test_fnd_10_codec_path_runs_only_the_codec_fuzz_job(self):
         r = run(["crates/mimic-core/src/proxy/http1/codec.rs"])
@@ -321,6 +425,25 @@ class Fnd10Classification(unittest.TestCase):
         self.assertFalse(run(["crates/mimic-core/src/gateway_extra.rs"])["gate_fuzz_discovery"])
         block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
         self.assertIn("gateway", block)
+
+    def test_dcp_04_workloads_file_path_runs_the_discovery_fuzz_job_only(self):
+        for path in ("crates/mimic-core/src/local.rs", "crates/mimic-core/src/local/spec_keys.txt"):
+            r = run([path])
+            self.assertTrue(r["gate_fuzz_discovery"], path)
+            self.assertFalse(r["gate_fuzz_http1"], path)
+            # The chart job compares spec_keys.txt with the CRD.
+            self.assertTrue(r["gate_chart"], path)
+        self.assertFalse(run(["crates/mimic-core/src/local_extra.rs"])["gate_fuzz_discovery"])
+        block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
+        self.assertRegex(block, r"target: \[.*\bworkloads\b.*\]")
+
+    def test_mtl_21_the_mesh_tls_crate_runs_the_discovery_fuzz_job_only(self):
+        for path in ("crates/mimic-mesh-tls/src/peer.rs", "crates/mimic-mesh-tls/Cargo.toml"):
+            r = run([path])
+            self.assertTrue(r["gate_fuzz_discovery"], path)
+            self.assertFalse(r["gate_fuzz_http1"], path)
+        block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
+        self.assertRegex(block, r"target: \[.*\bmesh_certificate\b.*\]")
 
     def test_adm_36_refusal_readers_run_the_held_request_fuzz_job(self):
         for path in (
@@ -387,6 +510,161 @@ class Fnd10Classification(unittest.TestCase):
             self.assertIn(gate, r)
             self.assertIsInstance(r[gate], bool)
         self.assertEqual({k for k in r if k.startswith("gate_")}, set(GATES))
+
+
+class DocInputs(unittest.TestCase):
+    def compare(self, path, edit, *other, event="pull_request", run_e2e=True):
+        before = (ROOT / path).read_text()
+        after = edit(before)
+        self.assertNotEqual(before, after)
+        with patch.object(plan, "read_doc", side_effect=[before, after]):
+            return plan.classify(event, [path, *other], base="a" * 40, run_e2e=run_e2e)
+
+    def test_fnd_10_templates_are_docs_but_workflows_and_unknown_github_paths_run_everything(self):
+        for path in (".github/ISSUE_TEMPLATE/field-report.yml", ".github/pull_request_template.md"):
+            self.assertTrue(on(run([path]), "docs"), path)
+        for path in (".github/workflows/release.yml", ".github/CODEOWNERS", ".github/ISSUE_TEMPLATE-extra/x.yml"):
+            self.assertTrue(run([path])["full"], path)
+
+    def test_fnd_10_wiki_prose_and_unrelated_examples_skip_builds_on_pr_and_push(self):
+        for path in ("docs/wiki/Docker-Compose.md", "docs/wiki/VM.md"):
+            for event in ("pull_request", "push"):
+                r = self.compare(path, lambda s: "Log example\n```bash\necho logs\n```\n" + s, event=event)
+                self.assertTrue(on(r, "docs"), (path, event, r))
+
+    def test_fnd_10_block_selectors_match_the_shell_suites(self):
+        # The Compose wrappers out() and page() pass their first argument to wiki().
+        compose = (ROOT / "scripts/e2e-compose.sh").read_text()
+        calls = re.findall(r"""\b(?:wiki|out|page) (['"])(.*?)\1""", compose)
+        keys = {key for _, key in calls if key != "$1"}
+        active = "compose ps -q $1)"
+        keys.remove(active)
+        for service in re.findall(r" active (\w+) \|\|", compose):
+            keys.add(active.replace("$1", service))
+        self.assertEqual(keys, set(plan.COMPOSE_BLOCKS))
+        guest = (ROOT / "scripts/vm/boot-guest.sh").read_text()
+        calls = re.findall(r"""\bwiki (['"])(.*?)\1""", guest)
+        self.assertEqual({key for _, key in calls}, set(plan.VM_BLOCKS))
+
+    def test_dcp_19_compose_blocks_and_podman_setup_are_inputs(self):
+        for old in ("front/users/1", "compose ps -q api)", "export DOCKER_HOST=", "docker compose down -v"):
+            r = self.compare("docs/wiki/Docker-Compose.md", lambda s: s.replace(old, "changed"))
+            self.assertTrue(on(r, "docs", "chart", "image", "e2e_compose"), old)
+        # A new first match changes the block that awk runs, even if the old block stays.
+        r = self.compare("docs/wiki/Docker-Compose.md", lambda s: "```bash\necho front/users/1\n```\n" + s)
+        self.assertTrue(r["gate_e2e_compose"])
+
+    def test_vm_20_vm_commands_and_grep_inputs_need_the_archive_only(self):
+        for old in ("--no-create-home", "iifname", "systemctl reset-failed", "MIMIC_REDIRECT_ACTION=remove"):
+            r = self.compare("docs/wiki/VM.md", lambda s: s.replace(old, "changed"))
+            self.assertTrue(on(r, "docs", "vm_archive", "vm_boot"), old)
+
+    def test_fnd_10_spec_keeps_chart_checks_and_runs_rust_for_the_tables_it_reads(self):
+        r = self.compare("docs/SPEC.md", lambda s: s + "More text\n")
+        self.assertTrue(on(r, "docs", "chart"))
+        for old in ("| Row | Sidecar |", "tsm-table:end", "queue-timeout", "mimic_limit", "mimic_webhook_admissions_total"):
+            r = self.compare("docs/SPEC.md", lambda s: s.replace(old, "changed"))
+            self.assertTrue(r["gate_test"] and r["gate_lint"], old)
+
+    def test_fnd_10_doc_optimization_preserves_mixed_changes_and_fallbacks(self):
+        for path in ("docs/SPEC.md", "docs/wiki/VM.md", "docs/wiki/Docker-Compose.md"):
+            r = self.compare(path, lambda s: s + "More text\n", "crates/mimic-init/src/main.rs")
+            self.assertTrue(all(r["gate_" + k] for k in ("test", "image", "vm_archive", "vm_boot", "e2e", "e2e_compose")))
+        with patch.object(plan, "read_doc", return_value=None):
+            for path in ("docs/SPEC.md", "docs/wiki/VM.md", "docs/wiki/Docker-Compose.md"):
+                self.assertEqual(plan.classify("push", [path], base="a" * 40), run([path], run_e2e=False))
+        self.assertTrue(plan.classify("schedule", ["docs/wiki/VM.md"])["full"])
+
+
+class OptInE2E(unittest.TestCase):
+    """Opt-in PR e2e policy: routine PRs skip cluster/VM/Compose e2e while keeping compile/test/security."""
+
+    def test_fnd_10_routine_rust_pr_skips_e2e_and_keeps_compile_test_security(self):
+        r = run(["crates/mimic-core/src/lib.rs"], run_e2e=False)
+        self.assertFalse(r["full"])
+        for kept in ("lint", "test", "codeql_rust", "security", "cooldown", "chart", "trivy_config"):
+            self.assertTrue(r[f"gate_{kept}"], f"expected gate_{kept} on routine Rust PR")
+        for skipped in ("image", "vm_archive", "vm_boot", "e2e", "e2e_load", "e2e_autoscaling", "e2e_compose"):
+            self.assertFalse(r[f"gate_{skipped}"], f"expected gate_{skipped} skipped without run-e2e")
+        # With run-e2e, image/vm_archive/e2e/e2e_load/e2e_compose turn back on.
+        r_e2e = run(["crates/mimic-core/src/lib.rs"], run_e2e=True)
+        for gate in ("image", "vm_archive", "e2e", "e2e_load", "e2e_compose"):
+            self.assertTrue(r_e2e[f"gate_{gate}"], f"expected gate_{gate} enabled with run-e2e")
+
+    def test_fnd_10_routine_helm_pr_skips_e2e_and_keeps_chart_trivy(self):
+        r = run(["deploy/helm/mimic/values.yaml"], run_e2e=False)
+        self.assertTrue(on(r, "docs", "chart", "trivy_config", "chart_images"))
+        r_e2e = run(["deploy/helm/mimic/values.yaml"], run_e2e=True)
+        for gate in ("image", "e2e", "e2e_load", "e2e_autoscaling"):
+            self.assertTrue(r_e2e[f"gate_{gate}"], f"expected gate_{gate} enabled with run-e2e")
+
+    def test_fnd_10_image_and_trivy_inputs_still_build_and_scan_without_run_e2e(self):
+        for path in ("Dockerfile", "images/valkey/Dockerfile", ".trivyignore.yaml"):
+            with self.subTest(path=path):
+                r = run([path], run_e2e=False)
+                self.assertTrue(r["gate_image"], f"{path} must still build and Trivy-scan")
+                self.assertFalse(r["gate_e2e"], f"{path} skips cluster e2e without run-e2e")
+                self.assertFalse(r["gate_e2e_compose"], f"{path} skips compose e2e without run-e2e")
+
+    def test_fnd_10_the_images_of_the_chart_are_scanned_when_a_pin_or_an_exception_changes(self):
+        for path in ("images/Dockerfile", "images/trivyignore.yaml", "deploy/helm/mimic/values.yaml"):
+            with self.subTest(path=path):
+                self.assertTrue(run([path], run_e2e=False)["gate_chart_images"])
+        for path in ("images/valkey/Dockerfile", "Dockerfile", "deploy/helm/mimic/templates/grafana.yaml", ".trivyignore.yaml"):
+            with self.subTest(path=path):
+                self.assertFalse(run([path], run_e2e=False)["gate_chart_images"])
+        self.assertTrue(plan.classify("schedule", [])["gate_chart_images"])
+
+    def test_fnd_10_chart_images_scans_each_image_of_another_project_in_the_values(self):
+        text = CI_YML.read_text(encoding="utf-8")
+        job = job_block(text, "chart-images")
+        stages = re.search(r"stage: \[(.*)\]", job).group(1).split(", ")
+        # The images of values.yaml, without those that this project publishes (the job `image` scans these).
+        values = (ROOT / "deploy/helm/mimic/values.yaml").read_text(encoding="utf-8")
+        used = {r for r in re.findall(r"repository: (\S+)", values) if not r.startswith("ghcr.io/thaliph/")}
+        pins = dict(re.findall(r"^FROM (\S+?):\S+ AS (\S+)$", (ROOT / "images/Dockerfile").read_text(encoding="utf-8"), re.M))
+        self.assertEqual(sorted(stages), sorted(pins[r] for r in used))
+        self.assertIn("trivyignores: images/trivyignore.yaml", job)
+        self.assertIn('exit-code: "1"', job)
+        self.assertRegex(job, r"(?m)^ +severity: HIGH,CRITICAL$")
+        self.assertRegex(job, r"(?m)^ +ignore-unfixed: true$")
+        ci_ok = job_block(text, "ci-ok")
+        self.assertIn('check chart-images "$CHART_IMAGES" "$GATE_CHART_IMAGES"', ci_ok)
+        self.assertRegex(ci_ok, r"needs:[^\]]*\bchart-images\b")
+
+    def test_fnd_10_each_exception_of_the_chart_images_has_a_reason_and_an_end_date(self):
+        text = (ROOT / "images/trivyignore.yaml").read_text(encoding="utf-8")
+        entries = re.split(r"^  - id: ", text, flags=re.M)[1:]
+        self.assertTrue(entries)
+        for entry in entries:
+            with self.subTest(id=entry.split("\n")[0]):
+                self.assertRegex(entry, r"(?m)^    expired_at: \d{4}-\d{2}-\d{2}$")
+                self.assertRegex(entry, r"(?m)^    statement: \S")
+                self.assertRegex(entry, r"(?m)^    purls:$")
+
+    def test_fnd_10_vm_archive_inputs_still_run_without_run_e2e(self):
+        for path in ("deploy/vm/mimic-sidecar.service", "scripts/build-external-archive.sh"):
+            with self.subTest(path=path):
+                r = run([path], run_e2e=False)
+                self.assertTrue(r["gate_vm_archive"], f"{path} must still run vm-archive")
+                self.assertFalse(r["gate_vm_boot"], f"{path} skips vm-boot without run-e2e")
+
+    def test_fnd_10_release_prep_push_and_scheduled_runs_enable_e2e(self):
+        rel = plan.classify("push", ["Cargo.toml", "CHANGELOG.md"], run_e2e=False)
+        for gate in ("image", "vm_archive", "e2e", "e2e_load", "e2e_compose"):
+            self.assertTrue(rel[f"gate_{gate}"], f"release-prep push must run gate_{gate}")
+        sched = plan.classify("schedule", ["crates/mimic-core/src/lib.rs"], run_e2e=False)
+        self.assertTrue(sched["full"] and sched["gate_e2e"])
+        manual = plan.classify("workflow_dispatch", ["crates/mimic-core/src/lib.rs"], run_e2e=False)
+        self.assertTrue(manual["full"] and manual["gate_e2e"])
+
+    def test_fnd_10_workflow_triggers_on_labeled_and_passes_run_e2e(self):
+        text = CI_YML.read_text()
+        self.assertIn("types: [opened, synchronize, reopened, labeled]", text)
+        changes = job_block(text, "changes")
+        self.assertIn("RUN_E2E:", changes)
+        self.assertIn("run-e2e", changes)
+        self.assertIn("--run-e2e", changes)
 
 
 class Adm70Gate(unittest.TestCase):
@@ -505,6 +783,13 @@ def job_block(text, name):
 
 
 class Fnd10Workflow(unittest.TestCase):
+    def test_fnd_10_workflow_compares_docs_with_the_base_of_the_diff(self):
+        changes = job_block(CI_YML.read_text(), "changes")
+        self.assertIn('BASE=$BEFORE', changes)
+        self.assertIn('--changed "$changed" --base "$BASE"', changes)
+        for gate in GATES:
+            self.assertIn(f"{gate}: ${{{{ steps.plan.outputs.{gate} }}}}", changes)
+
     def test_fnd_10_workflow_reads_only_known_gates(self):
         # Every gate that ci.yml reads exists in the classifier, and every gate is read.
         text = CI_YML.read_text(encoding="utf-8")

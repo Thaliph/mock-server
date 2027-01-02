@@ -18,6 +18,7 @@ use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use mimic_core::discovery::egress::{EgressSet, composite_hex, etag, matches_etag, normalize_etag};
+use mimic_core::discovery::paths::MAX_PATHS;
 use mimic_core::mock::{Relayed, missing_asset_etag};
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{Semaphore, watch};
@@ -37,8 +38,8 @@ const MAX_BUILDS: usize = 2;
 const MISSING_ASSET: &str = "missing-asset";
 const UNREADABLE_ASSET: &str = "unreadable-asset";
 const UNREADABLE_OUTBOUND: &str = "unreadable-outbound";
-const UNREADABLE: Refusal = refusal(StatusCode::INTERNAL_SERVER_ERROR, "error");
-const EGRESS_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "egress_limit");
+const UNREADABLE: Refusal = refusal(StatusCode::INTERNAL_SERVER_ERROR, Refused::Error);
+const EGRESS_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, Refused::EgressLimit);
 
 /// The warnings and errors already written: one per namespace, deployment and reason for the
 /// life of the process. The errors of a pinned asset and of an unreadable `:outbound` end their
@@ -527,19 +528,44 @@ const MODE: HeaderName = HeaderName::from_static("mimic-mode");
 const LATENCY_FACTOR: HeaderName = HeaderName::from_static("mimic-latency-factor");
 const MOCK_TCP: HeaderName = HeaderName::from_static("mimic-mock-tcp");
 const MOCK_MATCH: HeaderName = HeaderName::from_static("mimic-mock-match");
+const MOCK_MATCH_HEADERS: HeaderName = HeaderName::from_static("mimic-mock-match-headers");
+const DISCOVERY_UNTIL: HeaderName = HeaderName::from_static("mimic-discovery-until");
 const RELAYED: HeaderName = HeaderName::from_static("mimic-relayed");
+const PATHS: &str = "mimic-discovery-paths";
+/// The workload lists of an external sidecar and the most entries of each (spec §7.7, #887), in the
+/// order of [`crate::workloads::WorkloadCache::lists`].
+const LISTS: [(&str, usize); 4] = [
+    ("mimic-mock-passthrough", 256),
+    ("mimic-tls-exclude", 256),
+    ("mimic-discovery-redact", 64),
+    (PATHS, MAX_PATHS),
+];
 
-/// Adds the deployment's effective mode and match policy (spec §7.7, #607): outside the `ETag`
-/// and the projection. In mock, also the latency factor and the TCP policy (#608).
-fn with_mode(mut response: Response, mode: &Effective) -> Response {
+/// Adds the deployment's effective mode, match policy (spec §7.7, #607), and discovery deadline
+/// (#985): outside the `ETag` and the projection. In mock, also the latency factor and the TCP
+/// policy (#608).
+fn with_mode(mut response: Response, mode: &Effective, discovery_until: Option<u64>) -> Response {
     let headers = response.headers_mut();
     headers.insert(MODE, HeaderValue::from_static(mode.mode().as_str()));
     headers.insert(MOCK_MATCH, HeaderValue::from_static(mode.matching.as_str()));
+    let until = mimic_core::discovery::policy::format_discovery_until_header(discovery_until);
+    if let Ok(value) = HeaderValue::from_str(&until) {
+        headers.insert(DISCOVERY_UNTIL, value);
+    }
     if mode.mock {
         if let Ok(factor) = HeaderValue::from_str(&mode.factor_text()) {
             headers.insert(LATENCY_FACTOR, factor);
         }
         headers.insert(MOCK_TCP, HeaderValue::from_static(mode.tcp.as_str()));
+    }
+    response
+}
+
+/// Adds `Mimic-Mock-Match-Headers` (spec §7.7, #989): outside the `ETag` and the projection.
+fn with_match_headers(mut response: Response, match_headers: &[String]) -> Response {
+    let encoded = mimic_core::mock::format_match_headers_header(match_headers);
+    if let Ok(value) = HeaderValue::from_str(&encoded) {
+        response.headers_mut().insert(MOCK_MATCH_HEADERS, value);
     }
     response
 }
@@ -815,13 +841,21 @@ impl SidecarApi {
         peer: Option<std::net::IpAddr>,
     ) -> Response {
         let mut caller = Caller::default();
+        let mut authorized = false;
         let outcome = self
-            .authorize_and_answer(deployment, headers, query, peer, &mut caller)
+            .authorize_and_answer(
+                deployment,
+                headers,
+                query,
+                peer,
+                &mut caller,
+                &mut authorized,
+            )
             .await;
         let result = match &outcome {
             Ok(Answered::Set(_) | Answered::Missing { .. }) => "ok",
             Ok(Answered::NotModified(_)) => "not_modified",
-            Err(refusal) => refusal.result,
+            Err(refusal) => refusal.result.label(),
         };
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(ENDPOINT, &caller, result, reason);
@@ -867,30 +901,112 @@ impl SidecarApi {
             Err(refusal) => refusal.into_response(),
         };
         match mode {
-            Some(mode) => with_mode(response, &mode),
+            Some((mode, discovery_until)) => {
+                let match_headers = self
+                    .workloads
+                    .match_headers(&caller.namespace, &caller.deployment);
+                self.with_lists(
+                    with_match_headers(with_mode(response, &mode, discovery_until), &match_headers),
+                    &caller,
+                )
+            }
+            // The mode does not need Valkey: without it, a sidecar that never got a `200` would
+            // stay in `discovery` and make real calls (#900). It is read now, not before the
+            // store: a pull can wait for Valkey while the user sets `mock`. A cache that is not
+            // synced has no workload yet: its `none` would stop the mock of a running sidecar.
+            None if authorized && self.workloads.is_synced() => {
+                let (mode, discovery_until) = self
+                    .workloads
+                    .effective_with_deadline(&caller.namespace, &caller.deployment);
+                let match_headers = self
+                    .workloads
+                    .match_headers(&caller.namespace, &caller.deployment);
+                with_match_headers(with_mode(response, &mode, discovery_until), &match_headers)
+            }
             None => response,
         }
+    }
+
+    /// Adds the workload lists for an external sidecar, which has no webhook (spec §7.7, #887). A
+    /// list with too many entries is refused, not cut: the sidecar keeps the one that it holds.
+    fn with_lists(&self, mut response: Response, caller: &Caller) -> Response {
+        if !self.listener.is_external() {
+            return response;
+        }
+        let (namespace, deployment) = (caller.namespace.as_str(), caller.deployment.as_str());
+        let lists = self.workloads.lists(namespace, deployment);
+        for ((header, max), mut list) in LISTS.into_iter().zip(lists) {
+            // The store applies the first entries only: the sidecar gets the same ones.
+            let entries = list.len();
+            if header == PATHS && entries > max {
+                list.truncate(max);
+                if self.egress_logged.first(namespace, deployment, header) {
+                    tracing::warn!(
+                        namespace,
+                        deployment,
+                        entries,
+                        kept = max,
+                        "discovery paths truncated"
+                    );
+                }
+                if let Ok(value) = HeaderValue::from_str(&list.join(",")) {
+                    response.headers_mut().insert(header, value);
+                }
+                continue;
+            }
+            if list.len() <= max
+                && let Ok(value) = HeaderValue::from_str(&list.join(","))
+            {
+                self.egress_logged
+                    .answered(namespace, deployment, &[header]);
+                response.headers_mut().insert(header, value);
+            } else if self.egress_logged.first(namespace, deployment, header) {
+                tracing::warn!(
+                    namespace,
+                    deployment,
+                    header,
+                    entries = list.len(),
+                    max,
+                    "workload list refused"
+                );
+            }
+        }
+        response
     }
 
     /// The mode a `200` or `304` carries, read when the answer is written, and noted in
     /// `:pulls`, with the checked `Mimic-Relayed` of the pull in `:relayed` and the normalised
     /// `ETag` in `:sets` (when mode is `discovery` or `mock`; cleared when `none`).
-    fn pulled(&self, caller: &Caller, headers: &HeaderMap, etag: Option<String>) -> Effective {
-        let mode = self
+    fn pulled(
+        &self,
+        caller: &Caller,
+        headers: &HeaderMap,
+        etag: Option<String>,
+    ) -> (Effective, Option<u64>) {
+        let (mode, discovery_until) = self
             .workloads
-            .effective(&caller.namespace, &caller.deployment);
+            .effective_with_deadline(&caller.namespace, &caller.deployment);
         let sets_etag = (mode.mode() != mimic_core::Mode::None)
             .then_some(etag)
+            .flatten();
+        let field = if self.listener.is_external() {
+            format!("{}{}", mimic_core::mock::VM_PULL_PREFIX, caller.pod)
+        } else {
+            caller.pod.clone()
+        };
+        let pod_uid = (!self.listener.is_external())
+            .then(|| caller.pod_uid.clone())
             .flatten();
         self.store.record_pull(
             &caller.namespace,
             &caller.deployment,
-            &caller.pod,
+            &field,
             mode.mode().as_str(),
             self.relayed(caller, headers),
             sets_etag,
+            pod_uid,
         );
-        mode
+        (mode, discovery_until)
     }
 
     /// The `Mimic-Relayed` of a pull in canonical form, when it is exactly one value that passes
@@ -917,6 +1033,8 @@ impl SidecarApi {
         checked.map(|checked| checked.canonical())
     }
 
+    /// Sets `authorized` once the caller passed the checks: the refusals after them carry the mode
+    /// (#900).
     async fn authorize_and_answer(
         &self,
         deployment: &str,
@@ -924,20 +1042,20 @@ impl SidecarApi {
         query: Option<&str>,
         peer: Option<std::net::IpAddr>,
         caller: &mut Caller,
+        authorized: &mut bool,
     ) -> Result<Answered, Refusal> {
         self.admit(peer)?;
         let identity = self.authenticate(headers, peer, caller).await?;
         if !valid_name(deployment) {
             return Err(invalid("deployment"));
         }
-        caller.deployment = deployment.to_string();
-        let pod = identity.pod.as_deref().ok_or(FORBIDDEN)?;
-        if !pod_of_deployment(pod, deployment) {
-            return Err(FORBIDDEN);
-        }
+        self.name_workload(caller, deployment);
+        let pod = self.authorize_caller(headers, &identity, caller)?;
+        self.authorize_workload(&identity, &pod, deployment)?;
         let Some(format) = wanted_format(query) else {
             return Err(invalid("format"));
         };
+        *authorized = true;
 
         let namespace = identity.namespace.as_str();
         let effective = self.workloads.effective(namespace, deployment);
@@ -1173,7 +1291,7 @@ mod tests {
                     accepts_import: false,
                 };
                 for status in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
-                    let response = with_mode(status.into_response(), &effective);
+                    let response = with_mode(status.into_response(), &effective, None);
                     assert_eq!(
                         response
                             .headers()

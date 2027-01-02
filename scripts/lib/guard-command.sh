@@ -16,6 +16,10 @@ block() {
   exit 2
 }
 
+# Containers that reach the host, and host session commands: these need quote-aware parsing.
+command -v python3 >/dev/null || block "python3 is missing"
+reason=$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/guard-containers.py" <<<"$cmd" 2>&1) || block "${reason:-guard-containers.py failed}"
+
 exported_cluster=""
 
 # Split command on &&, ||, ;, | into segments and track `export CLUSTER=<val>` sequentially.

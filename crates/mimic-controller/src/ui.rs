@@ -2,26 +2,29 @@
 //! and its OpenAPI documents, on loopback peers only. Reads go through the `store` module.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, MatchedPath, Path, RawQuery, Request, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures::{StreamExt, TryStreamExt};
 use mimic_core::asset::{AssetFile, Source};
 use mimic_core::discovery::egress::{EgressSet, FORMAT};
 use mimic_core::discovery::openapi;
-use mimic_core::discovery::redact::Redactor;
-use mimic_core::discovery::report::{Direction, Report};
+use mimic_core::discovery::report::Report;
+use mimic_core::gateway::diagnose::{TrafficSummary, diagnose_routes};
+use mimic_core::load::isolation::{MAX_ALLOWED_PASSTHROUGH, MAX_PASSTHROUGH_ENTRY_BYTES};
 use mimic_core::load::summary::Summary as LoadSummary;
-use mimic_core::mock::valid_asset_digest;
-use mimic_core::ui::map::{Call as MapCall, Limits as MapLimits, Source as MapSource};
+use mimic_core::mock::otlp::{OtlpCheckInput, OtlpProtocol, OtlpTarget, check_otlp_passthrough};
+use mimic_core::mock::{Merged, MockSettings, effective, merge_missing, valid_asset_digest};
+use mimic_core::ui::authz::Principal;
+use mimic_core::ui::map::{Limits as MapLimits, Source as MapSource};
 use mimic_runtime::config::{ConfigError, Env};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -38,6 +41,7 @@ use crate::store::{Half, PinError, PinOutcome, ReadError, Store, Summary, keys, 
 
 pub(crate) mod asset_import;
 mod assets;
+pub(crate) mod mutations;
 pub(crate) mod yaml;
 
 /// `MIMIC_ENVIRONMENT` (spec §10.2): a DNS-1123 label, or absent. The error repeats no value.
@@ -49,6 +53,31 @@ pub fn environment(env: &Env) -> Result<Option<String>, ConfigError> {
             var: "MIMIC_ENVIRONMENT".to_string(),
             reason: "expected 1 to 63 characters of a-z, 0-9 and -, starting and ending with a letter or digit".to_string(),
         }),
+    }
+}
+
+/// `MIMIC_UI_PEERS`: whom the UI listener answers. Without this extension, [`Peers::Loopback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peers {
+    Loopback,
+    /// Local mode only (spec §7.12, #585): each container that reaches the controller.
+    Any,
+}
+
+impl Peers {
+    /// `local`: whether the controller is in local mode.
+    pub fn from_env(env: &Env, local: bool) -> Result<Peers, ConfigError> {
+        let var = "MIMIC_UI_PEERS";
+        match env.optional(var) {
+            None | Some("loopback") => Ok(Peers::Loopback),
+            Some("any") if local => Ok(Peers::Any),
+            Some("any") => Err(ConfigError::invalid(
+                var,
+                "any",
+                "needs MIMIC_PLATFORM=local",
+            )),
+            Some(other) => Err(ConfigError::invalid(var, other, "expected loopback or any")),
+        }
     }
 }
 
@@ -85,6 +114,8 @@ pub struct UiMetrics {
     skipped: Family<Labels, Counter>,
     /// `mimic_asset_transfers_total{direction,result}` (spec §9, #709).
     transfers: Family<Labels, Counter>,
+    /// `mimic_ui_audit_events_total{role,outcome}` (spec §9, #1003).
+    audit: Family<Labels, Counter>,
 }
 
 impl Default for UiMetrics {
@@ -94,6 +125,7 @@ impl Default for UiMetrics {
             renders: Family::new_with_constructor(render_histogram),
             skipped: Family::default(),
             transfers: Family::default(),
+            audit: Family::default(),
         }
     }
 }
@@ -121,6 +153,11 @@ impl UiMetrics {
             "asset_transfers",
             "Answers of the export and import routes of mock asset files",
             metrics.transfers.clone(),
+        );
+        registry.register(
+            "ui_audit_events",
+            "Authorization denials and mutation API audit events",
+            metrics.audit.clone(),
         );
         metrics
     }
@@ -293,6 +330,7 @@ fn build_with_limits(
         .route("/v1/resources", get(overview))
         .route("/v1/features", get(features))
         .route("/v1/map", get(map))
+        .route("/v1/gateway/routes", get(gateway_routes))
         .route(
             "/v1/workloads/{namespace}/{deployment}/resources",
             get(held_resources),
@@ -302,6 +340,14 @@ fn build_with_limits(
         .route(
             "/v1/workloads/{namespace}/{deployment}/endpoints",
             get(endpoints),
+        )
+        .route(
+            "/v1/workloads/{namespace}/{deployment}/missing",
+            get(missing),
+        )
+        .route(
+            "/v1/workloads/{namespace}/{deployment}/match-breakdown",
+            get(match_breakdown),
         )
         .route(
             "/v1/workloads/{namespace}/{deployment}/openapi",
@@ -327,6 +373,15 @@ fn build_with_limits(
             ASSET_FILE,
             get(export_asset).put(asset_import::import_asset),
         )
+        .route(
+            "/v1/workloads/{namespace}/{deployment}/otlp-preflight",
+            get(otlp_preflight),
+        )
+        .route(mutations::DELEGATION_ROUTE, post(mutations::delegate))
+        .layer(middleware::from_fn_with_state(
+            ui.clone(),
+            mutations::authz_gate,
+        ))
         .layer(middleware::from_fn(loopback_only))
         .layer(middleware::from_fn_with_state(ui.clone(), count))
         .layer(middleware::from_fn(security_headers))
@@ -389,7 +444,7 @@ async fn count(State(ui): State<Ui>, request: Request, next: Next) -> Response {
     response
 }
 
-/// `403` for a peer that is not a loopback address, whatever the bind address, and for a `Host`
+/// `403` for a peer that is not a loopback address (unless [`Peers::Any`]), whatever the bind address, and for a `Host`
 /// that is not a loopback name (DNS rebinding through an open port-forward). `HEAD` is served
 /// by the `GET` routes; a `405` says `Allow: GET, HEAD` (spec §7.5).
 async fn loopback_only(
@@ -406,12 +461,14 @@ async fn loopback_only(
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string());
     let is_file = route.as_deref() == Some(ASSET_FILE);
-    if peer.ip().to_canonical().is_loopback() && host.is_some_and(loopback_host) {
+    let any_peer = request.extensions().get() == Some(&Peers::Any);
+    if (any_peer || peer.ip().to_canonical().is_loopback()) && host.is_some_and(loopback_host) {
         let mut response = next.run(request).await;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             let allow = match route.as_deref() {
                 Some("/v1/workloads/{namespace}/{deployment}/assets") => "GET, HEAD, POST",
                 Some(ASSET_FILE) => "GET, HEAD, PUT",
+                Some(mutations::DELEGATION_ROUTE) => "POST",
                 _ => "GET, HEAD",
             };
             response
@@ -508,7 +565,10 @@ fn object(summary: &Summary) -> Map<String, Value> {
     map
 }
 
-async fn list(State(Ui { store, metrics, .. }): State<Ui>) -> Result<Json, ReadError> {
+async fn list(
+    State(Ui { store, metrics, .. }): State<Ui>,
+    principal: Option<axum::Extension<Principal>>,
+) -> Result<Json, ReadError> {
     let (summaries, skipped) = store.list().await?;
     metrics
         .skipped
@@ -516,6 +576,11 @@ async fn list(State(Ui { store, metrics, .. }): State<Ui>) -> Result<Json, ReadE
         .inc_by(skipped);
     let workloads: Vec<Value> = summaries
         .iter()
+        .filter(|summary| {
+            principal
+                .as_ref()
+                .is_none_or(|p| p.0.can_read(&summary.namespace))
+        })
         .map(|summary| Value::Object(object(summary)))
         .collect();
     Ok(Json(json!({ "workloads": workloads })))
@@ -523,15 +588,29 @@ async fn list(State(Ui { store, metrics, .. }): State<Ui>) -> Result<Json, ReadE
 
 /// Every deployment the watched mimic resources name, with its mode (spec §7.5): from the
 /// cache, never from Valkey.
-async fn overview(State(Ui { resources, .. }): State<Ui>) -> Json {
+async fn overview(
+    State(Ui { resources, .. }): State<Ui>,
+    principal: Option<axum::Extension<Principal>>,
+) -> Json {
     let workloads: Vec<Value> = resources
         .overview()
         .into_iter()
+        .filter(|o| {
+            principal
+                .as_ref()
+                .is_none_or(|p| p.0.can_read(&o.namespace))
+        })
         .map(|o| {
             let resources: Vec<Value> = o
                 .resources
                 .into_iter()
-                .map(|(kind, name)| json!({ "kind": kind, "name": name }))
+                .map(|(kind, name, status)| {
+                    let mut entry = json!({ "kind": kind, "name": name });
+                    if let Some(status) = status {
+                        entry["status"] = status;
+                    }
+                    entry
+                })
                 .collect();
             json!({
                 "namespace": o.namespace,
@@ -613,6 +692,7 @@ where
         .await
         .map_err(|_| failed())?;
     let hook = ui.hook.clone();
+    let paths = ui.store.paths(namespace, deployment);
     let started = Instant::now();
     let rendered = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -620,7 +700,8 @@ where
             hook();
         }
         let version = stored.version;
-        let report = stored.parse().ok_or(Failure::Report)?;
+        let mut report = stored.parse().ok_or(Failure::Report)?;
+        report.set_paths(paths);
         let value = build(&report, version).ok_or(Failure::Absent)?;
         serde_json::to_vec(&value).map_err(|_| Failure::Render)
     })
@@ -655,15 +736,39 @@ async fn endpoints(
     matched: MatchedPath,
     Path((namespace, deployment)): Path<(String, String)>,
 ) -> Result<Response, ReadError> {
+    let max_literals = ui.store.limits().max_literals;
     render(
         &ui,
         matched.as_str(),
         &namespace,
         &deployment,
         Half::Both,
-        |report, _| Some(openapi::endpoint_list(report)),
+        move |report, _| Some(openapi::endpoint_list(report, max_literals)),
     )
     .await
+}
+
+/// The calls of the pods in `mock` that the recording does not have (spec §7.5, #1027).
+async fn missing(
+    State(Ui { store, .. }): State<Ui>,
+    Path((namespace, deployment)): Path<(String, String)>,
+) -> Result<Json, ReadError> {
+    let (calls, truncated) = merge_missing(store.missing(&namespace, &deployment).await?);
+    let calls: Vec<Value> = calls
+        .into_iter()
+        .map(|Merged { call, pods }| {
+            json!({
+                "authority": call.authority,
+                "count": call.count,
+                "last_seen": rfc3339(call.last_seen.saturating_mul(1000)),
+                "method": call.method,
+                "pods": pods,
+                "reason": call.reason,
+                "template": call.template,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "calls": calls, "truncated": truncated })))
 }
 
 async fn openapi_index(
@@ -738,6 +843,7 @@ fn run_object(
     });
     let Value::Object(map) = json!({
         "uid": uid,
+        "run": mimic_core::load::job::run_id(uid),
         "name": name,
         "phase": phase,
         "reason": fields.get("reason").cloned().unwrap_or_default(),
@@ -793,39 +899,114 @@ async fn loadtest(
     Ok(Json(Value::Object(map)))
 }
 
-/// What the Map tab reads of one deployment: the exchanges and 5xx it sent to each authority.
-fn calls_of(report: &Report) -> Vec<MapCall> {
-    let mut sums: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    for endpoint in report.endpoints() {
-        let (Direction::Outbound, Some(authority)) = (endpoint.direction, endpoint.authority)
-        else {
-            continue;
-        };
-        let sum = sums.entry(authority).or_default();
-        for (status, count) in endpoint.stats.statuses.iter() {
-            sum.0 = sum.0.saturating_add(*count);
-            if *status >= 500 {
-                sum.1 = sum.1.saturating_add(*count);
-            }
+/// Supported time windows for `GET /v1/map` (#973).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapWindow {
+    Cumulative,
+    FiveMinutes,
+    FifteenMinutes,
+    OneHour,
+    TwentyFourHours,
+}
+
+impl MapWindow {
+    fn parse(raw: &str) -> Option<MapWindow> {
+        match raw {
+            "cumulative" => Some(MapWindow::Cumulative),
+            "5m" => Some(MapWindow::FiveMinutes),
+            "15m" => Some(MapWindow::FifteenMinutes),
+            "1h" => Some(MapWindow::OneHour),
+            "24h" => Some(MapWindow::TwentyFourHours),
+            _ => None,
         }
     }
-    sums.into_iter()
-        .map(|(authority, (exchanges, errors))| MapCall {
-            authority: authority.to_string(),
-            exchanges,
-            errors,
-        })
-        .collect()
+
+    fn as_str(self) -> &'static str {
+        match self {
+            MapWindow::Cumulative => "cumulative",
+            MapWindow::FiveMinutes => "5m",
+            MapWindow::FifteenMinutes => "15m",
+            MapWindow::OneHour => "1h",
+            MapWindow::TwentyFourHours => "24h",
+        }
+    }
+
+    fn data_source(self) -> &'static str {
+        match self {
+            MapWindow::Cumulative => "valkey_reports",
+            _ => "valkey_windowed_buckets",
+        }
+    }
+
+    fn duration_ms(self) -> Option<u64> {
+        match self {
+            MapWindow::Cumulative => None,
+            MapWindow::FiveMinutes => Some(5 * 60 * 1000),
+            MapWindow::FifteenMinutes => Some(15 * 60 * 1000),
+            MapWindow::OneHour => Some(60 * 60 * 1000),
+            MapWindow::TwentyFourHours => Some(24 * 60 * 60 * 1000),
+        }
+    }
+}
+
+struct MapQuery {
+    svg: bool,
+    namespace: Option<String>,
+    window: MapWindow,
+}
+
+/// Strictly parses `GET /v1/map` query params (`format=svg`, `namespace=<dns-1123>`,
+/// `window=cumulative|5m|15m|1h|24h`), rejecting unknown, empty, duplicate, or invalid values.
+fn parse_map_query(raw: Option<&str>) -> Option<MapQuery> {
+    let mut svg = false;
+    let mut seen_format = false;
+    let mut namespace = None;
+    let mut window = None;
+    let Some(raw) = raw else {
+        return Some(MapQuery {
+            svg: false,
+            namespace: None,
+            window: MapWindow::Cumulative,
+        });
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    for pair in raw.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if value.is_empty() {
+            return None;
+        }
+        match key {
+            "format" if !seen_format && value == "svg" => {
+                seen_format = true;
+                svg = true;
+            }
+            "namespace" if namespace.is_none() && crate::store::valid_name(value) => {
+                namespace = Some(value.to_string());
+            }
+            "window" if window.is_none() => {
+                window = Some(MapWindow::parse(value)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(MapQuery {
+        svg,
+        namespace,
+        window: window.unwrap_or(MapWindow::Cumulative),
+    })
 }
 
 /// One deployment with its calls: its `:outbound` half read and parsed under the render limit.
-/// A deployment without that half, or whose stored data does not read, is a node with no call.
+/// A missing outbound half is marked `Empty`; an unreadable report is marked `Unreadable`.
 async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> {
     let (namespace, deployment) = (&summary.namespace, &summary.deployment);
     let mut source = MapSource {
         namespace: namespace.clone(),
         deployment: deployment.clone(),
         calls: Vec::new(),
+        status: mimic_core::ui::map::ReportStatus::Empty,
     };
     let stored = match ui
         .store
@@ -834,6 +1015,16 @@ async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> 
     {
         Ok(stored) => stored,
         Err(ReadError::Unavailable) => return Err(ReadError::Unavailable),
+        Err(ReadError::NotFound) => {
+            tracing::warn!(
+                namespace = namespace.as_str(),
+                deployment = deployment.as_str(),
+                error = ?ReadError::NotFound,
+                "stored outbound calls not read"
+            );
+            source.status = mimic_core::ui::map::ReportStatus::Empty;
+            return Ok(source);
+        }
         Err(e) => {
             tracing::warn!(
                 namespace = namespace.as_str(),
@@ -841,6 +1032,7 @@ async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> 
                 error = ?e,
                 "stored outbound calls not read"
             );
+            source.status = mimic_core::ui::map::ReportStatus::Unreadable;
             return Ok(source);
         }
     };
@@ -852,19 +1044,54 @@ async fn map_source(ui: &Ui, summary: &Summary) -> Result<MapSource, ReadError> 
         .map_err(|_| ReadError::Unreadable)?;
     let parsed = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        stored.parse().map(|report| calls_of(&report))
+        stored
+            .parse()
+            .map(|report| crate::store::map_calls_of(&report))
     })
     .await;
     match parsed {
-        Ok(Some(calls)) => source.calls = calls,
-        Ok(None) => tracing::error!(
-            namespace = namespace.as_str(),
-            deployment = deployment.as_str(),
-            "stored report unreadable"
-        ),
+        Ok(Some(calls)) => {
+            source.status = if calls.is_empty() {
+                mimic_core::ui::map::ReportStatus::Empty
+            } else {
+                mimic_core::ui::map::ReportStatus::Ok
+            };
+            source.calls = calls;
+        }
+        Ok(None) => {
+            tracing::error!(
+                namespace = namespace.as_str(),
+                deployment = deployment.as_str(),
+                "stored report unreadable"
+            );
+            source.status = mimic_core::ui::map::ReportStatus::Unreadable;
+        }
         Err(_) => return Err(ReadError::Unreadable),
     }
     Ok(source)
+}
+
+async fn map_source_window(
+    ui: &Ui,
+    summary: &Summary,
+    since_ms: u64,
+    now_ms: u64,
+) -> Result<MapSource, ReadError> {
+    let calls = ui
+        .store
+        .read_map_window(&summary.namespace, &summary.deployment, since_ms, now_ms)
+        .await?;
+    let status = if calls.is_empty() {
+        mimic_core::ui::map::ReportStatus::Empty
+    } else {
+        mimic_core::ui::map::ReportStatus::Ok
+    };
+    Ok(MapSource {
+        namespace: summary.namespace.clone(),
+        deployment: summary.deployment.clone(),
+        calls,
+        status,
+    })
 }
 
 /// How many reports the Map tab reads at once.
@@ -887,47 +1114,141 @@ async fn read_sources(
         .await
 }
 
-/// The Map tab (spec §7.5): the graph of the stored outbound counters and the hub's snapshot,
-/// as JSON or, with `?format=svg`, as SVG. No call to the API server.
+async fn read_sources_window(
+    ui: &Ui,
+    summaries: Vec<Summary>,
+    cap: usize,
+    since_ms: u64,
+    now_ms: u64,
+) -> Result<Vec<MapSource>, ReadError> {
+    futures::stream::iter(summaries.into_iter().take(cap))
+        .map(|summary| {
+            let ui = ui.clone();
+            async move { map_source_window(&ui, &summary, since_ms, now_ms).await }
+        })
+        .buffered(MAP_READS)
+        .try_collect()
+        .await
+}
+
+/// The Map tab (spec §7.5): the graph of the stored outbound counters (or bounded 1-minute
+/// buckets when `?window=` is set) and the hub's snapshot, as JSON or, with `?format=svg`, as SVG.
 async fn map(
     State(ui): State<Ui>,
     matched: MatchedPath,
     RawQuery(query): RawQuery,
+    principal: Option<axum::Extension<Principal>>,
 ) -> Result<Response, ReadError> {
-    let svg = match query.as_deref() {
-        None => false,
-        Some("format=svg") => true,
-        Some(_) => return Err(ReadError::Name),
-    };
+    let parsed_query = parse_map_query(query.as_deref()).ok_or(ReadError::Name)?;
+    let principal = principal.map(|axum::Extension(p)| p);
+    if let (Some(p), Some(ns)) = (principal.as_ref(), parsed_query.namespace.as_deref())
+        && !p.can_read(ns)
+    {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden_namespace" })),
+        )
+            .into_response());
+    }
     let started = Instant::now();
-    let (summaries, skipped) = ui.store.list().await?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let (mut summaries, skipped) = ui.store.list().await?;
+    if let Some(ref p) = principal {
+        summaries.retain(|s| p.can_read(&s.namespace));
+    }
+    if let Some(ref ns) = parsed_query.namespace {
+        summaries.retain(|s| s.namespace == *ns);
+    }
+    let latest_push_ms = summaries.iter().map(|s| s.last_push_ms).max();
     ui.metrics
         .skipped
         .get_or_create(&labels(&[("reason", "meta-unreadable")]))
         .inc_by(skipped);
     let limits = ui.map_limits;
     let unread = summaries.len().saturating_sub(limits.max_deployments);
-    let sources = read_sources(&ui, summaries, limits.max_deployments).await?;
+    let sources = match parsed_query.window.duration_ms() {
+        None => read_sources(&ui, summaries, limits.max_deployments).await?,
+        Some(dur) => {
+            let since_ms = now_ms.saturating_sub(dur);
+            read_sources_window(&ui, summaries, limits.max_deployments, since_ms, now_ms).await?
+        }
+    };
     // The view of the hub counts only once every list is complete (spec §7.5, *Not declared*).
     let published = ui
         .mesh
         .as_ref()
         .map(|hub| hub.published())
         .filter(|p| p.synced);
+    let mesh_synced = published.is_some();
     let permit = ui
         .renders
         .clone()
         .acquire_owned()
         .await
         .map_err(|_| ReadError::Unreadable)?;
+    let unreadable_meta = usize::try_from(skipped).unwrap_or(usize::MAX);
+    let svg = parsed_query.svg;
+    let ns_filter = parsed_query.namespace.clone();
+    let age_seconds = latest_push_ms.map(|last| now_ms.saturating_sub(last) / 1000);
+    let window_str = parsed_query.window.as_str().to_string();
+    let retention = mimic_core::ui::map::compute_retention(
+        &window_str,
+        age_seconds,
+        Some(ui.store.retention_seconds()),
+    );
+    let meta = mimic_core::ui::map::MapMeta {
+        window: window_str,
+        data_source: parsed_query.window.data_source().to_string(),
+        namespace: parsed_query.namespace,
+        generated_at: Some(rfc3339(now_ms)),
+        latest_push_at: latest_push_ms.map(rfc3339),
+        age_seconds,
+        mesh_synced,
+        retention,
+    };
     let body = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let map = mimic_core::ui::map::build_with_unread(
+        let mut map = mimic_core::ui::map::build_with_diagnostics(
             &sources,
             published.as_deref().map(|p| &p.snapshot),
             &limits,
             unread,
+            unreadable_meta,
         );
+        if let Some(ref ns) = ns_filter {
+            map.filter_namespace(ns);
+        }
+        if let Some(ref p) = principal {
+            let allowed_in_ns: BTreeSet<String> = map
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.kind != mimic_core::ui::map::Kind::External && p.can_read(&n.namespace)
+                })
+                .map(|n| n.id.clone())
+                .collect();
+            map.edges.retain(|e| {
+                allowed_in_ns.contains(&e.from)
+                    && (allowed_in_ns.contains(&e.to) || e.to.starts_with("ext:"))
+            });
+            let referenced_ext: BTreeSet<&str> = map
+                .edges
+                .iter()
+                .filter(|e| e.to.starts_with("ext:"))
+                .map(|e| e.to.as_str())
+                .collect();
+            map.nodes.retain(|n| {
+                if n.kind == mimic_core::ui::map::Kind::External {
+                    referenced_ext.contains(n.id.as_str())
+                } else {
+                    allowed_in_ns.contains(&n.id)
+                }
+            });
+            map.relayout();
+        }
+        map.meta = meta;
         if svg { map.to_svg() } else { map.to_json() }
     })
     .await
@@ -1057,7 +1378,7 @@ async fn export(
         Ok(None) => return refused(StatusCode::NOT_FOUND, "not_found"),
         Err(e) => return read_failed(e),
     };
-    let redact_names = ui.store.rules(namespace, deployment).1;
+    let redactor = ui.store.redactor_rules(namespace, deployment).1;
     let hook = ui.hook.clone();
     let expected = digest.to_string();
     let source = Source {
@@ -1080,7 +1401,6 @@ async fn export(
         else {
             return Checked::Unreadable;
         };
-        let redactor = Redactor::new(redact_names.iter().map(String::as_str));
         match set.redaction_change(&redactor) {
             Some(change) => Checked::Changed(change.class()),
             None => Checked::Ready(AssetFile::to_json(&stored, &source), stored.len()),
@@ -1225,7 +1545,7 @@ async fn pin_asset(
         Ok(stored) => stored,
         Err(e) => return e.into_response(),
     };
-    let redact_names = ui.store.rules(&namespace, &deployment).1;
+    let redactor = ui.store.redactor_rules(&namespace, &deployment).1;
     let max_egress = ui.max_egress;
     let hook = ui.hook.clone();
     let built = tokio::task::spawn_blocking(move || {
@@ -1236,7 +1556,7 @@ async fn pin_asset(
         let Some(mut report) = stored.parse() else {
             return Err(Unpinnable::Unreadable);
         };
-        report.re_redact(&Redactor::new(redact_names.iter().map(String::as_str)));
+        report.re_redact(&redactor);
         let set = EgressSet::project_as(&report, FORMAT);
         if set.authorities.is_empty() {
             return Err(Unpinnable::Status(StatusCode::NOT_FOUND));
@@ -1296,6 +1616,267 @@ async fn pin_asset(
         })),
     )
         .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct OtlpPreflightQuery {
+    protocol: Option<String>,
+    host: Option<String>,
+    ip: Option<String>,
+    strict: Option<bool>,
+    allowed: Option<String>,
+}
+
+fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
+/// `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` (spec §12.11, `MCK-23`, #984).
+async fn otlp_preflight(
+    State(ui): State<Ui>,
+    Path((namespace, deployment)): Path<(String, String)>,
+    Query(query): Query<OtlpPreflightQuery>,
+) -> Response {
+    let Some(protocol) = query.protocol.as_deref().and_then(OtlpProtocol::parse) else {
+        return bad_request("protocol must be http, https, grpc, or grpc-tls");
+    };
+    let host = match query
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        Some(h)
+            if h.len() <= 253
+                && !h
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) =>
+        {
+            Some(h.to_string())
+        }
+        Some(_) => return bad_request("invalid host parameter"),
+        None => None,
+    };
+    let ip = match query.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match s.parse::<IpAddr>() {
+            Ok(addr) => Some(addr),
+            Err(_) => return bad_request("invalid ip parameter"),
+        },
+        None => None,
+    };
+    let strict_allowed: Option<Vec<String>> = if query.strict.unwrap_or(false) {
+        let mut parsed = Vec::new();
+        if let Some(raw) = query.allowed.as_deref() {
+            for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if parsed.len() >= MAX_ALLOWED_PASSTHROUGH
+                    || entry.len() > MAX_PASSTHROUGH_ENTRY_BYTES
+                {
+                    return bad_request("invalid allowed parameter");
+                }
+                parsed.push(entry.to_string());
+            }
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let settings: Vec<MockSettings> = ui
+        .resources
+        .of(&namespace, &deployment)
+        .into_iter()
+        .filter(|r| r.kind == "MimicWorkload")
+        .map(|r| {
+            let mode = r.spec.get("mode").and_then(Value::as_str);
+            let passthrough = r
+                .spec
+                .get("mock")
+                .and_then(|m| m.get("passthrough"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            MockSettings {
+                mock: mode == Some("mock"),
+                discovery: mode == Some("discovery"),
+                passthrough,
+                ..MockSettings::default()
+            }
+        })
+        .collect();
+    let eff = effective(&settings);
+    let target = OtlpTarget { protocol, host, ip };
+    let report = check_otlp_passthrough(OtlpCheckInput {
+        mode: eff.mode(),
+        passthrough: &eff.passthrough,
+        target: &target,
+        strict_allowed_passthrough: strict_allowed.as_deref(),
+    });
+    match serde_json::to_value(report) {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct GatewayRoutesQuery {
+    namespace: Option<String>,
+}
+
+/// `GET /v1/gateway/routes` (spec §12.57, `GW-157`, #1004).
+async fn gateway_routes(
+    State(ui): State<Ui>,
+    principal: Option<axum::Extension<Principal>>,
+    Query(query): Query<GatewayRoutesQuery>,
+) -> Response {
+    let principal = principal.map(|axum::Extension(p)| p);
+    let namespace = match query
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ns) if crate::mesh::cluster_name(ns) => Some(ns.to_string()),
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid namespace parameter" })),
+            )
+                .into_response();
+        }
+        None => None,
+    };
+    if let (Some(p), Some(ns)) = (principal.as_ref(), namespace.as_deref())
+        && !p.can_read(ns)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden_namespace" })),
+        )
+            .into_response();
+    }
+    let Some(hub) = ui.mesh.as_ref() else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "gateway_enabled": false,
+                "synced": false,
+                "traffic_available": false,
+                "gateway_routes": [],
+                "gamma_mesh_routes": [],
+            })),
+        )
+            .into_response();
+    };
+    let pub_snap = hub.published();
+    let mut traffic = BTreeMap::new();
+    let traffic_available = match ui.store.list().await {
+        Ok((summaries, _)) => {
+            for s in summaries {
+                if principal
+                    .as_ref()
+                    .is_some_and(|p| !p.can_read(&s.namespace))
+                {
+                    continue;
+                }
+                traffic.insert(
+                    format!("{}/{}", s.namespace, s.deployment),
+                    TrafficSummary {
+                        observed_requests: s.exchanges,
+                        observed_errors: 0,
+                    },
+                );
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    let mut view = diagnose_routes(&pub_snap.snapshot, &traffic, namespace.as_deref());
+    if let Some(ref p) = principal
+        && namespace.is_none()
+    {
+        view.gateway_routes
+            .retain(|r| p.can_read(&r.route_namespace));
+        view.gamma_mesh_routes
+            .retain(|r| p.can_read(&r.route_namespace));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "gateway_enabled": true,
+            "synced": pub_snap.synced && pub_snap.gateways_synced,
+            "traffic_available": traffic_available,
+            "gateway_routes": view.gateway_routes,
+            "gamma_mesh_routes": view.gamma_mesh_routes,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchBreakdownQuery {
+    max_approximate_permille: Option<String>,
+    max_fallback_permille: Option<String>,
+    max_miss_permille: Option<String>,
+}
+
+fn parse_permille(raw: Option<&str>, name: &str) -> Result<Option<u16>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let val = raw
+        .parse::<u16>()
+        .ok()
+        .filter(|&v| v <= mimic_core::mock::MAX_PERMILLE)
+        .ok_or_else(|| format!("{name} must be an integer from 0 to 1000"))?;
+    Ok(Some(val))
+}
+
+/// `GET /v1/workloads/{namespace}/{deployment}/match-breakdown` (`MCK-27`, #988).
+async fn match_breakdown(
+    State(Ui { store, .. }): State<Ui>,
+    Path((namespace, deployment)): Path<(String, String)>,
+    Query(query): Query<MatchBreakdownQuery>,
+) -> Response {
+    let thresholds = match (
+        parse_permille(
+            query.max_approximate_permille.as_deref(),
+            "maxApproximatePermille",
+        ),
+        parse_permille(
+            query.max_fallback_permille.as_deref(),
+            "maxFallbackPermille",
+        ),
+        parse_permille(query.max_miss_permille.as_deref(), "maxMissPermille"),
+    ) {
+        (Ok(max_approximate_permille), Ok(max_fallback_permille), Ok(max_miss_permille)) => {
+            mimic_core::mock::MatchThresholds {
+                max_approximate_permille,
+                max_fallback_permille,
+                max_miss_permille,
+            }
+        }
+        (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => return bad_request(&msg),
+    };
+    let pods = match store.match_breakdown(&namespace, &deployment).await {
+        Ok(pods) => pods,
+        Err(err) => return err.into_response(),
+    };
+    let (merged, truncated) = mimic_core::mock::merge_pod_breakdowns(pods);
+    let report = match mimic_core::mock::evaluate_match_breakdown(merged, thresholds) {
+        Ok(report) => report,
+        Err(err) => return bad_request(&err.to_string()),
+    };
+    let mut value = report.to_json();
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("truncated".to_string(), json!(truncated));
+    }
+    Json(value).into_response()
 }
 
 struct Json(Value);

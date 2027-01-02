@@ -1,6 +1,6 @@
 # Multi-Session and Multi-Provider Coordination Strategy
 
-This document defines how **Claude Code** and **Google Antigravity** (Gemini and Claude models)
+This document defines how **Claude Code**, **Google Antigravity** and **Codex**
 coordinate across concurrent sessions and alternating quota handoffs on `mimic`.
 
 ---
@@ -14,7 +14,7 @@ coordinate across concurrent sessions and alternating quota handoffs on `mimic`.
   file-ownership boundaries, and explicit model tiers (`docs/agents/model-allocation.md`).
 - **One writer per branch and per Git worktree at a time.** Never let two sessions or sub-agents
   silently edit the same file or share a mutable working directory.
-- **At most two concurrent implementation writers** at once (existing mimic rule from 2026-11-28),
+- **At most three concurrent implementation writers** at once (maintainer decision of 2026-12-10),
   each in its own worktree under `.claude/worktrees/<id>` (shared worktree root ignored by
   `.gitignore` and `.git/info/exclude`) or an Antigravity `Workspace: "share"` / `"branch"`
   workspace.
@@ -33,9 +33,9 @@ coordinate across concurrent sessions and alternating quota handoffs on `mimic`.
 
 ---
 
-## 3. Operating Mode A: Claude Code and Antigravity Working in Parallel
+## 3. Operating Mode A: Providers Working in Parallel
 
-Both providers may work simultaneously on **separate issues/branches**:
+Providers can work simultaneously on **separate issues/branches**:
 
 1. **Claim distinct branches & worktrees** before editing:
    - Example: Claude Code owns issue `#635` on branch `ha/635-resilient-injection` in
@@ -55,7 +55,7 @@ Both providers may work simultaneously on **separate issues/branches**:
      maintainer explicitly allows it; never touch `mimic-e2e`).
 3. **Cross-provider review advantage**:
    - A PR authored by Claude can be critiqued/reviewed/audited by Antigravity (Gemini 4 Neon), and
-     a PR authored by Gemini can be reviewed/audited by Claude Code (Claude Opus 5.5), catching
+     a PR authored by Gemini can be reviewed/audited by Claude Code (Claude Opus 5.6), catching
      single-model blind spots while sharing the exact same `<!-- mimic-critique -->` and
      `<!-- mimic-review: APPROVE|REQUEST_CHANGES -->` markers that `ship.sh` expects.
 
@@ -85,13 +85,14 @@ Expected normal lifecycle:
 ### Incoming Session (Resuming on the Other Provider)
 
 1. **Do NOT rediscover the whole repo.** Read in order:
-   - `AGENTS.md` + your provider file (`GEMINI.md` or `CLAUDE.md`)
+   - `AGENTS.md` + your provider guide (`GEMINI.md`, `CLAUDE.md` or [Codex](model-allocation.md#codex))
    - The task handover file `docs/agents/handovers/<task-id>--<branch-slug>.md`
    - `git -C <worktree> status -sb` and `git -C <worktree> log -n 5 --oneline`
    - Latest comments on the GitHub issue (`gh issue view <n> --comments`)
 2. Verify `Last known Git commit` matches `HEAD` in the named worktree (and check if `origin/main`
    advanced).
-3. Claim ownership in the handover (`Active owner`, `Provider`, `Model`, `Status: in-progress`)
+3. Follow the [issue claim procedure](project-state.md#3-decisions-of-the-maintainer).
+   Claim ownership in the handover (`Active owner`, `Provider`, `Model`, `Status: in-progress`)
    and continue directly from `Next recommended actions`.
 4. Do NOT repeat already-verified steps unless new commits or failing checks invalidate them.
 
@@ -105,9 +106,9 @@ Expected normal lifecycle:
 - **Uncommitted changes found in a worktree**: treat them as active work from another session.
   Never `git reset --hard`, `git checkout -- .`, or `git clean -fd`. Inspect `git diff` and
   consult the handover file or ask the maintainer before modifying.
-- **Root checkout rule**: Keep `/home/master/mock-server` clean (historically kept on detached
+- **Root checkout rule**: Keep the root checkout clean (historically kept on detached
   `origin/main` as a read reference while feature work runs in `.claude/worktrees/<id>`). Never
-  switch branches in `/home/master/mock-server` while sub-agents or parallel sessions reference it.
+  switch branches in the root checkout while sub-agents or parallel sessions reference it.
 - **Ownership transfer**: Explicit ownership changes happen by updating `Active owner` and
   `Status` in the task's handover file (and pushing the branch tip when changing machines).
 

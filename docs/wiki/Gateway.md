@@ -8,7 +8,8 @@ The controller writes the standard Gateway API status of the class and of each G
 **What the gateway does.** It accepts HTTP connections on the listener ports of the Gateway. It sends each request
 to a backend of an `HTTPRoute` that is attached to the Gateway, with the routing of the [mesh](Mesh#routes): weights,
 retries, timeouts, mirrors, the breaker and the header modifiers. A request that matches no route gets `404`,
-`x-mimic-error: no-route` and `content-length: 0`. HTTPS listeners (TLS termination, certificates) come with #458.
+`x-mimic-error: no-route` and `content-length: 0`. HTTPS listeners terminate TLS with Secrets of the same namespace
+([HTTPS listeners](#https-listeners)).
 
 GRPCRoute, TLSRoute, TCPRoute, UDPRoute and ListenerSets are v2. The contract is section 7.10 of
 [the spec](https://github.com/Thaliph/mock-server/blob/main/docs/SPEC.md#710-the-mimic-gateway-m6).
@@ -32,7 +33,7 @@ namespace still needs `privileged` for `mimic-init`.
 ## Enable it
 
 ```bash
-helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mimic-system --reuse-values \
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mimic-system --reset-then-reuse-values \
   --set gateway.enabled=true --set 'gateway.namespaces={shop}'
 ```
 
@@ -44,7 +45,7 @@ helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mim
 | `gateway.maxReplicas` | `10` | Highest replica count that a Gateway can ask for (`MIMIC_GATEWAY_MAX_REPLICAS`), 1 to 100. |
 | `gateway.maxConnections` | `512` | Connections that one gateway pod serves at once (`MIMIC_GATEWAY_MAX_CONNECTIONS`, given to the pod as `MIMIC_MAX_CONNECTIONS`). It must fit the memory limit: see [the memory rule](#the-memory-rule). |
 | `gateway.admittedAnnotations` | `[]` | Annotation keys that a mutating webhook of your platform adds to the gateway objects, for example `cloud.google.com/neg`. The admission policy admits these keys. The controller never writes them. |
-| `gateway.resources` | requests `100m` / `128Mi`; limit memory `256Mi` | `resources` of the gateway container (`MIMIC_GATEWAY_RESOURCES`). It must have `limits.memory`. |
+| `gateway.resources` | requests `100m` / `128Mi`; limit memory `448Mi` | `resources` of the gateway container (`MIMIC_GATEWAY_RESOURCES`). It must have `limits.memory`. |
 
 With `gateway.enabled: false` the chart renders none of these objects. The controller then watches no Gateway API
 object other than those of the mesh (`HTTPRoute`, `ReferenceGrant`).
@@ -75,7 +76,8 @@ kubectl -n shop wait --for=condition=Programmed gateway/web --timeout=60s
 kubectl -n shop get gateway web
 ```
 
-The Gateway is `Programmed` when its Deployment has an available replica and its Service has an address. A gateway
+The Gateway is `Programmed` when its Deployment has an available replica and its Service has an address. After a
+change of its listeners, it is `Programmed` again when the rollout ends and no old pod is left. A gateway
 pod is ready only when it holds a view of its routes ([Readiness](#readiness-without-a-view)). A Gateway with no route
 has an empty view, so it is ready. Send a request from a pod in the cluster that has `curl`:
 
@@ -119,8 +121,80 @@ The route has no `namespace` in `parentRefs`, so it names the Gateway `web` of i
 seconds the request reaches a ready pod of `store`. The matches, weights, retries, timeouts, mirrors and header
 modifiers of a rule are those of the mesh ([Mesh](Mesh#routes)).
 
-The gateway sends the request to the pod addresses of the Service, not to its ClusterIP. It uses the protocol of the
-client: HTTP/1.1 or HTTP/2 with prior knowledge.
+The gateway sends the request to the pod addresses of the Service, not to its ClusterIP.
+
+### The protocol of the backend: `appProtocol`
+
+The gateway always sends cleartext to a backend. The first row that applies gives the protocol:
+
+| Backend and request | Protocol to the backend |
+|---|---|
+| The Service port has `appProtocol: kubernetes.io/h2c` | HTTP/2 with prior knowledge, for each client |
+| The client uses HTTP/1.1 | HTTP/1.1 |
+| The client uses HTTP/2 with prior knowledge on an `HTTP` listener | HTTP/2 with prior knowledge |
+| The client uses HTTP/2 on an `HTTPS` listener, for gRPC | HTTP/2 with prior knowledge |
+| The client uses HTTP/2 on an `HTTPS` listener, for another request | HTTP/1.1 |
+
+So a browser on HTTP/2 can use a backend that knows only HTTP/1.1. If your backend needs HTTP/2, set the field on its
+Service port:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata: {name: ledger, namespace: shop}
+spec:
+  selector: {app: ledger}
+  ports:
+    - name: grpc
+      port: 9090
+      appProtocol: kubernetes.io/h2c
+```
+
+Set it on each gRPC port. Without it, a gRPC request on HTTP/2 still reaches the backend on HTTP/2. But if the pod does
+not answer in HTTP/2, the client gets `502` `invalid-response`: the gateway does not try another pod and does not eject
+this one.
+
+The gateway ignores every other value of `appProtocol`. The sidecars ignore the field: they keep the protocol of the
+application.
+
+### Redirects
+
+A rule with the filter `RequestRedirect` answers the client with a redirect. No request goes to a backend. This route
+sends each request of the `http` listener to HTTPS:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: to-https, namespace: shop}
+spec:
+  parentRefs: [{name: web, sectionName: http}]
+  hostnames: [shop.example.com]
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect: {scheme: https, statusCode: 301}
+```
+
+| Field of `requestRedirect` | Values | Without the field |
+|---|---|---|
+| `scheme` | `http`, `https` | the scheme of the listener |
+| `hostname` | a DNS name, without a wildcard | the host of the request |
+| `port` | 1 to 65535 | the well-known port of `scheme`, else the port of the listener |
+| `statusCode` | 301, 302, 303, 307, 308 | 302 |
+| `path` | `ReplaceFullPath` or `ReplacePrefixMatch`: empty, or a path that starts with `/`. At most 1024 bytes of printable ASCII, without a space, `?`, `#` and `\` | the path of the request |
+
+- The query of the request stays in the `Location`.
+- The rule must have no `backendRefs`, no `RequestMirror` and no second redirect.
+- `ReplacePrefixMatch` needs exactly one match, of type `PathPrefix`.
+- A `ResponseHeaderModifier` applies to the answer, but it cannot change `Location`.
+- The controller refuses another value with `Accepted: False`, `UnsupportedValue`, and the path of the field.
+- The sidecars do not support this filter. A route with a Service parent and a redirect is not programmed for that parent.
+- `mimic_mesh_requests_total` counts the redirects with `backend="redirect"`. The gateway writes at most 10 access lines
+  for them each second.
+- A request whose `Location` would be longer than 16 KiB gets `414`.
+
+> **Port of the `Location`.** A Service or a load balancer can map port 443 to another listener port. With `scheme: https`
+> and no `port`, the `Location` has no port, so the client uses 443. Set `port` if the clients use another port.
 
 ### Which routes attach: `allowedRoutes`
 
@@ -229,8 +303,9 @@ connection closes after it. On HTTP/2 only the stream ends.
 | No authority, more than one `Host`, or an authority that is not a host name or an IP literal | `400` `invalid-request` | The host chooses the listener and the route. It must be one value. |
 | An absolute-form target whose authority differs from `Host`, or an HTTP/2 `host` that differs from `:authority` | `400` `invalid-request` | The gateway and a backend can choose two hosts. |
 | A path with a `.` or `..` segment (plain or `%2e`, also with a `;` or `%3b` parameter such as `..;x`, or next to `%2F` such as `..%2F`), or with `\`, `%5c` or `#` | `400` `invalid-request` | A backend can read another path than the one that the route matched. |
+| A method of more than 64 bytes | `400` `invalid-request` | The gateway keeps several copies of the method while the request is in progress. |
 | A head that is not valid HTTP/1 (for example an `obs-fold`) | `400` `invalid-request` | The head reader refuses it. |
-| A head of more than 64 KiB, or HTTP/2 heads of more than 64 KiB in progress on one connection | `431` `invalid-request` | The memory of a held connection is bounded ([the memory rule](#the-memory-rule)). |
+| A head of more than 64 KiB (48 KiB on HTTP/2), or HTTP/2 heads in progress on one connection that use more than 96 KiB of memory | `431` `invalid-request` | The memory of a held connection is bounded ([the memory rule](#the-memory-rule)). |
 | `Upgrade` (any value) or the method `CONNECT` | `501` `unsupported` | The gateway does not relay WebSocket or tunnels. |
 
 The gateway does not normalise other paths. `%2F` in other places, `//`, other percent-encoded bytes and the `;`
@@ -434,7 +509,8 @@ The Gateway lists in `status.addresses`:
 - for `ClusterIP` and `NodePort`, the `clusterIPs` of the Service (type `IPAddress`);
 - for `LoadBalancer`, the ingress `ip`s (type `IPAddress`), then the ingress `hostname`s (type `Hostname`).
 
-The list holds at most 16 addresses. It is empty while the Gateway is not programmed.
+The list holds at most 16 addresses. It is empty while the Gateway is not programmed, but it stays during
+`rollout in progress`.
 
 ## Reading the status
 
@@ -479,6 +555,7 @@ object. mimic does not serve it, so it does not write to it.
 | The Deployment is missing, its `observedGeneration` is below its `generation`, or no replica is available | `False` | `Pending` | `<a> of <r> replicas available` |
 | The Deployment has a `ReplicaFailure` condition `True` | `False` | `NoResources` | `replica creation failed` |
 | No address: the Service is missing, has no `clusterIPs`, or a `LoadBalancer` has no ingress | `False` | `AddressNotAssigned` | `no address assigned` |
+| The listeners changed, and an old pod is still there | `False` | `Pending` | `rollout in progress` |
 | Else | `True` | `Programmed` | `<a> of <r> replicas available` |
 
 **Listeners.** Each entry of `status.listeners` has `name`, `supportedKinds`, `attachedRoutes` and four conditions:
@@ -515,17 +592,99 @@ accepted has no objects.
 | A key of `spec.infrastructure.annotations` other than `mimic.platform.io/replicas` | Gateway `UnsupportedValue` (the key is named, never the value) | The controller does not copy annotations, so no cloud load balancer annotation reaches the Service. |
 | `spec.addresses` | Gateway `UnsupportedAddress` | The address comes from the Service. |
 | `spec.infrastructure.parametersRef` | Gateway `InvalidParameters` | Not supported. |
-| `protocol: HTTPS` | Listener `UnsupportedProtocol` | HTTPS comes with #458. |
+| `protocol: HTTPS` with a cross-namespace `certificateRef`, non-`Secret` ref, or `tls.mode: Passthrough` | Listener `RefNotPermitted`, `InvalidCertificateRef`, or `UnsupportedValue` | See [HTTPS listeners](#https-listeners) and [Security](Security#gateway). |
 | `protocol` `TLS`, `TCP`, `UDP` or another | Listener `UnsupportedProtocol`, message `protocol <p> is not supported` | v2. |
 | Port `15100` | Listener `PortUnavailable` | It is the admin port of the gateway pod. |
 | `filters` on a listener | Listener `UnsupportedValue` | Not supported. |
 | `allowedRoutes.namespaces.from: Selector` | Listener `UnsupportedValue` | It needs a cluster-wide Namespace read, which the controller does not have. |
 
+## HTTPS listeners
+
+An `HTTPS` listener terminates TLS with a TLS `Secret` (`tls.crt` and `tls.key`) in the same
+namespace as the Gateway. Each file can be at most 64 KiB.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web
+  namespace: shop
+spec:
+  gatewayClassName: mimic
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: shop.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: shop-tls
+```
+
+With **cert-manager**, issue `shop-tls` into the same namespace as the Gateway:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: shop-tls
+  namespace: shop
+spec:
+  secretName: shop-tls
+  dnsNames:
+    - shop.example.com
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer
+```
+
+- **SNI and `421` misdirected response.** The gateway reads the `server_name` (SNI) of the
+  ClientHello in lower case and removes one trailing dot. An IP literal counts as no SNI. It picks
+  the first `HTTPS` listener on the port whose `hostname` matches the SNI, in specificity order.
+  After the handshake, the gateway checks the request `Host` against the listeners. If `Host` picks
+  a different listener than the SNI listener, the gateway answers `421` with
+  `x-mimic-error: misdirected` and an empty body. On HTTP/1.1 the connection closes. On HTTP/2 it
+  stays open, and the client sends the request again on a new connection.
+- **Rotation and delay.** The gateway polls `<MIMIC_GATEWAY_CERT_DIR>/<secret>` every
+  `MIMIC_GATEWAY_CERT_POLL` (default `10s`) and reloads changed files without a restart. The
+  kubelet syncs a changed Secret after its sync period, often 1 to 2 minutes. Open connections keep
+  their certificate until they close, and resumed TLS sessions do not show the new certificate. If a
+  new pair fails to load, the gateway keeps the last loaded pair.
+- **Missing or invalid Secret.** The controller reads no Secret, so a listener with a missing or
+  invalid Secret keeps `ResolvedRefs: True` and `Programmed: True`. Gateway pods stay ready and
+  `HTTP` listeners keep serving. Handshakes for that listener fail. Each pod writes one WARN
+  `gateway certificate not loaded` (`secret`, `reason`) per streak (`missing`, `too_large`,
+  `invalid`, `unsupported_key`, or `key_mismatch`) and reports the Secret state in
+  `mimic_gateway_certificates{state}` (`loaded`, `stale`, `missing`, `invalid`).
+- **HTTP/2 and HTTP/1.1.** ALPN offers `h2`, then `http/1.1`. Browsers and gRPC clients get HTTP/2.
+  A client without ALPN gets HTTP/1.1. See
+  [The protocol of the backend](#the-protocol-of-the-backend-appprotocol).
+
+### Refused cases and accepted limits (#458)
+
+- **No cross-namespace certificates.** A pod can mount only a Secret of its own namespace, so a
+  `certificateRefs` entry with another `namespace` gets `ResolvedRefs: False`, `RefNotPermitted`,
+  even when a `ReferenceGrant` exists. Copy the Secret into the namespace of the Gateway.
+- **Non-Secret refs and `Passthrough`.** A ref whose kind is not `Secret` gets
+  `InvalidCertificateRef`. `tls.mode: Passthrough` is refused.
+- **No mixed protocols on one port.** An `HTTP` listener and an `HTTPS` listener cannot share a
+  port (`ProtocolConflict`).
+- **At most 16 Secrets per Gateway.** A Gateway can mount at most 16 distinct Secret names across
+  all listeners.
+- **One certificate per listener.** The gateway presents the first loaded certificate in the
+  listener's `certificateRefs`. Use one listener per hostname.
+- **Keys and namespace trust.** Any user who can write a Gateway in a listed namespace can name
+  any TLS Secret of that namespace. The gateway process holds the private keys in memory.
+- **Handshake flood CPU.** At most 4 handshakes hold a cryptographic turn at once, so probes and
+  `HTTP` listeners keep answering. During a flood, handshakes that get no turn within
+  `MIMIC_GATEWAY_HEADER_TIMEOUT` fail. Use a load balancer with per-client limits.
+
 ## The gateway pod
 
 `mimic-sidecar` with `MIMIC_ROLE=gateway` installs nothing: no iptables rules, no trust, no state file. It records
 nothing and mocks nothing. It binds `0.0.0.0:<port>` and `[::]:<port>` for each port of `MIMIC_GATEWAY_PORTS`. It
-serves HTTP/1.1 and HTTP/2 with prior knowledge. If a bind fails, the process exits 1 with one ERROR
+serves HTTP/1.1 and HTTP/2 (with prior knowledge on an `HTTP` listener, with ALPN on an `HTTPS` listener). If a bind fails, the process exits 1 with one ERROR
 `gateway listener failed` that names the port.
 
 The listeners face clients that mimic does not trust, so they have bounds:
@@ -535,33 +694,39 @@ The listeners face clients that mimic does not trust, so they have bounds:
 | Connections over all listeners | `MIMIC_MAX_CONNECTIONS`, which the controller sets from `gateway.maxConnections` (default 512); the gateway closes the next ones at accept |
 | Socket buffers | `SO_RCVBUF` and `SO_SNDBUF` set to 16 KiB before `listen` (autotuning off; ~32 KiB each on Linux) |
 | Time for a request head | `MIMIC_GATEWAY_HEADER_TIMEOUT` (default `10s`), from the accept and again after each answer, for HTTP/1 and HTTP/2. An HTTP/2 connection that sends no `HEADERS` is closed at this timeout. |
-| Size of a request head | 64 KiB, else `431` or the connection is closed |
+| Size of a request head | 64 KiB, or 48 KiB on HTTP/2, else `431` or the connection is closed. On HTTP/2 also 128 field lines, else `431` without the field `x-mimic-error` and without an access line. A browser can send each cookie in its own field line, and each one counts. |
+| Heads in progress on one HTTP/2 connection | 96 KiB of memory together, else `431`. Each byte counts twice, a byte of the path three times, and each field line adds about 200 bytes. Eight requests with 40 field lines and 2 KiB each fit, or two requests of 20 KiB. A path of about 32 KiB is the longest. |
+| Trailers of an HTTP/2 request | 8 field lines and 1 KiB, else the stream is reset with `PROTOCOL_ERROR` |
 | Idle keep-alive connection | closed after `MIMIC_GATEWAY_IDLE_TIMEOUT` (default `60s`), once the connection has had its first answer |
-| HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 64 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, and the reset-flood limits of `hyper` |
+| HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 48 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, the reset-flood limits of `hyper`, and a budget of 100 requests that the client resets or breaks, or that an HTTP/1.1 backend answers before the end of the body, for each connection, plus 10 each second (over it, the connection closes with the INFO line `the client reset or did not end too many requests`) |
 
-The refusals of the gateway (`no-route`, `invalid-request` and `unsupported`) write at most 10 access lines per second
-for each reason, so a flood of bad requests writes one WARN `refusal log limit reached` with the count of the lines not
+The refusals of the gateway (`no-route`, `invalid-request`, `unsupported` and `misdirected`) and its redirects write at
+most 10 access lines per second for each reason (`redirect` for the redirects), so a flood of bad requests writes one WARN `refusal log limit reached` with the count of the lines not
 written ([Access logs](Access-logs#what-the-lines-do-not-tell)).
 
 The controller sets only `MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, `MIMIC_LOG`, `MIMIC_MAX_CONNECTIONS`,
-`MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA` and `MIMIC_GATEWAY_NAME`, so the gateway pods use the defaults of the other
+`MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA`, `MIMIC_GATEWAY_NAME` and (when the Gateway has a served
+`HTTPS` listener) `MIMIC_GATEWAY_HTTPS_PORTS`, so the gateway pods use the defaults of the other
 variables. The admission policy admits no other value, so the gateway view has the default bounds (1024 Services,
 10 000 endpoints, 4 MiB) and the timeouts are the defaults.
 
 ### The memory rule
 
-One held connection uses at most 384 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
-together), in the worst case: a 63 KiB request head without its end, a pipelined HTTP/1 connection whose answers the
-client does not read, or an HTTP/2 connection with 64 KiB of unread data and unread answers. The process itself uses at
-most 48 MiB: 32 MiB for the process, 8 MiB for the retry and mirror bodies and 8 MiB for 256 mirror copies. So
-`gateway.maxConnections` × 384 KiB + 48 MiB must fit `gateway.resources.limits.memory`:
+One held connection uses at most 768 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
+together). The worst case is an HTTP/2 connection with TLS: 8 requests that wait, one more request head without its end,
+and a client that does not read the answers. The worst load of our tests uses about 700 KiB. Leave more room if your pods send answers with more than 40 field lines: they are not
+in this maximum. The process itself uses at most 48 MiB: 32 MiB for the process, 8 MiB for
+the retry and mirror bodies and 8 MiB for 256 mirror copies. To keep this value, the gateway does not mirror a request with a
+very large head (about 15 KiB, or less with many field lines), and counts it as `skipped_limit`. So
+`gateway.maxConnections` × 768 KiB + 48 MiB must fit `gateway.resources.limits.memory`:
 
 | `limits.memory` | Highest `gateway.maxConnections` |
 |---|---|
-| `128Mi` | 213 |
-| `192Mi` | 384 |
-| `256Mi` (default) | 554 |
-| `512Mi` | 1237 |
+| `128Mi` | 106 |
+| `192Mi` | 192 |
+| `256Mi` | 277 |
+| `448Mi` (default) | 533 |
+| `512Mi` | 618 |
 
 The chart fails when the cap does not fit, or when `gateway.resources` has no `limits.memory`. The controller
 checks the same rule on `MIMIC_GATEWAY_MAX_CONNECTIONS` and exits 2. The cap counts every client together: a
@@ -571,6 +736,22 @@ the gateway.
 `/readyz` on port 15100 answers `200` when every listener is bound. On `SIGTERM`, `/readyz` answers `503`, the
 listeners accept no new connection, and the gateway drains the open connections within `MIMIC_SHUTDOWN_GRACE`. The gateway pod
 serves `/metrics` on port 15100 with `component="gateway"` ([Monitoring](Monitoring#gateway-metrics)).
+
+## Diagnose HTTPRoutes
+
+Use the read-only controller endpoint to inspect why each `HTTPRoute` attaches or does not attach to a `Gateway` parent.
+The response keeps Gateway API parents (`gateway_routes`) separate from GAMMA mesh `Service` parents (`gamma_mesh_routes`).
+
+```bash
+kubectl -n mimic-system port-forward deploy/mimic-controller 8080:8080
+curl -s "http://localhost:8080/v1/gateway/routes?namespace=demo"
+```
+
+The optional `namespace` filter must be a DNS-1123 name (`400` on invalid input, `403` on an unauthorized namespace when
+`MIMIC_UI_AUTHZ_POLICY` is set). When `namespace` is omitted, unauthorized namespaces are removed from the answer.
+Each `gateway_routes` entry reports `accepted`, `resolved_refs`, `programmed`, candidate `listeners`, and `backends`
+with observed request counts and distinct reasons (`Programmed`, `RefNotPermitted`, `NoMatchingListenerHostname`,
+`BackendNotFound`, `NotAllowedByListeners`, `NoMatchingParent`, `UnsupportedValue`).
 
 ## Disable, unlist, upgrade
 

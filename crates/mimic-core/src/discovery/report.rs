@@ -3,17 +3,20 @@
 //! commutative and associative; recording an exchange merges a one-exchange report.
 
 use crate::compact::{Name, SortedMap, SortedSet};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::check::Violation;
 use super::histogram::Histogram;
 use super::observed::{Observation, Observed, state_bound};
+use super::paths::{self, At, Paths, Step};
 use super::redact::{self, MARKER, Redactor, value_rule};
 use super::sample::{MAX_SAMPLES, Sample, Samples};
 use super::scope::{self, ScopeKey};
-use super::template::{Seg, is_param, render, split_path};
+use super::template::{Seg, render, split_path};
 
 mod merge_json;
 
@@ -32,6 +35,14 @@ pub enum Direction {
 impl Direction {
     /// Both directions, in order.
     pub const ALL: [Direction; 2] = [Direction::Inbound, Direction::Outbound];
+
+    /// The `direction` label of discovery and store metrics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+        }
+    }
 }
 
 /// Longest path recorded, in bytes.
@@ -130,6 +141,9 @@ pub struct Stats {
     /// the controller (spec §7.3, stamping); a sidecar never serialises it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_seen: Option<u64>,
+    /// gRPC response status counts from trailers or headers (spec §6.4, #975).
+    #[serde(default, skip_serializing_if = "SortedMap::is_empty")]
+    pub grpc_statuses: SortedMap<u16, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +268,8 @@ pub struct Report {
     /// version 2 only.
     outbound_exchanges: u64,
     scopes: SortedMap<Direction, SortedMap<ScopeKey, Scope>>,
+    /// The declared paths that recording and merging follow (spec §6); never serialised.
+    paths: Option<Arc<Paths>>,
 }
 
 /// What `Report` serialises as: `outbound_exchanges` is written in version 2 only.
@@ -287,6 +303,7 @@ impl From<WireReport> for Report {
             exchanges: w.exchanges,
             outbound_exchanges: w.outbound_exchanges,
             scopes: w.scopes,
+            paths: None,
         }
     }
 }
@@ -335,6 +352,16 @@ impl Stats {
     fn of(exchange: &Exchange<'_>) -> Self {
         let mut s = Stats::default();
         *s.statuses.entry(exchange.status).or_default() += 1;
+        if let Some(code) = exchange
+            .observation
+            .resp_trailers
+            .iter()
+            .chain(exchange.observation.resp_headers.iter())
+            .find(|(k, _)| k.eq_ignore_ascii_case("grpc-status"))
+            .and_then(|(_, v)| v.trim().parse::<u16>().ok())
+        {
+            *s.grpc_statuses.entry(code).or_default() += 1;
+        }
         s.latency.observe(exchange.head_ms);
         // An authority has no userinfo (spec §4.1), but it is redacted like any other value.
         let host = exchange
@@ -373,6 +400,9 @@ impl Stats {
         if self.statuses.keys().any(|s| !(100..=599).contains(s)) {
             return Err(Violation::Status);
         }
+        if self.grpc_statuses.len() > 64 {
+            return Err(Violation::Status);
+        }
         self.latency.check()?;
         if self.hosts.len() > MAX_HOSTS {
             return Err(Violation::Hosts);
@@ -392,6 +422,10 @@ impl Stats {
     fn merge(&mut self, other: Stats) {
         for (status, n) in other.statuses {
             let mine = self.statuses.entry(status).or_default();
+            *mine = mine.saturating_add(n);
+        }
+        for (code, n) in other.grpc_statuses {
+            let mine = self.grpc_statuses.entry(code).or_default();
             *mine = mine.saturating_add(n);
         }
         self.latency.merge(&other.latency);
@@ -428,70 +462,113 @@ fn merge_methods(into: &mut SortedMap<Name, Stats>, from: SortedMap<Name, Stats>
     }
 }
 
+/// Puts `node` in `into` at `literal`. A new place takes the node as it is: a merge would forget
+/// which literals of an absorbing node are declared when the paths are not known.
+fn put(into: &mut SortedMap<Name, Node>, literal: Name, node: Node, at: At<'_>, max: usize) {
+    if let Some(held) = into.get_mut(&literal) {
+        held.merge(node, at, max);
+    } else {
+        into.insert(literal, node);
+    }
+}
+
 impl Node {
-    fn re_redact_paths(&mut self) {
+    fn re_redact_paths(&mut self, at: At<'_>) {
         if let Some(param) = &mut self.param {
-            param.re_redact_paths();
+            param.re_redact_paths(paths::below_param(at));
         }
         for (literal, mut child) in std::mem::take(&mut self.literals) {
-            child.re_redact_paths();
-            self.literals
-                .entry(redact::segment(&literal).into())
-                .or_default()
-                .merge(child, usize::MAX);
+            child.re_redact_paths(paths::below(at, &literal));
+            let literal: Name = redact::segment(&literal).into();
+            let below = paths::below(at, &literal);
+            put(&mut self.literals, literal, child, below, usize::MAX);
         }
     }
 
-    /// Union of two subtrees. Past `max_literals` literal children a node absorbs: its
-    /// literals and its parameter child become one parameter, for good. The result does not
-    /// depend on the order of the merges.
-    fn merge(&mut self, other: Node, max_literals: usize) {
+    /// [`Report::apply_paths`] below this node.
+    fn apply_paths(&mut self, at: At<'_>) {
+        for (literal, child) in self.literals.iter_mut() {
+            child.apply_paths(paths::below(at, literal));
+        }
+        if let Some(param) = &mut self.param {
+            param.apply_paths(paths::below_param(at));
+        }
+        self.absorb(at, usize::MAX);
+    }
+
+    /// Union of two subtrees at the position `at` of the declared paths. Past `max_literals`
+    /// literal children that no declared path names, a node absorbs: these literals and its
+    /// parameter child become one parameter, for good. The result does not depend on the order
+    /// of the merges.
+    fn merge(&mut self, other: Node, at: At<'_>, max_literals: usize) {
         self.absorbing |= other.absorbing;
         merge_methods(&mut self.endpoints, other.endpoints);
         if let Some(param) = other.param {
-            self.param
-                .get_or_insert_with(Default::default)
-                .merge(*param, max_literals);
+            self.param.get_or_insert_with(Default::default).merge(
+                *param,
+                paths::below_param(at),
+                max_literals,
+            );
         }
         for (literal, child) in other.literals {
+            let below = paths::below(at, &literal);
             self.literals
                 .entry(literal)
                 .or_default()
-                .merge(child, max_literals);
+                .merge(child, below, max_literals);
         }
-        self.absorb(max_literals);
+        self.absorb(at, max_literals);
     }
 
-    /// Past `max_literals` literal children, or once absorbing, the literals become the
-    /// parameter child.
-    fn absorb(&mut self, max_literals: usize) {
-        if self.absorbing || self.literals.len() > max_literals {
-            self.absorbing = true;
-            let literals = std::mem::take(&mut self.literals);
-            if !literals.is_empty() {
-                let param = self.param.get_or_insert_with(Default::default);
-                for (_, child) in literals {
-                    param.merge(child, max_literals);
-                }
+    /// The literal children that no declared path names.
+    fn loose(&self, at: At<'_>) -> usize {
+        match at {
+            None => self.literals.len(),
+            Some(_) => {
+                let loose = |literal: &&Name| !paths::names(at, literal);
+                self.literals.keys().filter(loose).count()
             }
         }
     }
 
+    /// Past `max_literals` literal children that are not declared, once absorbing, or where a
+    /// parameter is declared, these literals become the parameter child.
+    fn absorb(&mut self, at: At<'_>, max_literals: usize) {
+        let declared = paths::takes_any(at);
+        if !declared && !self.absorbing {
+            if self.literals.len() <= max_literals || self.loose(at) <= max_literals {
+                return;
+            }
+            self.absorbing = true;
+        }
+        if self.loose(at) == 0 {
+            return;
+        }
+        let below = paths::below_param(at);
+        let param = self.param.get_or_insert_with(Default::default);
+        let mut kept = SortedMap::new();
+        for (literal, child) in std::mem::take(&mut self.literals) {
+            if paths::names(at, &literal) {
+                kept.insert(literal, child);
+            } else {
+                param.merge(child, below, max_literals);
+            }
+        }
+        self.literals = kept;
+    }
+
     /// The node a path leads to, as the template tree would route it.
-    fn find(&self, segments: &[&str]) -> Option<&Node> {
+    fn find(&self, segments: &[&str], at: At<'_>) -> Option<&Node> {
         let Some((first, rest)) = segments.split_first() else {
             return Some(self);
         };
-        let next = if is_param(first) {
-            self.param.as_deref()
-        } else if let Some(child) = self.literals.get(*first) {
-            Some(child)
-        } else if self.absorbing {
-            self.param.as_deref()
-        } else {
-            None
+        let param = (self.param.as_deref(), paths::below_param(at));
+        let (next, at) = match paths::step(at, first) {
+            Step::Param => param,
+            Step::Literal if self.absorbing => param,
+            _ => (self.literals.get(*first), paths::below(at, first)),
         };
-        next?.find(rest)
+        next?.find(rest, at)
     }
 
     fn for_each_stats<'a>(&'a self, f: &mut impl FnMut(&'a Stats)) {
@@ -679,10 +756,26 @@ impl Scope {
     }
 }
 
+/// Merges `scope` into the one that `into` holds at `key`. Without a bound on the literals, a new
+/// place takes the scope as it is (see [`put`]).
+fn put_scope(
+    into: &mut SortedMap<ScopeKey, Scope>,
+    key: ScopeKey,
+    scope: Scope,
+    at: At<'_>,
+    max_literals: usize,
+) {
+    if max_literals == usize::MAX && !into.contains_key(&key) {
+        into.insert(key, scope);
+    } else {
+        into.entry(key).or_default().merge(scope, at, max_literals);
+    }
+}
+
 impl Scope {
-    fn merge(&mut self, other: Scope, max_literals: usize) {
+    fn merge(&mut self, other: Scope, at: At<'_>, max_literals: usize) {
         self.last_seen = self.last_seen.max(other.last_seen);
-        self.root.merge(other.root, max_literals);
+        self.root.merge(other.root, at, max_literals);
         for (path, methods) in other.raw {
             merge_methods(self.raw.entry(path).or_default(), methods);
         }
@@ -735,8 +828,8 @@ impl Scope {
 
     /// The value detectors again on the literal segments and the gRPC paths; keys that become
     /// equal merge.
-    fn re_redact_paths(&mut self) {
-        self.root.re_redact_paths();
+    fn re_redact_paths(&mut self, at: At<'_>) {
+        self.root.re_redact_paths(at);
         for (path, methods) in std::mem::take(&mut self.raw) {
             merge_methods(
                 self.raw.entry(redact::path(&path).into()).or_default(),
@@ -806,6 +899,26 @@ impl Report {
             exchanges: 0,
             outbound_exchanges: 0,
             scopes: SortedMap::new(),
+            paths: None,
+        }
+    }
+
+    /// The declared paths that the next records and merges follow. What the report holds changes
+    /// only with [`Report::apply_paths`] or when a merge meets it.
+    pub fn set_paths(&mut self, paths: Arc<Paths>) {
+        self.paths = Some(paths);
+    }
+
+    /// Puts what the report holds where the declared paths say: a literal at the place of a
+    /// declared parameter goes into the parameter. What a parameter already holds stays there.
+    pub fn apply_paths(&mut self) {
+        let Some(paths) = self.paths.clone() else {
+            return;
+        };
+        for (direction, scopes) in self.scopes.iter_mut() {
+            for (key, scope) in scopes.iter_mut() {
+                scope.root.apply_paths(paths.root(*direction, key));
+            }
         }
     }
 
@@ -994,6 +1107,11 @@ impl Report {
         });
     }
 
+    /// The declared paths of a scope.
+    fn at(&self, direction: Direction, key: &ScopeKey) -> At<'_> {
+        self.paths.as_ref()?.root(direction, key)
+    }
+
     /// The stats of the endpoint an exchange belongs to, when it is already known.
     fn find(&self, key: &ScopeKey, exchange: &Exchange<'_>) -> Option<&Stats> {
         let scope = self.scopes.get(&exchange.direction)?.get(key)?;
@@ -1005,7 +1123,7 @@ impl Report {
         }
         scope
             .root
-            .find(&split_path(exchange.path))?
+            .find(&split_path(exchange.path), self.at(exchange.direction, key))?
             .endpoints
             .get(exchange.method)
     }
@@ -1219,9 +1337,19 @@ impl Report {
                 ..Node::default()
             };
             // The root node stands for "/", whose first segment is its child.
-            for segment in segments.into_iter().rev() {
+            let mut at = self.at(exchange.direction, &key);
+            let mut steps = Vec::with_capacity(segments.len());
+            for segment in segments {
+                let step = paths::step(at, segment);
+                at = match step {
+                    Step::Param => paths::below_param(at),
+                    _ => paths::below(at, segment),
+                };
+                steps.push((step, segment));
+            }
+            for (step, segment) in steps.into_iter().rev() {
                 let mut parent = Node::default();
-                if is_param(segment) {
+                if step == Step::Param {
                     parent.param = Some(Box::new(node));
                 } else {
                     parent.literals.insert(segment.into(), node);
@@ -1254,10 +1382,15 @@ impl Report {
         self.outbound_exchanges = self
             .outbound_exchanges
             .saturating_add(other.outbound_exchanges);
-        for (direction, ports) in other.scopes {
+        if self.paths.is_none() {
+            self.paths = other.paths;
+        }
+        let paths = self.paths.clone();
+        for (direction, scopes) in other.scopes {
             let mine = self.scopes.entry(direction).or_default();
-            for (key, scope) in ports {
-                mine.entry(key).or_default().merge(scope, max_literals);
+            for (key, scope) in scopes {
+                let at = paths.as_ref().and_then(|p| p.root(direction, &key));
+                put_scope(mine, key, scope, at, max_literals);
             }
         }
         self.sync_version();
@@ -1332,8 +1465,24 @@ impl Report {
     /// Removes every sample, keeping counters, schemas and the shape (the `413` resend of
     /// spec §7.2).
     pub fn drop_samples(&mut self) {
-        self.for_each_stats_mut(|stats| stats.samples = Samples::default());
+        let _ = self.drop_samples_counted();
+    }
+
+    /// Removes every sample and returns how many were removed in each direction (spec §7.2, §9).
+    pub fn drop_samples_counted(&mut self) -> BTreeMap<Direction, u64> {
+        let mut removed = BTreeMap::new();
+        for direction in Direction::ALL {
+            let mut count = 0u64;
+            self.for_each_stats_of_mut(Some(direction), |stats| {
+                count = count.saturating_add(stats.samples.len() as u64);
+                stats.samples = Samples::default();
+            });
+            if count > 0 {
+                removed.insert(direction, count);
+            }
+        }
         self.sync_version();
+        removed
     }
 
     /// Sets `last_seen` to `day` on every endpoint and sample (spec §7.3, stamping).
@@ -1368,6 +1517,20 @@ impl Report {
             .flatten()
             .map(|(key, scope)| (key.clone(), scope.traffic()))
             .collect()
+    }
+
+    /// The recorded `origin.dst` addresses of outbound scope `authority`, sorted.
+    pub fn outbound_dsts(&self, authority: &str) -> Vec<&str> {
+        let Some(key) = ScopeKey::parse(authority) else {
+            return Vec::new();
+        };
+        self.scopes
+            .get(&Direction::Outbound)
+            .and_then(|scopes| scopes.get(&key))
+            .and_then(|scope| scope.origin.as_ref())
+            .map_or_else(Vec::new, |origin| {
+                origin.dst.iter().map(Name::as_str).collect()
+            })
     }
 
     pub(super) fn outbound_keys(&self) -> Vec<ScopeKey> {
@@ -1413,8 +1576,11 @@ impl Report {
     /// The §6 redaction applied again to every sample, host and volatile field (spec §7.3,
     /// re-redaction), so that a report cannot hold what `redactor` redacts.
     pub fn re_redact(&mut self, redactor: &Redactor) {
-        for scope in self.scopes.values_mut().flat_map(SortedMap::values_mut) {
-            scope.re_redact_paths();
+        let paths = self.paths.clone();
+        for (direction, scopes) in self.scopes.iter_mut() {
+            for (key, scope) in scopes.iter_mut() {
+                scope.re_redact_paths(paths.as_ref().and_then(|p| p.root(*direction, key)));
+            }
         }
         self.re_redact_authorities();
         // The outbound request view of §6.1 applies again to the outbound requests.
@@ -1447,6 +1613,7 @@ impl Report {
     /// The authority hosts (scope keys) and the SNIs of the outbound scopes, redacted again:
     /// scopes whose key becomes equal merge, a caught SNI is removed.
     fn re_redact_authorities(&mut self) {
+        let paths = self.paths.clone();
         let Some(scopes) = self.scopes.get_mut(&Direction::Outbound) else {
             return;
         };
@@ -1461,7 +1628,10 @@ impl Report {
                 port => port,
             };
             // The bound on literals applies again when the report is merged into the store.
-            scopes.entry(key).or_default().merge(scope, usize::MAX);
+            let at = paths
+                .as_ref()
+                .and_then(|p| p.root(Direction::Outbound, &key));
+            put_scope(scopes, key, scope, at, usize::MAX);
         }
     }
 
@@ -1531,6 +1701,7 @@ impl Report {
                     scopes: scopes
                         .map(|scopes| SortedMap::from([(direction, scopes)]))
                         .unwrap_or_default(),
+                    paths: self.paths.clone(),
                 }
             };
         let inbound_scopes = self.scopes.remove(&Direction::Inbound);
@@ -1774,6 +1945,159 @@ fn bad_scope_key(json: &str) -> Violation {
         Violation::Authority
     } else {
         Violation::Malformed
+    }
+}
+
+/// Why a segment of a template is a parameter (spec §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// A declared path has a parameter there.
+    Declared,
+    /// More literals than the limit: they became one parameter.
+    Limit,
+    /// The values are id-like.
+    Value,
+}
+
+impl Cause {
+    /// The text of the read API (spec §7.5).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Cause::Declared => "declared",
+            Cause::Limit => "limit",
+            Cause::Value => "value",
+        }
+    }
+}
+
+/// A place whose literals became one parameter, or are near the limit (spec §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fold<'a> {
+    pub direction: Direction,
+    pub key: &'a ScopeKey,
+    /// The template of the endpoints below the place, once merged.
+    pub template: String,
+    /// The literals that are there now and that no declared path names.
+    pub literals: usize,
+    /// False: near the limit only, nothing is merged yet.
+    pub merged: bool,
+}
+
+/// Most places that [`Report::folds`] gives: a report can hold many more.
+pub const MAX_FOLDS: usize = 64;
+
+impl Node {
+    /// Whether an endpoint is at this node or below it.
+    fn has_endpoint(&self) -> bool {
+        !self.endpoints.is_empty() || self.has_endpoint_below()
+    }
+
+    fn has_endpoint_below(&self) -> bool {
+        self.param.as_deref().is_some_and(Node::has_endpoint)
+            || self.literals.values().any(Node::has_endpoint)
+    }
+
+    /// Gives the places below this node to `out`, until it answers false. A place with no endpoint
+    /// below it is left out: it is empty after an expiry, or a push wrote it so.
+    fn folds(
+        &self,
+        at: At<'_>,
+        max_literals: usize,
+        prefix: &mut Vec<Seg>,
+        out: &mut impl FnMut(&[Seg], usize, bool) -> bool,
+    ) -> bool {
+        if !self.has_endpoint_below() {
+            return true;
+        }
+        let literals = self.loose(at);
+        // Three quarters of the limit: time to declare a path before the merge.
+        let near = literals.saturating_mul(4) >= max_literals.saturating_mul(3);
+        if !paths::takes_any(at) && (self.absorbing || near) {
+            prefix.push(Seg::Param);
+            let more = out(prefix, literals, self.absorbing);
+            prefix.pop();
+            if !more {
+                return false;
+            }
+        }
+        for (literal, child) in &self.literals {
+            prefix.push(Seg::Literal(literal.to_string()));
+            let more = child.folds(paths::below(at, literal), max_literals, prefix, out);
+            prefix.pop();
+            if !more {
+                return false;
+            }
+        }
+        if let Some(child) = &self.param {
+            prefix.push(Seg::Param);
+            let more = child.folds(paths::below_param(at), max_literals, prefix, out);
+            prefix.pop();
+            return more;
+        }
+        true
+    }
+}
+
+impl Report {
+    /// Why each parameter of the template of `endpoint` is one, in order.
+    pub fn causes(&self, endpoint: &Endpoint<'_>) -> Vec<Cause> {
+        let key = match endpoint.authority {
+            Some(authority) => ScopeKey::Authority(authority.to_string()),
+            None => ScopeKey::Port(endpoint.port),
+        };
+        let scopes = self.scopes.get(&endpoint.direction);
+        let mut node = scopes.and_then(|s| s.get(&key)).map(|scope| &scope.root);
+        let mut at = self.at(endpoint.direction, &key);
+        let mut causes = Vec::new();
+        for segment in &endpoint.segs {
+            match segment {
+                Seg::Literal(literal) => {
+                    node = node.and_then(|n| n.literals.get(literal.as_str()));
+                    at = paths::below(at, literal);
+                }
+                Seg::Param => {
+                    causes.push(if paths::takes_any(at) {
+                        Cause::Declared
+                    } else if node.is_some_and(|n| n.absorbing) {
+                        Cause::Limit
+                    } else {
+                        Cause::Value
+                    });
+                    node = node.and_then(|n| n.param.as_deref());
+                    at = paths::below_param(at);
+                }
+            }
+        }
+        causes
+    }
+
+    /// The places whose literals became one parameter or are near `max_literals`, in the order
+    /// of the endpoints: the first [`MAX_FOLDS`], and whether there are more.
+    pub fn folds(&self, max_literals: usize) -> (Vec<Fold<'_>>, bool) {
+        let mut out = Vec::new();
+        for (direction, scopes) in &self.scopes {
+            for (key, scope) in scopes {
+                let at = self.at(*direction, key);
+                let mut push = |segs: &[Seg], literals, merged| {
+                    if out.len() == MAX_FOLDS {
+                        return false;
+                    }
+                    out.push(Fold {
+                        direction: *direction,
+                        key,
+                        template: render(segs),
+                        literals,
+                        merged,
+                    });
+                    true
+                };
+                let root = &scope.root;
+                if !root.folds(at, max_literals, &mut Vec::new(), &mut push) {
+                    return (out, true);
+                }
+            }
+        }
+        (out, false)
     }
 }
 

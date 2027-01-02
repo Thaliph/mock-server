@@ -132,6 +132,7 @@ fn raw(request: Result<Tier, Miss>) -> String {
         Err(Miss::Overload) => panic!("overload is not driven here"),
         // The sidecar looks up with `lenient` until #607 step 3.
         Err(Miss::NoMatch) => panic!("no_match is not driven here"),
+        Err(Miss::ModeUnknown) => panic!("mode_unknown is not driven here"),
     }
 }
 
@@ -518,7 +519,7 @@ async fn tsm_03_mesh_routed_http_rows_agree_with_the_state_function() {
 // --- TLS -----------------------------------------------------------------------------------
 
 fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
-    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+    Arc::new(mimic_mesh_tls::ring_provider())
 }
 
 fn authority(name: &str) -> (Issuer<'static, KeyPair>, CertificateDer<'static>) {
@@ -529,7 +530,7 @@ fn authority(name: &str) -> (Issuer<'static, KeyPair>, CertificateDer<'static>) 
     params
         .distinguished_name
         .push(DnType::CommonName, name.to_string());
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     (Issuer::new(params, key), cert.der().clone())
 }
@@ -537,7 +538,7 @@ fn authority(name: &str) -> (Issuer<'static, KeyPair>, CertificateDer<'static>) 
 /// The deployment root and a `CaState` holding an intermediate under it.
 fn ca_state() -> (Arc<CaState>, CertificateDer<'static>) {
     let (root, root_der) = authority("mimic root");
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -600,7 +601,7 @@ struct TlsDest {
 
 async fn tls_dest() -> TlsDest {
     let (ca, ca_der) = authority("destination ca");
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = vec![
         SanType::DnsName("users.test".try_into().unwrap()),

@@ -136,8 +136,9 @@ The rows are in `docs/security/THREAT_MODEL.md`.
   until it expires or the operator revokes it. An intermediate that it got stays valid for at
   most 1 h after its issuance. The instances and the pods of a Deployment of the same name trust
   it (T-17).
-- **Exposure with `NodePort`:** only the NetworkPolicy applies `vm.sourceRanges`, so the render
-  refuses `NodePort` without `networkPolicy.enabled` (T-19).
+- **Exposure at a node port:** a `NodePort` Service applies no source range, and a `LoadBalancer`
+  Service also has a node port. Only the NetworkPolicy applies `vm.sourceRanges` there, so the render
+  refuses `vm.enabled` without `networkPolicy.enabled` (T-19).
 - **New webhook CA:** each VM fails TLS until the operator copies the new CA (F-13, §11.1).
 
 ## 8. Security review triggers

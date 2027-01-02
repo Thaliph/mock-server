@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use common::faults::{abort_on, absent, delay, faults, no_series, status};
 use common::mesh_pods::{
-    H1Client, Pod, RawPod, Svc, cluster_ip, mesh_state, view_services, view_text,
+    H1Client, PAST_STALE, Pod, RawPod, STALE_AFTER, Svc, cluster_ip, mesh_state, view_services,
+    view_text,
 };
 use common::{Fixture, capture_logs, fixture_mesh, fixture_mesh_dst, until};
 
@@ -156,7 +157,7 @@ async fn flt_23_out_of_view_stale_and_mesh_false_reach_their_destination() {
         Pod::http1("dest", 0).await,
     );
     let state = mesh_state(&[cart(cluster.addr.port(), &[pod.addr]).faults(ALL)], |c| {
-        c.stale_after = Duration::from_millis(200);
+        c.stale_after = STALE_AFTER;
     });
     let dst = Arc::new(Mutex::new(dest.addr));
     let f = {
@@ -181,7 +182,7 @@ async fn flt_23_out_of_view_stale_and_mesh_false_reach_their_destination() {
     assert!(aborted(&head, 503), "{head}");
     assert_eq!(faults(&f, "abort"), 1.0);
     // A stale view: the next request of the open connection, and a new connection.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(PAST_STALE).await;
     state.tick();
     let (head, body) = client.get("/x").await;
     assert!(from(&head, &body, "cluster"), "{head}");

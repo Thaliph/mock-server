@@ -43,7 +43,7 @@ const NAME: &str = "cart.shop.svc";
 type Authority = Issuer<'static, KeyPair>;
 
 fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
-    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+    Arc::new(mimic_mesh_tls::ring_provider())
 }
 
 fn authority(name: &str) -> (Authority, CertificateDer<'static>) {
@@ -54,7 +54,7 @@ fn authority(name: &str) -> (Authority, CertificateDer<'static>) {
     params
         .distinguished_name
         .push(DnType::CommonName, name.to_string());
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     (Issuer::new(params, key), cert.der().clone())
 }
@@ -76,7 +76,7 @@ fn pem(der: &CertificateDer<'_>) -> String {
 /// The deployment root and a `CaState` holding an intermediate under it.
 fn ca_state() -> (Arc<CaState>, CertificateDer<'static>) {
     let (root, root_der) = authority("mimic root");
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -106,7 +106,7 @@ struct TlsPod {
 }
 
 async fn tls_pod(name: &str, ca: &Authority, sans: Vec<SanType>, alpn: &[&[u8]]) -> TlsPod {
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = sans;
     let cert = params.signed_by(&key, ca).unwrap();

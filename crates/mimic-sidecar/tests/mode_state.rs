@@ -39,6 +39,8 @@ enum Reply {
     /// `304`.
     NotModified(Header, Header),
     Status(u16),
+    /// A refusal that carries the headers.
+    Refused(u16, Header, Header),
     Reset,
     /// No answer for an hour.
     Silent,
@@ -64,24 +66,22 @@ async fn fake_api(script: Vec<Reply>, fallback: Reply) -> FakeApi {
     params
         .distinguished_name
         .push(DnType::CommonName, "controller ca".to_string());
-    let ca_key = KeyPair::generate().unwrap();
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let ca_pem = params.self_signed(&ca_key).unwrap().pem();
     let ca = Issuer::new(params, ca_key);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
     let cert = params.signed_by(&key, &ca).unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from(cert.der().to_vec())],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-    )
-    .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -103,9 +103,14 @@ async fn fake_api(script: Vec<Reply>, fallback: Reply) -> FakeApi {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
-                let service = service_fn(move |_: Request<Incoming>| {
+                let service = service_fn(move |req: Request<Incoming>| {
                     let (script, seen, fallback) = (script.clone(), seen.clone(), fallback.clone());
                     async move {
+                        // The list of the missing calls (spec §7.2) is not a pull.
+                        if req.uri().path().ends_with("/missing") {
+                            let none = Full::new(Bytes::new()).map_err(|e| match e {}).boxed();
+                            return Ok(Response::builder().status(404).body(none).unwrap());
+                        }
                         seen.lock().unwrap().push(Instant::now());
                         let reply = script.lock().unwrap().pop_front().unwrap_or(fallback);
                         let (status, body, mode, factor) = match reply {
@@ -118,6 +123,7 @@ async fn fake_api(script: Vec<Reply>, fallback: Reply) -> FakeApi {
                             Reply::Invalid(m, f) => (200, "{not a set", m, f),
                             Reply::NotModified(m, f) => (304, "", m, f),
                             Reply::Status(s) => (s, "", None, None),
+                            Reply::Refused(s, m, f) => (s, "", m, f),
                         };
                         let mut response = Response::builder().status(status);
                         if status == 200 || status == 304 {
@@ -613,4 +619,47 @@ async fn non_05_pulled_switches_between_none_discovery_and_mock_are_applied_and_
         .rfind(|v| v["message"] == "mode changed")
         .unwrap();
     assert_eq!(last["previous"], "mock");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mck_21_a_503_with_a_mode_switches_a_sidecar_that_never_got_a_200() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = fake_api(
+        vec![
+            Reply::Refused(503, Some("mock"), Some("0.5")),
+            Reply::Status(503),
+            Reply::Refused(403, Some("discovery"), None),
+        ],
+        Reply::Status(503),
+    )
+    .await;
+    let (mut process, admin) = sidecar(&api, dir.path(), "1s", &[]);
+    wait_for("mock", || mode_gauge(admin).as_deref() == Some("1"));
+    assert_eq!(egress(admin)["latency_factor"], 0.5);
+    assert_eq!(
+        std::fs::read_to_string(state_file(dir.path())).unwrap(),
+        r#"{"latency_factor":0.5,"mode":"mock"}"#
+    );
+    // The fourth pull starts after the answers of the script are applied.
+    wait_for("the end of the script", || api.count() >= 4);
+    assert_eq!(egress(admin)["mode"], "mock");
+    assert_eq!(
+        changes(&mut process),
+        [row("discovery", "1", "env"), row("mock", "0.5", "pull")]
+    );
+    assert_eq!(count(&mut process, "mode unknown"), 0);
+    // Still one streak of failed pulls.
+    assert_eq!(count(&mut process, "egress pull failed"), 1);
+    assert_eq!(count(&mut process, "egress pull recovered"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mck_21_a_500_and_a_507_with_a_mode_switch_the_sidecar() {
+    for status in [500, 507] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = fake_api(vec![], Reply::Refused(status, Some("mock"), Some("0.5"))).await;
+        let (_process, admin) = sidecar(&api, dir.path(), "1s", &[]);
+        wait_for("mock", || mode_gauge(admin).as_deref() == Some("1"));
+        assert_eq!(egress(admin)["latency_factor"], 0.5, "{status}");
+    }
 }

@@ -32,7 +32,7 @@ fn gw_view_json(generation: i64, with_route: bool) -> String {
 fn ca_pem() -> String {
     let mut params = rcgen::CertificateParams::default();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     params.self_signed(&key).unwrap().pem()
 }
 

@@ -35,6 +35,7 @@ impl GatewayFollower {
         Ok(Some(GatewayFollower {
             client: PullClient::new(
                 &target.ca,
+                target.server_name.as_deref(),
                 target.token_file.clone(),
                 url,
                 REQUEST_TIMEOUT,

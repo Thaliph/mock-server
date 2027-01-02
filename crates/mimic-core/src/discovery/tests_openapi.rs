@@ -300,7 +300,7 @@ fn ui_02_index_and_endpoint_list() {
             {"id": "inbound-9090", "direction": "inbound", "port": 9090, "endpoints": 1},
         ]})
     );
-    let list = endpoint_list(&r);
+    let list = endpoint_list(&r, 32);
     let rows: Vec<(&str, &str, &str, u64)> = list["endpoints"]
         .as_array()
         .expect("endpoints")
@@ -476,11 +476,18 @@ fn ui_05_last_seen_is_the_stamped_day() {
     let mut r = report_of(&[ex(80, "GET", "/x")]);
     let seen = |r: &Report| doc(r, "inbound-80")["paths"]["/x"]["get"]["x-mimic-last-seen"].clone();
     assert_eq!(seen(&r), Value::Null);
-    assert!(endpoint_list(&r)["endpoints"][0].get("last_seen").is_none());
+    assert!(
+        endpoint_list(&r, 32)["endpoints"][0]
+            .get("last_seen")
+            .is_none()
+    );
     // Day 20000 since 1970-01-01 is 2024-10-04.
     r.stamp(20_000);
     assert_eq!(seen(&r), "2024-10-04");
-    assert_eq!(endpoint_list(&r)["endpoints"][0]["last_seen"], "2024-10-04");
+    assert_eq!(
+        endpoint_list(&r, 32)["endpoints"][0]["last_seen"],
+        "2024-10-04"
+    );
     r.stamp(0);
     assert_eq!(seen(&r), "1970-01-01");
     r.stamp(11_016);
@@ -596,7 +603,7 @@ fn rendered(report: &Report) -> (String, String, Vec<String>) {
     let docs = ids.iter().map(|id| doc(report, id).to_string()).collect();
     (
         index(report).to_string(),
-        endpoint_list(report).to_string(),
+        endpoint_list(report, 32).to_string(),
         docs,
     )
 }

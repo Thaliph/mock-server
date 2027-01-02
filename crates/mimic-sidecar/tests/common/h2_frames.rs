@@ -10,8 +10,10 @@ pub const DATA: u8 = 0x0;
 pub const HEADERS: u8 = 0x1;
 pub const RST_STREAM: u8 = 0x3;
 pub const SETTINGS: u8 = 0x4;
+pub const PING: u8 = 0x6;
 pub const GOAWAY: u8 = 0x7;
 pub const WINDOW_UPDATE: u8 = 0x8;
+pub const CONTINUATION: u8 = 0x9;
 
 pub const END_STREAM: u8 = 0x1;
 pub const END_HEADERS: u8 = 0x4;
@@ -86,6 +88,38 @@ pub fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// An HPACK integer with a prefix of 7 bits (RFC 7541 §5.1).
+pub fn hpack_length(n: usize) -> Vec<u8> {
+    let Some(mut rest) = n.checked_sub(127) else {
+        return vec![n as u8];
+    };
+    let mut out = vec![127];
+    while rest >= 128 {
+        out.push((rest % 128) as u8 | 128);
+        rest /= 128;
+    }
+    out.push(rest as u8);
+    out
+}
+
+/// Adds a literal field line without indexing to an HPACK block.
+pub fn hpack_line(block: &mut Vec<u8>, name: &str, value: &[u8]) {
+    block.push(0x00);
+    block.extend(hpack_length(name.len()));
+    block.extend_from_slice(name.as_bytes());
+    block.extend(hpack_length(value.len()));
+    block.extend_from_slice(value);
+}
+
+/// An HPACK block of `lines` field lines of different names, each value of `value` bytes.
+pub fn hpack_lines(lines: usize, value: usize) -> Vec<u8> {
+    let mut block = Vec::new();
+    for i in 0..lines {
+        hpack_line(&mut block, &format!("x{i}"), &vec![b'a'; value]);
+    }
+    block
+}
+
 /// The client preface and an empty SETTINGS frame.
 pub fn client_start() -> Vec<u8> {
     let mut out = H2_PREFACE.to_vec();
@@ -96,6 +130,29 @@ pub fn client_start() -> Vec<u8> {
 /// HEADERS of `GET /` on `stream`, without END_STREAM: the stream stays open.
 pub fn open_stream(stream: u32) -> Vec<u8> {
     frame(HEADERS, END_HEADERS, stream, GET_ROOT)
+}
+
+/// The client start, then stream 1 open with 64 KiB of data: the client's whole initial window.
+pub fn unread_stream() -> Vec<u8> {
+    let mut out = client_start();
+    out.extend(open_stream(1));
+    let mut left = 65_535usize;
+    while left > 0 {
+        let n = left.min(16_384);
+        out.extend(frame(DATA, 0, 1, &vec![b'x'; n]));
+        left -= n;
+    }
+    out
+}
+
+/// `n` whole `GET /`, on the streams from `next` on.
+pub fn requests(n: usize, next: &mut u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        out.extend(frame(HEADERS, END_HEADERS | END_STREAM, *next, GET_ROOT));
+        *next += 2;
+    }
+    out
 }
 
 pub fn rst_stream(stream: u32, code: u32) -> Vec<u8> {

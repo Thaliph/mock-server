@@ -36,6 +36,8 @@ async fn switch(rig: &Rig, mode: Mode) {
             factor: None,
             tcp: None,
             matching: None,
+            match_headers: None,
+            discovery_until: None,
         })
         .await;
 }
@@ -151,10 +153,10 @@ fn ca() -> (
     params
         .distinguished_name
         .push(DnType::CommonName, "mimic root".to_string());
-    let root_key = KeyPair::generate().unwrap();
+    let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let root_der = params.self_signed(&root_key).unwrap().der().clone();
     let root = Issuer::new(params, root_key);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -175,13 +177,11 @@ fn ca() -> (
 async fn hello(rig: &Rig, root: &tokio_rustls::rustls::pki_types::CertificateDer<'static>) {
     let mut roots = RootCertStore::empty();
     roots.add(root.clone()).unwrap();
-    let config = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let tcp = TcpStream::connect(rig.addr).await.unwrap();
     let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from("api.test").unwrap();

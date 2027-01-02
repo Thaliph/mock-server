@@ -335,7 +335,7 @@ fn dsc_14_binary_answers_from_127_0_0_1_and_ipv6_loopback_and_refuses_the_pod_ad
 
 #[test]
 fn dsc_19_invalid_discovery_values_exit_2_before_listening() {
-    let names_65 = (0..65)
+    let names_1025 = (0..1025)
         .map(|i| format!("n{i}"))
         .collect::<Vec<_>>()
         .join(",");
@@ -354,10 +354,12 @@ fn dsc_19_invalid_discovery_values_exit_2_before_listening() {
         ("MIMIC_DISCOVERY_CAPTURE_BUDGET", "8 Mi".into()),
         ("MIMIC_DISCOVERY_QUEUE", "0".into()),
         ("MIMIC_DISCOVERY_QUEUE", "65537".into()),
-        ("MIMIC_DISCOVERY_REDACT_NAMES", names_65),
+        ("MIMIC_DISCOVERY_REDACT_NAMES", names_1025),
         ("MIMIC_DISCOVERY_REDACT_NAMES", "ok,Bad Name".into()),
         ("MIMIC_DISCOVERY_REDACT_NAMES", "ok,,again".into()),
         ("MIMIC_DISCOVERY_REDACT_NAMES", long_name),
+        ("MIMIC_DISCOVERY_PATHS", "/ok,products".into()),
+        ("MIMIC_DISCOVERY_PATHS", ["/p"; 65].join(",")),
     ];
     for (var, value) in &cases {
         let (status, stdout, stderr) = run(BIN, &[], &[(var, value.as_str())]);
@@ -365,6 +367,47 @@ fn dsc_19_invalid_discovery_values_exit_2_before_listening() {
         assert!(stderr.contains(var), "{var}={value}: {stderr}");
         assert!(!stdout.contains("listening"), "{var}={value}: {stdout}");
     }
+}
+
+/// PTH-06: the variable of a pod applies to the inbound calls.
+#[tokio::test]
+async fn pth_06_the_variable_declares_the_inbound_paths() {
+    let _logs = capture_logs();
+    let app = app().await;
+    let env = mimic_runtime::config::Env::from_pairs([(
+        "MIMIC_DISCOVERY_PATHS".to_string(),
+        "/users/{id},/users/7".to_string(),
+    )]);
+    let discovery = start(&DiscoveryConfig::from_env(&env).unwrap());
+    let f = fixture_discovery(Direction::Inbound, &discovery, move |_| Some(app)).await;
+    for user in ["ab", "cd", "7"] {
+        let request =
+            format!("GET /users/{user} HTTP/1.1\r\nHost: svc.ns:8080\r\nConnection: close\r\n\r\n");
+        call(f.addr, request.as_bytes()).await;
+    }
+    counted(
+        &f.metrics,
+        "mimic_discovery_exchanges_total{direction=\"inbound\",result=\"recorded\"} 3",
+    )
+    .await;
+    let port = app.port();
+    assert_eq!(
+        templates(&discovery.report()),
+        [
+            format!("Inbound {port} GET /users/7"),
+            format!("Inbound {port} GET /users/{{users_id}}"),
+        ]
+    );
+}
+
+/// PTH-06: a path that redaction refuses is not in the message of the exit.
+#[test]
+fn pth_06_a_refused_path_is_not_written() {
+    let value = "/ok,/keys/AKIAIOSFODNN7EXAMPLE";
+    let (status, stdout, stderr) = run(BIN, &[], &[("MIMIC_DISCOVERY_PATHS", value)]);
+    assert_eq!(status.code(), Some(2));
+    assert!(stderr.contains("entry 2"));
+    assert!(!format!("{stdout}{stderr}").contains("AKIA"));
 }
 
 #[test]
@@ -381,10 +424,31 @@ fn dsc_19_valid_discovery_values_are_accepted() {
             ("MIMIC_DISCOVERY_CAPTURE_BUDGET", "1024Mi"),
             ("MIMIC_DISCOVERY_QUEUE", "65536"),
             ("MIMIC_DISCOVERY_REDACT_NAMES", "x-tenant-key,pin"),
+            ("MIMIC_DISCOVERY_PATHS", "/p/{id},users.shop.svc:80/u/{id}"),
         ],
     );
     let addr = sidecar.admin_addr();
     wait_status(addr, "/readyz", 200, TIMEOUT);
+}
+
+#[test]
+fn dsc_24_the_union_of_several_workloads_starts_the_sidecar() {
+    let few: Vec<String> = (0..65).map(|i| format!("n{i}")).collect();
+    let most: Vec<String> = (0..1024).map(|i| format!("{i:064}")).collect();
+    for names in [few, most] {
+        let value = names.join(",");
+        let mut sidecar = Process::spawn(
+            BIN,
+            &[
+                ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+                ("MIMIC_INBOUND_ADDRS", "127.0.0.1:0"),
+                ("MIMIC_OUTBOUND_ADDRS", "127.0.0.1:0"),
+                ("MIMIC_DISCOVERY_REDACT_NAMES", &value),
+            ],
+        );
+        let addr = sidecar.admin_addr();
+        wait_status(addr, "/readyz", 200, TIMEOUT);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

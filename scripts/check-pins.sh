@@ -50,9 +50,17 @@ if ! grep -qF "node_image: $kind_pin" .github/workflows/ci.yml; then
   echo "ci.yml does not use the kind node image of images/Dockerfile: $kind_pin" >&2
   exit 1
 fi
+ci_e2e_matrix=$(yq -o=json '.jobs.e2e.strategy.matrix' .github/workflows/ci.yml | jq -S .)
+release_e2e_matrix=$(yq -o=json '.jobs.e2e.strategy.matrix' .github/workflows/release.yml | jq -S .)
+if [ "$ci_e2e_matrix" != "$release_e2e_matrix" ]; then
+  echo "release.yml e2e matrix differs from ci.yml (REL-06):" >&2
+  diff -u <(printf '%s\n' "$ci_e2e_matrix") <(printf '%s\n' "$release_e2e_matrix") >&2 || true
+  exit 1
+fi
 
 # GRP-28: the Python packages of the e2e gRPC image are pinned by version and sha256 (pip --require-hashes).
-req=scripts/e2e/apps/grpc-requirements.txt
+# TRC-06: the same for the OpenTelemetry image.
+for req in scripts/e2e/apps/grpc-requirements.txt scripts/e2e/apps/otel-requirements.txt; do
 if ! grep -qx 'grpcio==.*' <(sed -n 's/ *\\$//p' "$req" | grep -v '^#' | grep -v '^ *--hash'); then
   echo "$req does not pin grpcio by version" >&2
   exit 1
@@ -61,6 +69,7 @@ if [ "$(grep -c '^[a-z].*==' "$req")" != "$(grep -c '^[a-z].*==.*\\$' "$req")" ]
   echo "$req: every requirement must be pinned with its --hash=sha256" >&2
   exit 1
 fi
+done
 
 # RTE-25 (#447): the Gateway API standard manifest of the e2e script is pinned once (version, URL and SHA-256),
 # and the version, URL and digest agree with the spec (§2 and the RTE-25 row) and, once it names them, the wiki.
@@ -110,3 +119,19 @@ grep -qF 'pinned-image.sh kind-node-keda' scripts/e2e-autoscaling.sh || { echo "
 echo "pins: the KEDA images match images/Dockerfile; the keda chart archive SHA-256 is the same in scripts/keda-chart.sh, the values and the spec; the e2e-autoscaling node is kind-node-keda"
 
 echo "pins: the e2e gRPC requirements are hashed; the Valkey image is the published digest, the Valkey exporter image, the Prometheus and Grafana images and the kind node image match images/Dockerfile"
+
+# DCP-19 (#585): the Docker Compose example has the Valkey image of the chart, and each image that is not of mimic by digest.
+example=$(sed -n 's/^ *image: //p' examples/docker-compose/*.yaml)
+[ "$(grep -c mimic-valkey <<<"$example")" = 1 ] && grep -qxF "$valkey_chart" <<<"$example" \
+  || { echo "examples/docker-compose does not use the Valkey image of values.yaml: $valkey_chart" >&2; exit 1; }
+if grep -vE '@sha256:[0-9a-f]{64}$|^\$\{MIMIC_(INIT_)?IMAGE:-' <<<"$example" >&2; then
+  echo "examples/docker-compose: the images above are not pinned by digest" >&2
+  exit 1
+fi
+echo "dcp_19: the images of examples/docker-compose are pinned, and its Valkey image is the one of the chart"
+
+# DCP-25 (#1026): the optional monitoring of the example has the Prometheus and Grafana images of the chart.
+monitoring=$(sed -n 's/^ *image: //p' examples/docker-compose/compose.mimic-monitoring.yaml | sort)
+[[ $monitoring == "$(printf '%s\n' "$prometheus_pin" "$grafana_pin" | sort)" ]] \
+  || { echo "examples/docker-compose/compose.mimic-monitoring.yaml does not use the images $prometheus_pin and $grafana_pin" >&2; exit 1; }
+echo "dcp_25: the monitoring images of examples/docker-compose are those of the chart"

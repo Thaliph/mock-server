@@ -53,7 +53,7 @@ fn spec_table() -> Vec<(String, Option<u16>)> {
 #[test]
 fn adm_50_all_is_exactly_the_reasons_table_of_the_spec() {
     let table = spec_table();
-    assert_eq!(table.len(), 13, "the §9 table rows");
+    assert_eq!(table.len(), 14, "the §9 table rows");
     let listed: BTreeSet<&str> = table.iter().map(|(n, _)| n.as_str()).collect();
     let code: BTreeSet<&str> = Reason::ALL.iter().map(|r| r.as_str()).collect();
     assert_eq!(code.len(), Reason::ALL.len(), "ALL has a duplicate");
@@ -67,6 +67,14 @@ fn adm_50_all_is_exactly_the_reasons_table_of_the_spec() {
     let order: Vec<&str> = Reason::ALL.iter().map(|r| r.as_str()).collect();
     let rows: Vec<&str> = table.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(order, rows, "ALL in the table's row order");
+}
+
+#[test]
+fn gw_110_reason_misdirected_maps_to_421_and_parses() {
+    let reason = Reason::parse(b"misdirected").expect("misdirected parses");
+    assert_eq!(reason.as_str(), "misdirected");
+    assert_eq!(reason.status(), Some(421));
+    assert!(!Reason::trusted_inbound().contains(&reason));
 }
 
 #[test]

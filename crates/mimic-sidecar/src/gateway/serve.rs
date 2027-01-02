@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use hyper::Request;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
+use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::mesh::head::{Reader, Stop};
+use mimic_core::mesh::reason::Reason;
 use mimic_core::proxy::H2_PREFACE;
 use mimic_core::proxy::http1::Reason as Http1Reason;
 use mimic_runtime::admin::Readiness;
@@ -29,8 +30,10 @@ use tokio::time::Instant;
 
 use super::config::GatewayConfig;
 use super::idle::{ConnIdle, IdleReg};
+use super::resets::ResetBudget;
 use super::state::GatewayState;
-use crate::exchange::{self, Ctx};
+use super::tls::{HandshakeErr, TlsState};
+use crate::exchange::{self, Ctx, RequestCount};
 use crate::listener::{self, Direction};
 use crate::mesh::{Gate, Progress, Protocol, REFUSAL_LINGER, REFUSED};
 use crate::transport::Stream;
@@ -45,10 +48,16 @@ const HEAD_TOO_LARGE_REFUSED: &[u8] = b"HTTP/1.1 431 Request Header Fields Too L
 /// Streams of one HTTP/2 connection, so its share of the in-flight cap: the client keeps the
 /// others, and no waiting stream holds the connection window (§7.10 "Routing reserve", #765).
 const H2_STREAMS: u32 = 8;
-const H2_HEADER_LIST: u32 = 64 * 1024;
+/// Largest HTTP/2 head, less than [`MAX_HEAD`]: `h2` can hold one more head than the streams do,
+/// while it reads it (`GW-152`).
+const H2_HEADER_LIST: u32 = 48 * 1024;
 /// The connection and stream windows: the protocol's initial 64 KiB, not hyper's 1 MiB, so that a
 /// stream holds at most that much unread data (the memory budget, §7.10).
 const H2_WINDOW: u32 = 65_535;
+/// Most memory of the heads in progress on one HTTP/2 connection, as [`head_memory`] estimates it
+/// (`GW-152`): short field lines use several times their bytes. A head that `h2` still reads is not in
+/// it: it has no request yet, and the budget keeps room for one.
+const H2_HEADS_MEMORY: usize = 96 * 1024;
 const H2_SEND_BUF: usize = 16 * 1024;
 const H2_PENDING_ACCEPT_RESETS: usize = 20;
 const H2_LOCAL_ERROR_RESETS: usize = 1024;
@@ -85,6 +94,7 @@ const H2_IDLE_GRACE: Duration = Duration::from_millis(50);
 pub struct Gateway {
     config: GatewayConfig,
     state: GatewayState,
+    tls: TlsState,
     /// Set once the last socket is bound.
     bound: AtomicBool,
     /// Set at [`Gateway::mark_stopping`] or [`Gateway::shutdown`].
@@ -122,6 +132,7 @@ impl Gateway {
             slots: Arc::new(Semaphore::new(config.max_connections)),
             in_flight: Arc::new(Semaphore::new(config.max_connections)),
             state,
+            tls: TlsState::new(),
             config,
             bound: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -135,6 +146,16 @@ impl Gateway {
 
     pub fn state(&self) -> &GatewayState {
         &self.state
+    }
+
+    #[doc(hidden)]
+    pub fn set_cert_wrapper(&self, wrapper: super::tls::CertWrapper) {
+        self.tls.set_cert_wrapper(wrapper);
+    }
+
+    #[doc(hidden)]
+    pub fn handshake_peak_turns(&self) -> usize {
+        self.tls.peak_turns()
     }
 
     pub(crate) fn in_flight(&self) -> &Arc<Semaphore> {
@@ -245,9 +266,11 @@ async fn accept_loop(gateway: Arc<Gateway>, listener: TcpListener, addr: SocketA
         match accepted {
             Ok((stream, _)) => {
                 let Ok(slot) = gateway.slots.clone().try_acquire_owned() else {
+                    gateway.state.connection("refused");
                     drop(stream);
                     continue;
                 };
+                gateway.state.connection("accepted");
                 let active = gateway.track(slot);
                 tokio::spawn(connection(gateway.clone(), stream, addr, active));
             }
@@ -287,40 +310,62 @@ pub(crate) fn deadline(phase: &Phase, header: Duration, idle: Duration) -> Optio
     }
 }
 
-/// Reserves HTTP/2 request head bytes against a per-connection `MAX_HEAD` cap (`64 KiB`, `GW-58`).
+/// Reserves the memory of an HTTP/2 request head in the `H2_HEADS_MEMORY` of its connection
+/// (`GW-58`, `GW-152`).
 pub(crate) struct HeadGuard {
-    counter: Arc<AtomicUsize>,
-    bytes: usize,
+    /// What the heads in progress on the connection use.
+    share: Arc<AtomicUsize>,
+    memory: usize,
 }
 
 impl HeadGuard {
-    fn try_acquire(counter: &Arc<AtomicUsize>, bytes: usize) -> Option<HeadGuard> {
-        counter
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                cur.checked_add(bytes).filter(|&next| next <= MAX_HEAD)
+    fn try_acquire(share: &Arc<AtomicUsize>, req: &Request<Incoming>) -> Option<HeadGuard> {
+        let bytes = req.method().as_str().len() + head_bytes(req.uri(), req.headers());
+        // The connection to an HTTP/1 pod keeps the encoded head, and the access line keeps a copy
+        // of the path. The edge checks refuse a long method.
+        let memory = head_memory(req.headers(), 2 * bytes + req.uri().path().len());
+        share
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(memory)
+                    .filter(|&next| next <= H2_HEADS_MEMORY)
             })
-            .ok()
-            .map(|_| HeadGuard {
-                counter: counter.clone(),
-                bytes,
-            })
+            .ok()?;
+        Some(HeadGuard {
+            share: share.clone(),
+            memory,
+        })
     }
 }
 
 impl Drop for HeadGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.share.fetch_sub(self.memory, Ordering::AcqRel);
     }
 }
 
-fn req_head_bytes(req: &Request<Incoming>) -> usize {
-    let mut sum = req.method().as_str().len()
-        + req.uri().authority().map_or(0, |a| a.as_str().len())
-        + req.uri().path_and_query().map_or(0, |p| p.as_str().len());
-    for (name, val) in req.headers() {
-        sum = sum.saturating_add(name.as_str().len() + val.len());
-    }
-    sum
+/// The bytes of a request target and of its field names and values.
+pub(crate) fn head_bytes(uri: &hyper::Uri, fields: &hyper::HeaderMap) -> usize {
+    let authority = uri.authority().map_or(0, |a| a.as_str().len());
+    let target = uri.path_and_query().map_or(0, |p| p.as_str().len());
+    fields
+        .iter()
+        .fold(authority + target, |sum, (name, value)| {
+            sum + name.as_str().len() + value.len()
+        })
+}
+
+/// About what a head of `bytes` uses on the heap. A `HeaderMap` has 112 bytes for each place, and
+/// doubles its places when it is full. The second and later values of a name are in a vector of
+/// 72 bytes for each, which doubles too. A name and a value have their own allocations.
+pub(crate) fn head_memory(fields: &hyper::HeaderMap, bytes: usize) -> usize {
+    const PLACE: usize = 112;
+    const REPEATED: usize = 72;
+    const LINE: usize = 64;
+    let repeated = match fields.len() - fields.keys_len() {
+        0 => 0,
+        n => n.next_power_of_two(),
+    };
+    fields.capacity() * PLACE + repeated * REPEATED + fields.len() * LINE + bytes
 }
 
 /// Holds a connection in `Phase::Busy` until the request and its response body end, and releases
@@ -331,6 +376,11 @@ pub(crate) struct PhaseGuard {
     _head_guard: Option<HeadGuard>,
     permit: Option<OwnedSemaphorePermit>,
     idle_reg: Option<IdleReg>,
+    /// HTTP/2: the budget of the connection.
+    resets: Option<Arc<ResetBudget>>,
+    request: Option<Arc<RequestCount>>,
+    /// The request ended, and not by a reset of its client.
+    answered: bool,
 }
 
 impl PhaseGuard {
@@ -351,7 +401,26 @@ impl PhaseGuard {
             _head_guard: head_guard,
             permit: None,
             idle_reg: None,
+            resets: None,
+            request: None,
+            answered: false,
         }
+    }
+
+    /// Counts the request in the reset budget of its connection if its client wasted a backend
+    /// connection.
+    fn counted_in(mut self, resets: Option<Arc<ResetBudget>>) -> PhaseGuard {
+        self.resets = resets;
+        self
+    }
+
+    /// The request is over for another reason than a reset of the client.
+    pub(crate) fn settled(&mut self) {
+        self.answered = true;
+    }
+
+    pub(crate) fn set_request(&mut self, request: Arc<RequestCount>) {
+        self.request = Some(request);
     }
 
     pub(crate) fn set_permit(&mut self, permit: OwnedSemaphorePermit) {
@@ -374,10 +443,16 @@ impl Drop for PhaseGuard {
         if let Some(progress) = &self.progress {
             progress.finish();
         }
+        if let (Some(resets), Some(request)) = (&self.resets, &self.request)
+            && request.wasted(self.answered)
+        {
+            resets.reset(std::time::Instant::now());
+        }
     }
 }
 
-/// Serves one accepted connection, HTTP/2 when it starts with the preface, else HTTP/1.1.
+/// Serves one accepted connection: HTTP/2 when it starts with the preface, or on an `HTTPS`
+/// listener when ALPN selected it, else HTTP/1.1.
 async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr, _active: Active) {
     let _ = tcp.set_nodelay(true);
     let sock = SockRef::from(&tcp);
@@ -387,19 +462,53 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
     let accepted = Instant::now();
     let mut stop = gateway.stop.subscribe();
     let abort = gateway.abort.subscribe();
-    let mut first = Vec::with_capacity(H2_PREFACE.len());
-    let h2 = tokio::select! {
-        detected = tokio::time::timeout_at(accepted + header, detect(&mut tcp, &mut first)) => {
-            match detected {
-                Ok(Some(h2)) => h2,
-                // EOF, an error, or the header deadline.
-                _ => return,
+    let is_https = gateway.config.https_ports.contains(&addr.port());
+    let (stream, h2, tls, sni, sni_listener) = if is_https {
+        // In a box: its 22 KiB would else stay in the task until the connection closes (GW-152).
+        match Box::pin(super::tls::accept(
+            &gateway.tls,
+            &gateway.state,
+            addr.port(),
+            tcp,
+            accepted + header,
+            stop.clone(),
+        ))
+        .await
+        {
+            Ok(hs) => {
+                gateway.state.tls_handshake("ok");
+                (
+                    Stream::server_tls(hs.stream),
+                    hs.h2,
+                    true,
+                    hs.sni,
+                    Some(Arc::<str>::from(hs.listener_name)),
+                )
+            }
+            Err(HandshakeErr::NoCertificate) => {
+                gateway.state.tls_handshake("no_certificate");
+                return;
+            }
+            Err(HandshakeErr::Failed) => {
+                gateway.state.tls_handshake("failed");
+                return;
             }
         }
-        _ = stop.wait_for(|stop| *stop) => return,
+    } else {
+        let mut first = Vec::with_capacity(H2_PREFACE.len());
+        let h2 = tokio::select! {
+            detected = tokio::time::timeout_at(accepted + header, detect(&mut tcp, &mut first)) => {
+                match detected {
+                    Ok(Some(h2)) => h2,
+                    // EOF, an error, or the header deadline.
+                    _ => return,
+                }
+            }
+            _ = stop.wait_for(|stop| *stop) => return,
+        };
+        (Stream::plain_with_prefix(tcp, first), h2, false, None, None)
     };
     let phase = watch::channel(Phase::Head(accepted)).0;
-    let stream = Stream::plain_with_prefix(tcp, first);
     #[cfg(test)]
     gateway
         .sockets
@@ -414,53 +523,59 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
     let ctx = Arc::new(Ctx {
         direction: Direction::Gateway,
         dst: addr,
-        tls: false,
-        sni: None,
+        tls,
+        mesh_tls: false,
+        peer: None,
+        sni,
         proxy: gateway.state.proxy().clone(),
         aborted: abort.clone(),
         refusals: gateway.state.refusals().clone(),
+        decision: None,
     });
     let progress = (!h2).then(|| Arc::new(Progress::default()));
-    let heads_bytes = h2.then(|| Arc::new(AtomicUsize::new(0)));
+    let heads = h2.then(Arc::<AtomicUsize>::default);
+    let resets = h2.then(|| Arc::new(ResetBudget::new(std::time::Instant::now())));
     let conn_idle = ConnIdle::new();
     let service = {
         let gateway = gateway.clone();
         let ctx = ctx.clone();
         let phase = phase.clone();
         let progress = progress.clone();
-        let heads_bytes = heads_bytes.clone();
+        let heads = heads.clone();
+        let resets = resets.clone();
         let conn_idle = conn_idle.clone();
+        let sni_listener = sni_listener.clone();
         service_fn(move |req: Request<Incoming>| {
-            let head_ok = match &heads_bytes {
-                Some(counter) => match HeadGuard::try_acquire(counter, req_head_bytes(&req)) {
-                    Some(guard) => Ok(Some(guard)),
-                    None => Err(()),
-                },
-                None => Ok(None),
+            let (head_guard, fits) = match &heads {
+                Some(share) => {
+                    let guard = HeadGuard::try_acquire(share, &req);
+                    let fits = guard.is_some();
+                    (guard, fits)
+                }
+                None => (None, true),
             };
-            let (guard, head_exceeded) = match head_ok {
-                Ok(hg) => (
-                    PhaseGuard::enter(phase.clone(), progress.clone(), hg),
-                    false,
-                ),
-                Err(()) => (
-                    PhaseGuard::enter(phase.clone(), progress.clone(), None),
-                    true,
-                ),
+            let guard = PhaseGuard::enter(phase.clone(), progress.clone(), head_guard)
+                .counted_in(resets.clone());
+            let admitted = if fits {
+                Ok((req, guard))
+            } else {
+                Err(super::route::refuse_head(
+                    &gateway, &ctx, req, protocol, guard,
+                ))
             };
             super::route::handle(
                 gateway.clone(),
                 ctx.clone(),
                 conn_idle.clone(),
-                req,
+                admitted,
                 protocol,
                 addr,
-                guard,
-                head_exceeded,
+                sni_listener.clone(),
             )
         })
     };
     let timers = Timers {
+        resets,
         phase: phase.clone(),
         header,
         idle,
@@ -530,11 +645,17 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
             )) = decided
             {
                 let status = if reason == Http1Reason::HeadTooLarge {
-                    431
+                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
                 } else {
-                    400
+                    StatusCode::BAD_REQUEST
                 };
-                exchange::refused_status(&ctx, request.as_ref(), status);
+                exchange::refused_status(&ctx, request.as_ref(), status.as_u16());
+                super::route::count_refusal(
+                    &gateway,
+                    status,
+                    Reason::InvalidRequest,
+                    std::time::Instant::now(),
+                );
                 let mut client = connection
                     .into_parts()
                     .io
@@ -582,6 +703,7 @@ async fn detect(tcp: &mut TcpStream, first: &mut Vec<u8>) -> Option<bool> {
 
 /// The phase of a connection and the timeouts its deadline follows.
 struct Timers {
+    resets: Option<Arc<ResetBudget>>,
     phase: watch::Sender<Phase>,
     header: Duration,
     idle: Duration,
@@ -591,7 +713,7 @@ struct Timers {
 }
 
 /// Drives `served` until it ends, the deadline of its phase passes (dropped), an active stream's
-/// idle timeout expires, the abort (dropped) or the end of the grace; at the stop it is shut down
+/// idle timeout expires, its reset budget is spent, the abort (dropped) or the end of the grace; at the stop it is shut down
 /// gracefully, once. Returns `true` when `served` ran to completion (so the caller can recover
 /// the stream).
 async fn drive<F: Future>(
@@ -633,11 +755,21 @@ async fn drive<F: Future>(
             }
         };
         let idle_changed = idle_notify.notified();
+        let resets_spent = async {
+            match &timers.resets {
+                Some(resets) => resets.spent().await,
+                None => pending().await,
+            }
+        };
         tokio::select! {
             _ = served.as_mut() => return true,
             // The phase moved: a new deadline.
             _ = phase.changed() => {}
             () = idle_changed => {}
+            () = resets_spent => {
+                tracing::info!("the client reset or did not end too many requests: its connection is closed");
+                return false;
+            }
             () = expired => {
                 let now = deadline(&phase.borrow(), timers.header, timers.idle);
                 if now.is_some_and(|due| due <= Instant::now()) {

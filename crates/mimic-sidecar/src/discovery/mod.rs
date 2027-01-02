@@ -24,17 +24,21 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use mimic_core::discovery::paths::Paths;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Limits, Report};
 use mimic_runtime::metrics::Metrics;
 
+use crate::mode::ModeState;
+
 pub(crate) use capture::{Capture, Meta, Reservation};
 pub use capture::{CaptureBudget, Tap};
 pub use config::DiscoveryConfig;
+pub(crate) use config::parse_names;
 pub use metrics::DiscoveryMetrics;
-pub(crate) use ship::controller_target;
 pub(crate) use ship::retry_after;
 pub use ship::{ShipConfig, Shipper, Target};
+pub(crate) use ship::{controller_server_name, controller_target};
 
 /// What the shipper and the recorder share (spec §7.2, "Shipping client").
 #[derive(Default)]
@@ -67,6 +71,7 @@ pub struct Discovery {
     tap: Tap,
     metrics: DiscoveryMetrics,
     reflection: Arc<OnceLock<Arc<reflection::Reflection>>>,
+    mode: Arc<OnceLock<ModeState>>,
 }
 
 impl Discovery {
@@ -81,7 +86,7 @@ impl Discovery {
         let (queue, records) = sync_channel(config.queue);
         let tap = Tap::new(queue, budget.clone(), metrics.clone());
         let reflection = Arc::new(OnceLock::new());
-        let recorder = recorder::Recorder::new(
+        let mut recorder = recorder::Recorder::new(
             report.clone(),
             egress.clone(),
             config.limits(),
@@ -90,6 +95,8 @@ impl Discovery {
             handoff.clone(),
             reflection.clone(),
         );
+        recorder.paths = Arc::new(Paths::new(config.paths.iter().map(String::as_str)));
+        let mode = recorder.mode.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::Builder::new()
             .name("mimic-discovery".into())
@@ -106,12 +113,18 @@ impl Discovery {
             tap,
             metrics,
             reflection,
+            mode,
         })
     }
 
     /// The handle the proxy captures exchanges with.
     pub fn tap(&self) -> Tap {
         self.tap.clone()
+    }
+
+    /// Follows the names to redact that `mode` holds (spec §7.11, #887); set once, at start.
+    pub fn follow(&self, mode: ModeState) {
+        let _ = self.mode.set(mode);
     }
 
     /// Enables gRPC server reflection for inbound `h2c` exchanges (spec §6.5).

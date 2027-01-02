@@ -1,6 +1,8 @@
 //! `MIMIC_DISCOVERY_*` variables (spec §10.3). An invalid value is a configuration error
 //! (exit 2).
 
+use mimic_core::discovery::paths::Paths;
+use mimic_core::discovery::redact::MAX_EXTRA_NAMES;
 use mimic_core::discovery::report::Limits;
 use mimic_runtime::config::{ConfigError, Env};
 
@@ -11,10 +13,12 @@ const SAMPLE_BUDGET_VAR: &str = "MIMIC_DISCOVERY_SAMPLE_BUDGET";
 const CAPTURE_BUDGET_VAR: &str = "MIMIC_DISCOVERY_CAPTURE_BUDGET";
 const QUEUE_VAR: &str = "MIMIC_DISCOVERY_QUEUE";
 const REDACT_NAMES_VAR: &str = "MIMIC_DISCOVERY_REDACT_NAMES";
+const PATHS_VAR: &str = "MIMIC_DISCOVERY_PATHS";
 
 const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * MIB;
-const MAX_REDACT_NAMES: usize = 64;
+/// The most names of the list of an egress pull (spec §7.7, #887).
+const MAX_LIST_NAMES: usize = 64;
 const MAX_REDACT_NAME_LEN: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +37,8 @@ pub struct DiscoveryConfig {
     pub queue: usize,
     /// Extra names redacted by name.
     pub redact_names: Vec<String>,
+    /// Declared paths (spec §6, #986).
+    pub paths: Vec<String>,
 }
 
 impl Default for DiscoveryConfig {
@@ -45,6 +51,7 @@ impl Default for DiscoveryConfig {
             capture_budget: 8 * MIB,
             queue: 1024,
             redact_names: Vec::new(),
+            paths: Vec::new(),
         }
     }
 }
@@ -60,6 +67,7 @@ impl DiscoveryConfig {
             capture_budget: size(env, CAPTURE_BUDGET_VAR, default.capture_budget)?,
             queue: number(env, QUEUE_VAR, default.queue, 1, 65_536)?,
             redact_names: redact_names(env)?,
+            paths: paths(env)?,
         })
     }
 
@@ -122,17 +130,34 @@ fn size(env: &Env, var: &str, default: usize) -> Result<usize, ConfigError> {
     }
 }
 
+fn paths(env: &Env) -> Result<Vec<String>, ConfigError> {
+    let value = env.optional(PATHS_VAR).unwrap_or_default();
+    Paths::parse(value)
+        .map(|paths| paths.entries().to_vec())
+        .map_err(|reason| ConfigError::Rejected {
+            var: PATHS_VAR.into(),
+            reason,
+        })
+}
+
 fn redact_names(env: &Env) -> Result<Vec<String>, ConfigError> {
     let Some(value) = env.optional(REDACT_NAMES_VAR) else {
         return Ok(Vec::new());
     };
+    parse_at_most(value, MAX_EXTRA_NAMES)
+        .map_err(|reason| ConfigError::invalid(REDACT_NAMES_VAR, value, reason))
+}
+
+/// The names of the comma-separated list of an egress pull.
+pub(crate) fn parse_names(value: &str) -> Result<Vec<String>, String> {
+    parse_at_most(value, MAX_LIST_NAMES)
+}
+
+/// The names of a comma-separated list of at most `max`.
+fn parse_at_most(value: &str, max: usize) -> Result<Vec<String>, String> {
     let names: Vec<String> = value.split(',').map(|n| n.trim().to_string()).collect();
-    if names.len() > MAX_REDACT_NAMES {
-        return Err(ConfigError::invalid(
-            REDACT_NAMES_VAR,
-            value,
-            format!("at most {MAX_REDACT_NAMES} names"),
-        ));
+    if names.len() > max {
+        return Err(format!("at most {max} names"));
     }
     let valid = |n: &String| {
         (1..=MAX_REDACT_NAME_LEN).contains(&n.len())
@@ -140,12 +165,8 @@ fn redact_names(env: &Env) -> Result<Vec<String>, ConfigError> {
                 .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
     };
     if let Some(bad) = names.iter().find(|n| !valid(n)) {
-        return Err(ConfigError::invalid(
-            REDACT_NAMES_VAR,
-            value,
-            format!(
-                "{bad:?}: a name is 1 to {MAX_REDACT_NAME_LEN} characters of a-z, 0-9, - and _"
-            ),
+        return Err(format!(
+            "{bad:?}: a name is 1 to {MAX_REDACT_NAME_LEN} characters of a-z, 0-9, - and _"
         ));
     }
     Ok(names)

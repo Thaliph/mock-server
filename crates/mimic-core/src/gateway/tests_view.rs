@@ -15,8 +15,9 @@ use crate::mesh::input::*;
 use crate::mesh::testkit::{
     backend, ep, http_svc, route_at, route_grant, slice, snapshot, to_backends,
 };
-use crate::mesh::view::{Limits, build as mesh_build, etag};
+use crate::mesh::view::{Limits, View, build as mesh_build, etag};
 
+const H2C: &str = "kubernetes.io/h2c";
 const GOLDEN: &str = include_str!("golden/gateway_view.json");
 
 fn prefix_match(value: &str) -> RouteMatch {
@@ -627,6 +628,169 @@ fn gw_45_errors_are_short() {
     assert!(err.len() <= 200, "err len {}", err.len());
 }
 
+const GOLDEN_HTTPS: &str = include_str!("golden/gateway_view_https.json");
+
+fn https_listener(name: &str, port: u16, hostname: Option<&str>, certs: &[&str]) -> ParentListener {
+    let mut l = parent_listener(name, port, hostname);
+    l.certificates = certs.iter().map(|c| (*c).to_string()).collect();
+    l
+}
+
+#[test]
+fn gw_106_https_certificates_golden_and_dedup() {
+    let mut s = snapshot();
+    s.services = vec![http_svc("shop", "store", "10.96.0.7")];
+    s.slices = vec![slice(
+        "shop",
+        "store-x7k2p",
+        "store",
+        1,
+        8080,
+        vec![ep("10.244.1.17", true)],
+    )];
+    s.gateways = vec![parent_gateway(
+        "shop",
+        "web",
+        vec![
+            parent_listener("http", 80, None),
+            https_listener(
+                "api",
+                443,
+                Some("api.example.com"),
+                &["api-tls", "api-tls", "old-tls"],
+            ),
+            https_listener("any", 443, None, &["web-tls"]),
+        ],
+    )];
+    s.routes = vec![gw_route(
+        "shop",
+        "store",
+        1,
+        3,
+        vec![gateway_parent(None, "web", None, None)],
+        &[],
+        vec![backend(None, "store", 80, None)],
+    )];
+    let got = built(&s);
+    assert_eq!(got.json, GOLDEN_HTTPS);
+    assert_eq!(
+        got.view.listeners[&443][0].certificates.as_deref(),
+        Some(&["api-tls".to_string(), "old-tls".to_string()][..])
+    );
+    assert_eq!(
+        got.view.listeners[&443][1].certificates.as_deref(),
+        Some(&["web-tls".to_string()][..])
+    );
+    assert!(got.view.listeners[&80][0].certificates.is_none());
+    let round_trip = GatewayView::from_json(&got.json).expect("valid HTTPS view");
+    assert_eq!(round_trip, got.view);
+    assert_eq!(round_trip.to_json(), got.json);
+    assert_eq!(etag(&round_trip.to_json()), got.etag);
+}
+
+#[test]
+fn gw_106_from_json_refuses_invalid_and_mixed_certificates() {
+    let base: Value = serde_json::from_str(GOLDEN_HTTPS).unwrap();
+    let assert_refused = |v: Value, label: &str| {
+        let err = GatewayView::from_json(&v.to_string()).expect_err(label);
+        assert!(
+            err.contains("certificates"),
+            "{label}: error must name certificates"
+        );
+    };
+
+    // Empty certificates list.
+    let mut v = base.clone();
+    v["listeners"]["443"][0]["certificates"] = json!([]);
+    assert_refused(v, "empty certificates");
+
+    // Boundary 64 accepted vs 65 refused (repeated within the 16-distinct view limit).
+    let mut v64 = base.clone();
+    let list64: Vec<String> = (0..64).map(|i| format!("c{}", i % 16)).collect();
+    v64["listeners"]["443"] = json!([{
+        "certificates": list64,
+        "hostname": "*",
+        "name": "any",
+        "routes": []
+    }]);
+    assert!(
+        GatewayView::from_json(&v64.to_string()).is_ok(),
+        "64 names (<=16 distinct) must be accepted"
+    );
+
+    let mut v65 = v64.clone();
+    let list65: Vec<String> = (0..65).map(|i| format!("c{}", i % 16)).collect();
+    v65["listeners"]["443"][0]["certificates"] = json!(list65);
+    assert_refused(v65, "65 certificate names");
+
+    // DNS-1123 subdomain boundary: 253 accepted vs 254 refused, plus 63 vs 64 label and bad chars.
+    let sub253 = format!("{}a", "a.".repeat(126));
+    assert_eq!(sub253.len(), 253);
+    let sub254 = format!("{}ab", "a.".repeat(126));
+    assert_eq!(sub254.len(), 254);
+    let label63 = "a".repeat(63);
+    let label64 = "a".repeat(64);
+    for ok_name in [sub253.as_str(), label63.as_str(), "a1-b2.c3"] {
+        let mut ok_v = base.clone();
+        ok_v["listeners"]["443"] = json!([{
+            "certificates": [ok_name],
+            "hostname": "*",
+            "name": "any",
+            "routes": []
+        }]);
+        assert!(
+            GatewayView::from_json(&ok_v.to_string()).is_ok(),
+            "valid certificate name boundary must succeed"
+        );
+    }
+    for bad_name in [
+        "../x",
+        "a/b",
+        "Web-tls",
+        "*.wild",
+        "*",
+        "-lead",
+        "trail-",
+        "a..b",
+        "",
+        sub254.as_str(),
+        label64.as_str(),
+    ] {
+        let mut bad_v = base.clone();
+        bad_v["listeners"]["443"][0]["certificates"] = json!([bad_name]);
+        assert_refused(bad_v, "invalid DNS-1123 certificate name");
+    }
+
+    // Distinct view names boundary: 16 distinct accepted vs 17 distinct refused across view.
+    let mut v16 = base.clone();
+    let d15: Vec<String> = (0..15).map(|i| format!("s{i}")).collect();
+    v16["listeners"]["443"][0]["certificates"] = json!(d15);
+    v16["listeners"]["443"][1]["certificates"] = json!(["s15"]);
+    assert!(
+        GatewayView::from_json(&v16.to_string()).is_ok(),
+        "16 distinct names across view must succeed"
+    );
+
+    let mut v17 = v16.clone();
+    v17["listeners"]["443"][1]["certificates"] = json!(["s15", "s16"]);
+    assert_refused(v17, "17 distinct names across view");
+
+    // Mixed port: one listener with certificates and one without (both orders).
+    let mut mix1 = base.clone();
+    mix1["listeners"]["443"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("certificates");
+    assert_refused(mix1, "mixed port: with then without certificates");
+
+    let mut mix2 = base.clone();
+    mix2["listeners"]["443"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("certificates");
+    assert_refused(mix2, "mixed port: without then with certificates");
+}
+
 fn any_gateway_snapshot() -> impl Strategy<Value = Snapshot> {
     let hosts = prop::sample::select(vec![
         "api.example.com",
@@ -674,6 +838,7 @@ fn any_gateway_snapshot() -> impl Strategy<Value = Snapshot> {
                 hostname: hostname.map(Into::into),
                 namespaces: ns,
                 http_route: true,
+                certificates: vec![],
             })
             .collect();
         s.gateways = vec![parent_gateway("shop", "web", ls)];
@@ -736,4 +901,130 @@ proptest! {
         prop_assert!(parsed.is_ok());
         prop_assert_eq!(parsed.unwrap().to_json(), b.json);
     }
+}
+
+#[test]
+fn gw_131_only_h2c_is_in_the_gateway_view() {
+    let plain = built(&fixture());
+    let with = |value: &str| {
+        let mut s = fixture();
+        s.services[0].ports[0].app_protocol = Some(value.into());
+        s
+    };
+    for value in ["https", "kubernetes.io/ws", ""] {
+        assert_eq!(built(&with(value)).json, plain.json, "{value}");
+    }
+
+    let s = with(H2C);
+    let b = built(&s);
+    let json: Value = serde_json::from_str(&b.json).unwrap();
+    assert_eq!(
+        json["services"]["shop/store"]["ports"]["80"],
+        json!({"appProtocol": H2C, "name": "http", "targetPort": "http"})
+    );
+    assert_eq!(
+        json["services"]["shop/cart"]["ports"]["80"]["appProtocol"],
+        Value::Null
+    );
+    assert_ne!(b.etag, plain.etag);
+    let read = GatewayView::from_json(&b.json).expect("the view reads back");
+    assert_eq!(read.to_json(), b.json);
+    for value in ["https", ""] {
+        let mut other = json.clone();
+        other["services"]["shop/store"]["ports"]["80"]["appProtocol"] = value.into();
+        assert!(GatewayView::from_json(&other.to_string()).is_err());
+    }
+
+    let mesh = mesh_build(&s, "shop", "web", Mode::Discovery, &Limits::default());
+    assert!(!mesh.json.contains("appProtocol"));
+    let mut mesh: Value = serde_json::from_str(&mesh.json).unwrap();
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_ok());
+    mesh["services"]["shop/store"]["ports"]["80"]["appProtocol"] = H2C.into();
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_err());
+}
+
+#[test]
+fn gw_143_a_view_with_a_redirect_reads_back_and_nothing_else_does() {
+    let mut s = fixture();
+    let rule = &mut s.routes[0].rules[0];
+    rule.backend_refs.clear();
+    rule.filters = vec![RouteFilter {
+        kind: "RequestRedirect".into(),
+        request_header_modifier: None,
+        response_header_modifier: None,
+        request_mirror: None,
+        request_redirect: Some(Redirect {
+            scheme: Some("https".into()),
+            status: Some(301),
+            ..Redirect::default()
+        }),
+    }];
+    let b = built(&s);
+    let read = GatewayView::from_json(&b.json).expect("the view reads back");
+    assert_eq!(read.to_json(), b.json);
+    let json: Value = serde_json::from_str(&b.json).unwrap();
+    // The routes of the listener without a hostname are oldest first.
+    let at = "/listeners/80/1/routes/0/rules/0";
+    let rule = json.pointer(at).unwrap();
+    assert_eq!(rule["backends"], json!([]));
+    assert_eq!(
+        rule["filters"],
+        json!({"redirect": {"scheme": "https", "status": 301}})
+    );
+
+    let with = |field: &str, value: Value| {
+        let mut json = json.clone();
+        json.pointer_mut(at).unwrap()[field] = value;
+        GatewayView::from_json(&json.to_string())
+    };
+    let redirect = |value: Value| with("filters", json!({"redirect": value}));
+    assert!(redirect(json!({"status": 308})).is_ok());
+    for bad in [
+        json!({}),
+        json!({"status": 300}),
+        json!({"status": 301, "scheme": "ftp"}),
+        json!({"status": 301, "hostname": "*.a.test"}),
+        json!({"status": 301, "hostname": "10.0.0.1"}),
+        json!({"status": 301, "hostname": "a.test\r\nx: y"}),
+        json!({"status": 301, "port": 0}),
+        json!({"status": 301, "path": {"type": "Other", "value": "/"}}),
+        json!({"status": 301, "path": {"type": "ReplaceFullPath", "value": "x"}}),
+        json!({"status": 301, "path": {"type": "ReplaceFullPath", "value": "/\r\n"}}),
+        json!({"status": 301, "other": 1}),
+    ] {
+        assert!(redirect(bad.clone()).is_err(), "{bad}");
+    }
+    let backend = json!([{"port": 80, "service": "shop/cart", "weight": 1}]);
+    assert!(with("backends", backend).is_err());
+    let mirrored = json!({
+        "mirrors": [{"denominator": 1, "numerator": 1, "port": 80, "service": "shop/cart"}],
+        "redirect": {"status": 301},
+    });
+    assert!(with("filters", mirrored).is_err());
+    let prefix = json!({"redirect": {
+        "path": {"type": "ReplacePrefixMatch", "value": "/x"}, "status": 301,
+    }});
+    assert!(with("filters", prefix.clone()).is_ok());
+    let mut two = json.clone();
+    let rule = two.pointer_mut(at).unwrap();
+    rule["filters"] = prefix;
+    let first = rule["matches"][0].clone();
+    rule["matches"].as_array_mut().unwrap().push(first);
+    assert!(GatewayView::from_json(&two.to_string()).is_err());
+
+    // A mesh view never holds a redirect.
+    let mut s = fixture();
+    s.routes = vec![route_at(
+        "shop",
+        "mesh",
+        1,
+        vec![crate::mesh::testkit::parent(None, "store", None)],
+        vec![to_backends(vec![])],
+    )];
+    let mesh = mesh_build(&s, "shop", "web", Mode::Discovery, &Limits::default());
+    let mut mesh: Value = serde_json::from_str(&mesh.json).unwrap();
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_ok());
+    mesh["services"]["shop/store"]["routes"][0]["rules"][0]["filters"] =
+        json!({"redirect": {"status": 301}});
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_err());
 }

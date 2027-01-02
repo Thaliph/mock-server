@@ -25,6 +25,8 @@ pub(crate) const EVICT_AFTER: Duration = Duration::from_secs(5 * 60);
 /// The `backend` of a `no-route` or `no-backend` answer, and of an `invalid-backend` one.
 pub(crate) const NO_BACKEND: &str = "none";
 pub(crate) const INVALID_BACKEND: &str = "invalid";
+/// The rule answered with a redirect (§7.10 "Redirects").
+pub(crate) const REDIRECT_BACKEND: &str = "redirect";
 
 /// The label of the endpoints past `MIMIC_METRICS_MAX_ENDPOINTS`, and of the routes past
 /// [`MAX_ROUTES`].
@@ -49,6 +51,10 @@ const MIRRORED: [&str; 4] = ["sent", "error", "skipped_body", "skipped_limit"];
 const SKIPS: [&str; 3] = ["exhausted", "method", "buffer"];
 /// Every `reason` of an ejection (spec §7.9 "Outlier detection").
 const EJECTIONS: [&str; 2] = ["consecutive_failures", "consecutive_5xx"];
+/// Every `cause` of a circuit breaker refusal (spec §7.9 "Circuit breaker", #1005).
+const BREAKER_CAUSES: [&str; 2] = ["max_requests", "all_ejected"];
+/// Every `cause` of an outlier restoration (spec §7.9 "Outlier detection", #1005).
+const RESTORATION_CAUSES: [&str; 2] = ["elapsed", "max_percent"];
 /// Every `kind` of a fault (spec §7.9 "Fault injection").
 pub(crate) const FAULT_KINDS: [&str; 2] = ["abort", "delay"];
 
@@ -87,6 +93,17 @@ struct InFlightLabels {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
 struct BackendLabels {
     backend: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct ServiceLabels {
+    service: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct CauseLabels {
+    backend: String,
+    cause: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
@@ -176,6 +193,16 @@ pub(crate) struct MeshMetrics {
     ejections: Family<ReasonLabels, Counter>,
     /// Endpoints ejected now, per backend of the view.
     ejected: Family<BackendLabels, Gauge>,
+    /// Configured `circuitBreaker.maxRequests` per caller pod and Service (#1005).
+    breaker_max_requests: Family<ServiceLabels, Gauge>,
+    /// Circuit breaker slots currently held per caller pod and Service (#1005).
+    breaker_active_slots: Family<ServiceLabels, Gauge>,
+    /// Active circuit breaker slots held past the response head while streaming (#1005).
+    breaker_streaming_slots: Family<ServiceLabels, Gauge>,
+    /// Requests refused with `breaker-open` per backend and cause (#1005).
+    breaker_refusals: Family<CauseLabels, Counter>,
+    /// Endpoints restored from outlier ejection per backend and cause (#1005).
+    outlier_restorations: Family<CauseLabels, Counter>,
     /// Faults injected by the Service whose policy injected them and kind; a series exists
     /// from its first count.
     faults: Family<FaultLabels, Counter>,
@@ -189,6 +216,8 @@ pub(crate) struct MeshMetrics {
     inbound_refusals: Family<Vec<(String, String)>, Counter>,
     slots: Mutex<Slots>,
     routes: Mutex<RouteSlots>,
+    /// Services tracked for breaker gauges, with the instant each left the view (#1005).
+    breaker_services: Mutex<BTreeMap<String, Option<Instant>>>,
     /// By backend label.
     series: RwLock<BTreeMap<String, Series>>,
     max_labels: usize,
@@ -210,12 +239,18 @@ impl MeshMetrics {
             mirrored: Family::default(),
             ejections: Family::default(),
             ejected: Family::default(),
+            breaker_max_requests: Family::default(),
+            breaker_active_slots: Family::default(),
+            breaker_streaming_slots: Family::default(),
+            breaker_refusals: Family::default(),
+            outlier_restorations: Family::default(),
             faults: Family::default(),
             stripped: Family::default(),
             unframed: Family::default(),
             inbound_refusals: Family::default(),
             slots: Mutex::new(Slots::default()),
             routes: Mutex::new(RouteSlots::default()),
+            breaker_services: Mutex::new(BTreeMap::new()),
             series: RwLock::new(BTreeMap::new()),
             max_labels,
         }
@@ -282,6 +317,31 @@ impl MeshMetrics {
             "mesh_ejected_endpoints",
             "Endpoints ejected now by outlier detection, by backend",
             self.ejected.clone(),
+        );
+        registry.register(
+            "mesh_breaker_max_requests",
+            "Configured circuitBreaker.maxRequests for this caller pod and Service",
+            self.breaker_max_requests.clone(),
+        );
+        registry.register(
+            "mesh_breaker_active_slots",
+            "Circuit breaker slots currently held by this caller pod for the Service",
+            self.breaker_active_slots.clone(),
+        );
+        registry.register(
+            "mesh_breaker_streaming_slots",
+            "Active circuit breaker slots held past the response head while streaming",
+            self.breaker_streaming_slots.clone(),
+        );
+        registry.register(
+            "mesh_breaker_refusals",
+            "Requests refused with breaker-open by this caller pod, by backend and cause",
+            self.breaker_refusals.clone(),
+        );
+        registry.register(
+            "mesh_outlier_restorations",
+            "Endpoints restored from outlier ejection by this caller pod, by backend and cause",
+            self.outlier_restorations.clone(),
         );
         registry.register(
             "mesh_faults",
@@ -433,6 +493,78 @@ impl MeshMetrics {
         });
     }
 
+    /// Registers a Service's breaker gauges when it enters the view and returns lock-free handles
+    /// for the request hot path (#1005).
+    pub(crate) fn breaker_service_seen(
+        &self,
+        service: &str,
+        max_requests: u32,
+    ) -> (Gauge, Gauge, Gauge) {
+        let mut services = self
+            .breaker_services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        services.insert(service.to_string(), None);
+        let labels = ServiceLabels {
+            service: service.to_string(),
+        };
+        let max_g = self.breaker_max_requests.get_or_create(&labels).clone();
+        max_g.set(i64::from(max_requests));
+        let active_g = self.breaker_active_slots.get_or_create(&labels).clone();
+        let streaming_g = self.breaker_streaming_slots.get_or_create(&labels).clone();
+        (max_g, active_g, streaming_g)
+    }
+
+    /// Marks an existing Service's breaker gauges as active in the current view (#1005).
+    pub(crate) fn breaker_service_active(&self, service: &str) {
+        let mut services = self
+            .breaker_services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        services.insert(service.to_string(), None);
+    }
+
+    /// Updates which Services are in the current view so departed breaker gauges evict after 5m.
+    pub(crate) fn services_in_view(&self, names: &BTreeSet<&str>, now: Instant) {
+        let mut services = self
+            .breaker_services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (name, left) in &mut *services {
+            if names.contains(name.as_str()) {
+                *left = None;
+            } else {
+                left.get_or_insert(now);
+            }
+        }
+    }
+
+    /// A request refused with `breaker-open` for `backend` and `cause` (#1005).
+    pub(crate) fn breaker_refusal(&self, backend: &str, cause: &'static str) {
+        debug_assert!(BREAKER_CAUSES.contains(&cause), "{cause}");
+        self.track_with(backend, None, None, || {
+            self.breaker_refusals
+                .get_or_create(&CauseLabels {
+                    backend: backend.to_string(),
+                    cause,
+                })
+                .inc();
+        });
+    }
+
+    /// An endpoint of `backend` restored from outlier ejection for `cause` (#1005).
+    pub(crate) fn restoration(&self, backend: &str, cause: &'static str) {
+        debug_assert!(RESTORATION_CAUSES.contains(&cause), "{cause}");
+        self.track_with(backend, None, None, || {
+            self.outlier_restorations
+                .get_or_create(&CauseLabels {
+                    backend: backend.to_string(),
+                    cause,
+                })
+                .inc();
+        });
+    }
+
     /// The series of a backend exists from the moment it is in the view, at 0.
     pub(crate) fn backend_seen(&self, service: &str, backend: &str) {
         let labels = BackendLabels {
@@ -552,6 +684,7 @@ impl MeshMetrics {
     pub(crate) fn evict(&self, now: Instant) {
         self.evict_backends(now);
         self.evict_routes(now);
+        self.evict_services(now);
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         let due: Vec<(String, SocketAddr)> = slots
             .map
@@ -605,6 +738,27 @@ impl MeshMetrics {
         }
     }
 
+    /// Removes the breaker gauges of the Services that left the view 5 minutes before `now`.
+    fn evict_services(&self, now: Instant) {
+        let mut services = self
+            .breaker_services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        services.retain(|service, left| {
+            let due = left.is_some_and(|at| now.saturating_duration_since(at) >= EVICT_AFTER);
+            if !due {
+                return true;
+            }
+            let labels = ServiceLabels {
+                service: service.clone(),
+            };
+            self.breaker_max_requests.remove(&labels);
+            self.breaker_active_slots.remove(&labels);
+            self.breaker_streaming_slots.remove(&labels);
+            false
+        });
+    }
+
     /// Removes the per-Service series of the backends that left the view 5 minutes before `now`.
     fn evict_backends(&self, now: Instant) {
         let mut all = self.series.write().unwrap_or_else(PoisonError::into_inner);
@@ -652,6 +806,18 @@ impl MeshMetrics {
                 self.ejections.remove(&ReasonLabels {
                     backend: backend.clone(),
                     reason,
+                });
+            }
+            for cause in BREAKER_CAUSES {
+                self.breaker_refusals.remove(&CauseLabels {
+                    backend: backend.clone(),
+                    cause,
+                });
+            }
+            for cause in RESTORATION_CAUSES {
+                self.outlier_restorations.remove(&CauseLabels {
+                    backend: backend.clone(),
+                    cause,
                 });
             }
             for outcome in RESULTS {
@@ -732,7 +898,10 @@ impl MeshMetrics {
                 })
                 .observe(elapsed.as_secs_f64());
         };
-        if matches!(call.backend, NO_BACKEND | INVALID_BACKEND) {
+        if matches!(
+            call.backend,
+            NO_BACKEND | INVALID_BACKEND | REDIRECT_BACKEND
+        ) {
             record(route);
         } else {
             let entry = (
@@ -1074,5 +1243,68 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_millis(500))
             .expect("steady-state track_with and request must take read lock only");
+    }
+
+    #[test]
+    fn cbr_37_breaker_and_restoration_metrics_are_bounded_and_evicted_after_leaving_view() {
+        let metrics = MeshMetrics::new(10);
+        let (max_g, active_g, streaming_g) = metrics.breaker_service_seen("shop/cart", 20);
+        active_g.inc();
+        active_g.inc();
+        streaming_g.inc();
+        max_g.set(20);
+        metrics.backend_seen("shop/cart", "shop/cart:80");
+        metrics.breaker_refusal("shop/cart:80", "max_requests");
+        metrics.breaker_refusal("shop/cart:80", "all_ejected");
+        metrics.restoration("shop/cart:80", "elapsed");
+        metrics.restoration("shop/cart:80", "max_percent");
+
+        let rendered = text(&metrics);
+        assert!(rendered.contains("mesh_breaker_max_requests{service=\"shop/cart\"} 20"));
+        assert!(rendered.contains("mesh_breaker_active_slots{service=\"shop/cart\"} 2"));
+        assert!(rendered.contains("mesh_breaker_streaming_slots{service=\"shop/cart\"} 1"));
+        assert!(rendered.contains(
+            "mesh_breaker_refusals_total{backend=\"shop/cart:80\",cause=\"max_requests\"} 1"
+        ));
+        assert!(rendered.contains(
+            "mesh_breaker_refusals_total{backend=\"shop/cart:80\",cause=\"all_ejected\"} 1"
+        ));
+        assert!(rendered.contains(
+            "mesh_outlier_restorations_total{backend=\"shop/cart:80\",cause=\"elapsed\"} 1"
+        ));
+        assert!(rendered.contains(
+            "mesh_outlier_restorations_total{backend=\"shop/cart:80\",cause=\"max_percent\"} 1"
+        ));
+
+        let now = Instant::now();
+        metrics.services_in_view(&BTreeSet::new(), now);
+        metrics.backend_left("shop/cart:80", now);
+        metrics.evict(now + EVICT_AFTER - Duration::from_secs(1));
+        assert!(
+            text(&metrics).contains("mesh_breaker_max_requests{service=\"shop/cart\"}"),
+            "series must remain before eviction window"
+        );
+        metrics.evict(now + EVICT_AFTER + Duration::from_secs(1));
+        let after = text(&metrics);
+        assert!(
+            !after.contains("mesh_breaker_max_requests{service=\"shop/cart\"}"),
+            "breaker max_requests series must be evicted"
+        );
+        assert!(
+            !after.contains("mesh_breaker_active_slots{service=\"shop/cart\"}"),
+            "breaker active_slots series must be evicted"
+        );
+        assert!(
+            !after.contains("mesh_breaker_streaming_slots{service=\"shop/cart\"}"),
+            "breaker streaming_slots series must be evicted"
+        );
+        assert!(
+            !after.contains("mesh_breaker_refusals_total{backend=\"shop/cart:80\""),
+            "breaker refusals series must be evicted"
+        );
+        assert!(
+            !after.contains("mesh_outlier_restorations_total{backend=\"shop/cart:80\""),
+            "outlier restorations series must be evicted"
+        );
     }
 }

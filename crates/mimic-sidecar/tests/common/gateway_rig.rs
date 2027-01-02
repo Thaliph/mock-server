@@ -1,21 +1,78 @@
 //! Helpers of the gateway role tests (GW-18 to GW-20): free ports, the process, raw HTTP/1
 //! answers and the kernel's view of the sockets.
 
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use mimic_runtime::testing::{Process, run_within, wait_status};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_mimic-sidecar");
 
-/// A port no socket holds now: bound on `0.0.0.0:0`, read, closed.
+/// A port that no socket holds, reserved for this test process.
+///
+/// It is below the ephemeral range (32768 and up), so no `:0` bind and no outgoing connection
+/// takes it between this call and the bind of the gateway. The lock file keeps a parallel test
+/// process off it until this one exits.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT: AtomicU16 = AtomicU16::new(10_000);
+    static HELD: Mutex<Vec<File>> = Mutex::new(Vec::new());
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(port < 32_768, "no free test port");
+        let path = std::env::temp_dir().join(format!("mimic-test-port-{port}"));
+        let Ok(lock) = File::create(path) else {
+            continue;
+        };
+        if lock.try_lock().is_ok() && TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            HELD.lock().unwrap().push(lock);
+            return port;
+        }
+    }
+}
+
+/// An address of this host that a gateway view accepts as an endpoint (not loopback, not
+/// link-local); IPv4 first.
+pub fn non_special_local_ip() -> Option<IpAddr> {
+    let addrs = nix::ifaddrs::getifaddrs().ok()?;
+    let mut v6 = None;
+    for ifa in addrs {
+        let Some(sa) = ifa.address else {
+            continue;
+        };
+        let ip = if let Some(s4) = sa.as_sockaddr_in() {
+            IpAddr::V4(s4.ip())
+        } else if let Some(s6) = sa.as_sockaddr_in6() {
+            IpAddr::V6(s6.ip())
+        } else {
+            continue;
+        };
+        let special = match ip {
+            IpAddr::V4(a) => {
+                a.is_unspecified()
+                    || a.is_loopback()
+                    || a.is_link_local()
+                    || a.is_broadcast()
+                    || a.is_multicast()
+            }
+            IpAddr::V6(a) => {
+                a.is_unspecified()
+                    || a.is_loopback()
+                    || a.is_unicast_link_local()
+                    || a.is_multicast()
+            }
+        };
+        if !special {
+            if ip.is_ipv4() {
+                return Some(ip);
+            }
+            v6.get_or_insert(ip);
+        }
+    }
+    v6
 }
 
 /// The comma-separated value of `MIMIC_GATEWAY_PORTS` for `ports`.
@@ -240,32 +297,113 @@ pub fn server_holds(port: u16, peers: &[u16], within: Duration) {
     });
 }
 
-/// Waits (at most `within`) until `n` connections to `port` are `ESTABLISHED` with both
-/// send (`tx_queue > 0`) and receive (`rx_queue > 0`) kernel queues stalled.
-pub fn server_stalled(port: u16, n: usize, within: Duration) {
-    wait_kernel_within(
-        &format!("{n} connections stalled on {port}"),
-        within,
-        || {
-            let sockets = tcp_sockets();
-            let listening = sockets
-                .iter()
-                .any(|&(l, _, state, _, rx)| l == port && state == LISTEN && rx == 0);
-            let held: Vec<_> = sockets
-                .iter()
-                .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
-                .collect();
-            listening && held.len() == n && held.iter().all(|&&(_, _, _, tx, rx)| tx > 0 && rx > 0)
-        },
-    );
+/// Kernel queue and accept-backlog snapshot for one listener port and client peer set.
+#[derive(Debug, Clone, Copy)]
+pub struct StallSnapshot {
+    pub listening: bool,
+    pub accept_backlog: u32,
+    pub established: usize,
+    pub tx_stalled: usize,
+    pub rx_stalled: usize,
+    pub both_stalled: usize,
+    pub sum_tx: u64,
+    pub sum_rx: u64,
+}
+
+impl StallSnapshot {
+    pub fn is_stalled(self, n: usize) -> bool {
+        self.listening
+            && self.accept_backlog == 0
+            && self.established == n
+            && self.both_stalled == n
+    }
+}
+
+/// Captures a peer-filtered snapshot of kernel queues on `port` for `peers`.
+pub fn server_stall_snapshot(port: u16, peers: &[u16]) -> StallSnapshot {
+    let sockets = tcp_sockets();
+    let listener = sockets
+        .iter()
+        .find(|&&(l, _, state, _, _)| l == port && state == LISTEN);
+    let (listening, accept_backlog) = match listener {
+        Some(&(_, _, _, _, rx)) => (true, rx),
+        None => (false, 0),
+    };
+    let mut snap = StallSnapshot {
+        listening,
+        accept_backlog,
+        established: 0,
+        tx_stalled: 0,
+        rx_stalled: 0,
+        both_stalled: 0,
+        sum_tx: 0,
+        sum_rx: 0,
+    };
+    for &(_, _, _, tx, rx) in sockets
+        .iter()
+        .filter(|&&(l, r, state, _, _)| l == port && state == ESTABLISHED && peers.contains(&r))
+    {
+        snap.established += 1;
+        if tx > 0 {
+            snap.tx_stalled += 1;
+        }
+        if rx > 0 {
+            snap.rx_stalled += 1;
+        }
+        if tx > 0 && rx > 0 {
+            snap.both_stalled += 1;
+        }
+        snap.sum_tx += u64::from(tx);
+        snap.sum_rx += u64::from(rx);
+    }
+    snap
+}
+
+/// Waits (at most `within`) until all `peers` on `port` are `ESTABLISHED` with both
+/// send (`tx_queue > 0`) and receive (`rx_queue > 0`) kernel queues stalled and an empty backlog.
+pub fn server_stalled(
+    port: u16,
+    peers: &[u16],
+    within: Duration,
+) -> Result<StallSnapshot, StallSnapshot> {
+    let deadline = Instant::now() + within;
+    loop {
+        let snap = server_stall_snapshot(port, peers);
+        if snap.is_stalled(peers.len()) {
+            return Ok(snap);
+        }
+        if Instant::now() >= deadline {
+            return Err(snap);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Returns `(sum_tx, sum_rx)` kernel queue bytes across all `ESTABLISHED` server sockets on
 /// `port`.
+#[allow(dead_code)]
 pub fn server_socket_queues(port: u16) -> (u64, u64) {
     tcp_sockets()
         .iter()
         .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
+        .fold((0u64, 0u64), |(tx_sum, rx_sum), &(_, _, _, tx, rx)| {
+            (tx_sum + u64::from(tx), rx_sum + u64::from(rx))
+        })
+}
+
+/// Returns `(sum_tx, sum_rx)` kernel queue bytes across `ESTABLISHED` sockets for `peers`.
+pub fn server_socket_queues_for(port: u16, peers: &[u16]) -> (u64, u64) {
+    let snap = server_stall_snapshot(port, peers);
+    (snap.sum_tx, snap.sum_rx)
+}
+
+/// Returns `(sum_tx, sum_rx)` kernel queue bytes across the `ESTABLISHED` sockets that this host
+/// opened to `ports`.
+#[allow(dead_code)]
+pub fn client_socket_queues(ports: &[u16]) -> (u64, u64) {
+    tcp_sockets()
+        .iter()
+        .filter(|&&(_, r, state, _, _)| state == ESTABLISHED && ports.contains(&r))
         .fold((0u64, 0u64), |(tx_sum, rx_sum), &(_, _, _, tx, rx)| {
             (tx_sum + u64::from(tx), rx_sum + u64::from(rx))
         })
@@ -281,18 +419,10 @@ pub fn server_queues_by_peer(port: u16) -> std::collections::HashMap<u16, (u32, 
         .collect()
 }
 
-/// True when `n` connections to `port` are `ESTABLISHED` with `tx_queue > 0 && rx_queue > 0` and
+/// True when all `peers` on `port` are `ESTABLISHED` with `tx_queue > 0 && rx_queue > 0` and
 /// an empty listener accept queue.
-pub fn server_is_stalled(port: u16, n: usize) -> bool {
-    let sockets = tcp_sockets();
-    let listening = sockets
-        .iter()
-        .any(|&(l, _, state, _, rx)| l == port && state == LISTEN && rx == 0);
-    let held: Vec<_> = sockets
-        .iter()
-        .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
-        .collect();
-    listening && held.len() == n && held.iter().all(|&&(_, _, _, tx, rx)| tx > 0 && rx > 0)
+pub fn server_is_stalled(port: u16, peers: &[u16]) -> bool {
+    server_stall_snapshot(port, peers).is_stalled(peers.len())
 }
 
 /// The connections from `peers` (client ports) to `port` that the server holds open now.
@@ -301,6 +431,19 @@ pub fn server_connections(port: u16, peers: &[u16]) -> usize {
         .iter()
         .filter(|&&(l, r, state, _, _)| l == port && state == ESTABLISHED && peers.contains(&r))
         .count()
+}
+
+/// Waits up to `within` until `server_connections(port, peers)` reaches 0.
+#[allow(dead_code)]
+pub fn wait_connections_drained(port: u16, peers: &[u16], within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if server_connections(port, peers) == 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server_connections(port, peers) == 0
 }
 
 fn wait_kernel(what: &str, cond: impl FnMut() -> bool) {

@@ -2,12 +2,17 @@
 //! every request `404` `no-route` until routing exists (#457), bounded for untrusted clients. It
 //! reads the common variables, `MIMIC_MAX_CONNECTIONS` and the `MIMIC_GATEWAY_*` ones only.
 
+pub mod certs;
+#[cfg(test)]
+mod certs_tests;
 pub mod config;
 pub mod follow;
 pub(crate) mod idle;
+pub(crate) mod resets;
 pub mod route;
 pub mod serve;
 pub mod state;
+pub mod tls;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
@@ -107,6 +112,13 @@ async fn run(common: CommonConfig, config: GatewayConfig) -> ExitCode {
         let state = gateway.state().clone();
         let stop = shutdown.clone();
         tokio::spawn(state.run_age(async move {
+            stop.wait().await;
+        }));
+    }
+    if !config.https_ports.is_empty() {
+        let certs = gateway.state().certs().clone();
+        let stop = shutdown.clone();
+        tokio::spawn(certs.run(async move {
             stop.wait().await;
         }));
     }

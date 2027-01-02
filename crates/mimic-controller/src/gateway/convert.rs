@@ -9,8 +9,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::DynamicObject;
 use mimic_core::gateway::accept::Acceptance;
 use mimic_core::gateway::input::{
-    DeploymentState, Gateway, GatewayClass, Infrastructure, Ingress, Listener, ObservedStatus,
-    RouteKind, ServiceState,
+    CertificateRef, DeploymentState, Gateway, GatewayClass, Infrastructure, Ingress, Listener,
+    ListenerTls, ObservedStatus, RouteKind, ServiceState,
 };
 use mimic_core::gateway::{
     CONTROLLER_NAME, GATEWAY_LABEL, MANAGED_BY, MANAGER, REPLICAS_ANNOTATION,
@@ -31,7 +31,9 @@ const SPEC_FIELDS: [&str; 6] = [
     "infrastructure",
 ];
 const INFRASTRUCTURE_FIELDS: [&str; 3] = ["labels", "annotations", "parametersRef"];
-/// `tls` is known and not read (#458).
+/// Fields of `spec.listeners[].tls` and `tls.certificateRefs[]` the converter reads (#458).
+const TLS_FIELDS: [&str; 3] = ["mode", "certificateRefs", "options"];
+const CERT_REF_FIELDS: [&str; 4] = ["group", "kind", "namespace", "name"];
 const LISTENER_FIELDS: [&str; 6] = [
     "name",
     "hostname",
@@ -111,7 +113,7 @@ pub fn parent_gateway(gw: &Gateway, acceptance: &Acceptance) -> ParentGateway {
         gw.listeners
             .iter()
             .zip(&acceptance.listeners)
-            .filter(|(_, la)| la.accepted.ok)
+            .filter(|(_, la)| la.served)
             .map(|(l, la)| ParentListener {
                 name: l.name.clone(),
                 port: l.port,
@@ -124,6 +126,17 @@ pub fn parent_gateway(gw: &Gateway, acceptance: &Acceptance) -> ParentGateway {
                     .supported_kinds
                     .iter()
                     .any(|k| k.group == GATEWAY_GROUP && k.kind == "HTTPRoute"),
+                certificates: if la.protocol == "HTTPS" {
+                    l.tls
+                        .as_ref()
+                        .and_then(|t| t.certificate_refs.as_deref())
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|r| r.name.clone())
+                        .collect()
+                } else {
+                    vec![]
+                },
             })
             .collect()
     } else {
@@ -244,6 +257,44 @@ fn listener(value: &Value, at: &str) -> Listener {
                 .collect()
         });
     }
+    let tls = value.get("tls").filter(|v| !v.is_null()).map(|tls| {
+        let tls_at = format!("{at}.tls");
+        unknown(tls, &tls_at, &TLS_FIELDS, out);
+        let certificate_refs = tls
+            .get("certificateRefs")
+            .and_then(Value::as_array)
+            .map(|refs| {
+                refs.iter()
+                    .enumerate()
+                    .map(|(j, c)| {
+                        unknown(
+                            c,
+                            &format!("{tls_at}.certificateRefs[{j}]"),
+                            &CERT_REF_FIELDS,
+                            out,
+                        );
+                        CertificateRef {
+                            group: text(c, "group").unwrap_or_default(),
+                            kind: text(c, "kind").unwrap_or_else(|| "Secret".into()),
+                            namespace: text(c, "namespace"),
+                            name: text(c, "name").unwrap_or_default(),
+                        }
+                    })
+                    .collect()
+            });
+        let mut option_keys: Vec<String> = tls
+            .get("options")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|o| o.keys().cloned())
+            .collect();
+        option_keys.sort();
+        ListenerTls {
+            mode: text(tls, "mode"),
+            certificate_refs,
+            option_keys,
+        }
+    });
     Listener {
         name: text(value, "name").unwrap_or_default(),
         hostname: text(value, "hostname"),
@@ -251,6 +302,7 @@ fn listener(value: &Value, at: &str) -> Listener {
         protocol: text(value, "protocol").unwrap_or_default(),
         allowed_from,
         kinds,
+        tls,
         unknown_fields,
     }
 }
@@ -325,13 +377,13 @@ fn seen<S>(meta: &ObjectMeta, digest: u64, state: S) -> Option<(Key, Seen<S>)> {
 /// A gateway Deployment: its replicas and generations.
 pub fn deployment(object: &Deployment) -> Option<(Key, Seen<DeploymentState>)> {
     let status = object.status.as_ref();
+    let count = |n: Option<i32>| n.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     let state = DeploymentState {
         generation: object.metadata.generation.unwrap_or(0),
         observed_generation: status.and_then(|s| s.observed_generation).unwrap_or(0),
-        available_replicas: status
-            .and_then(|s| s.available_replicas)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0),
+        available_replicas: count(status.and_then(|s| s.available_replicas)),
+        replicas: count(status.and_then(|s| s.replicas)),
+        updated_replicas: count(status.and_then(|s| s.updated_replicas)),
         replica_failure: status
             .and_then(|s| s.conditions.as_ref())
             .into_iter()

@@ -1131,4 +1131,162 @@ mod follow_ups {
         assert!(Plan::from_json(&json, MIN_PLAN).is_ok());
         assert!(p.skipped.is_empty());
     }
+
+    #[test]
+    fn ldt_22_default_isolation_allows_all_and_strict_rejects_unapproved_egress() {
+        use std::collections::BTreeSet;
+
+        use crate::load::isolation::{
+            IsolationInput, IsolationMode, IsolationSpec, IsolationViolation, check_isolation,
+            format_violations,
+        };
+        use crate::traffic::TcpPolicy;
+
+        let passthrough = vec![
+            "OTEL.internal:4317".to_string(),
+            "db.internal:5432".to_string(),
+        ];
+        let mirrors = vec!["demo/r->demo/canary".to_string()];
+        let default_spec = IsolationSpec::default();
+        assert_eq!(default_spec.mode, IsolationMode::Default);
+        assert!(
+            check_isolation(
+                &default_spec,
+                &IsolationInput {
+                    mock: false,
+                    tcp: TcpPolicy::Relay,
+                    passthrough: &passthrough,
+                    active_mirrors: &mirrors,
+                },
+            )
+            .is_empty(),
+            "default isolation must preserve existing behaviour"
+        );
+
+        let strict_spec = IsolationSpec {
+            mode: IsolationMode::Strict,
+            allowed_passthrough: BTreeSet::from([" otel.internal:4317 ".to_string()]),
+            allow_mirrors: false,
+        };
+        let violations = check_isolation(
+            &strict_spec,
+            &IsolationInput {
+                mock: false,
+                tcp: TcpPolicy::Relay,
+                passthrough: &passthrough,
+                active_mirrors: &mirrors,
+            },
+        );
+        assert_eq!(
+            violations,
+            vec![
+                IsolationViolation::NotMock,
+                IsolationViolation::TcpRelayAllowed,
+                IsolationViolation::UnapprovedPassthrough(vec!["db.internal:5432".to_string()]),
+                IsolationViolation::ActiveMirrors(vec!["demo/r->demo/canary".to_string()]),
+            ],
+            "strict isolation must report every violation deterministically"
+        );
+        let msg = format_violations(&violations);
+        assert!(
+            msg.contains("mock")
+                && msg.contains("tcp")
+                && msg.contains("passthrough")
+                && msg.contains("mirror"),
+            "formatted message must describe all violation classes: {msg}"
+        );
+
+        let clean = check_isolation(
+            &IsolationSpec {
+                mode: IsolationMode::Strict,
+                allowed_passthrough: BTreeSet::from(["otel.internal:4317".to_string()]),
+                allow_mirrors: true,
+            },
+            &IsolationInput {
+                mock: true,
+                tcp: TcpPolicy::Refuse,
+                passthrough: &["OTEL.internal:4317".to_string()],
+                active_mirrors: &mirrors,
+            },
+        );
+        assert!(
+            clean.is_empty(),
+            "strict isolation must allow refuse tcp, approved passthrough (case-insensitive), and opted-in mirrors: {clean:?}"
+        );
+    }
+
+    #[test]
+    fn ldt_23_weighted_coverage_weights_frequent_unreplayable_grpc_over_rare_http() {
+        let mut r = Report::new(Some("p".into()));
+        let mut grpc = Ex::new("POST", "/svc.Api/Hot", 200);
+        grpc.grpc = true;
+        for _ in 0..900 {
+            grpc.record(&mut r);
+        }
+        for i in 0..10 {
+            let ex = Ex::new("GET", &format!("/rare-{i}"), 200);
+            for _ in 0..10 {
+                ex.record(&mut r);
+            }
+        }
+        let planned = plan(&r, &spec());
+        assert_eq!(planned.skipped.get("grpc").copied(), Some(1));
+        assert_eq!(planned.coverage.total_exchanges, 1000);
+        assert_eq!(planned.coverage.covered_exchanges, 100);
+        assert_eq!(planned.coverage.skipped_exchanges, 900);
+        assert_eq!(
+            planned.coverage.skipped_by_reason.get("grpc").copied(),
+            Some(900)
+        );
+        assert_eq!(planned.coverage.coverage_permille, 100);
+        assert_eq!(planned.coverage.coverage_percent, 10.0);
+    }
+
+    #[test]
+    fn ldt_23_weighted_coverage_accounts_for_limit_plan_size_and_empty_report() {
+        let empty = plan(&Report::new(Some("p".into())), &spec());
+        assert_eq!(empty.coverage.total_exchanges, 0);
+        assert_eq!(empty.coverage.covered_exchanges, 0);
+        assert_eq!(empty.coverage.skipped_exchanges, 0);
+        assert_eq!(empty.coverage.coverage_permille, 0);
+        assert_eq!(empty.coverage.coverage_percent, 0.0);
+
+        let mut r = Report::new(Some("p".into()));
+        for _ in 0..80 {
+            Ex::new("GET", "/hot", 200).record(&mut r);
+        }
+        for _ in 0..20 {
+            Ex::new("GET", "/cold", 200).record(&mut r);
+        }
+        let mut limited = spec();
+        limited.max_endpoints = 1;
+        let planned = plan(&r, &limited);
+        assert_eq!(planned.coverage.total_exchanges, 100);
+        assert_eq!(planned.coverage.covered_exchanges, 80);
+        assert_eq!(planned.coverage.skipped_exchanges, 20);
+        assert_eq!(
+            planned.coverage.skipped_by_reason.get("limit").copied(),
+            Some(20)
+        );
+        assert_eq!(planned.coverage.coverage_permille, 800);
+
+        // Shrink by plan_size drops the endpoint and credits skipped_by_reason["plan_size"].
+        let mut big = Report::new(Some("p".into()));
+        let big_body = json!({"payload": "x".repeat(400)});
+        for _ in 0..50 {
+            Ex::new("POST", "/big", 200)
+                .json(&big_body)
+                .record(&mut big);
+        }
+        let shrunk = build(&big, &spec(), 64);
+        assert!(shrunk.plan.endpoints.is_empty());
+        assert_eq!(shrunk.coverage.total_exchanges, 50);
+        assert_eq!(shrunk.coverage.covered_exchanges, 0);
+        assert_eq!(shrunk.coverage.skipped_exchanges, 50);
+        assert_eq!(
+            shrunk.coverage.skipped_by_reason.get("plan_size").copied(),
+            Some(50)
+        );
+        assert_eq!(shrunk.coverage.coverage_permille, 0);
+    }
 }

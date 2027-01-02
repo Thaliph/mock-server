@@ -1,5 +1,7 @@
 //! The objects of an accepted Gateway (spec §7.10 "Generated objects").
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -85,6 +87,7 @@ pub fn objects(
         return None;
     }
     let ports = acceptance.ports();
+    let (https_ports, cert_secrets) = served_https(gw, acceptance);
     let metadata = json!({
         "labels": {
             MANAGED_BY: MANAGER,
@@ -127,6 +130,73 @@ pub fn objects(
             })
         })
         .collect();
+    let mut env = vec![
+        json!({"name": "MIMIC_CONTROLLER_CA", "value": literal(controller_ca)}),
+        json!({"name": "MIMIC_CONTROLLER_URL", "value": literal(&settings.controller_url)}),
+    ];
+    if !https_ports.is_empty() {
+        let https_ports_env = https_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        env.push(json!({"name": "MIMIC_GATEWAY_HTTPS_PORTS", "value": https_ports_env}));
+    }
+    env.extend([
+        json!({"name": "MIMIC_GATEWAY_NAME", "value": literal(&gw.name)}),
+        json!({"name": "MIMIC_GATEWAY_PORTS", "value": ports_env}),
+        json!({"name": "MIMIC_LOG", "value": literal(&settings.log)}),
+        json!({"name": "MIMIC_MAX_CONNECTIONS", "value": settings.max_connections.to_string()}),
+        json!({"name": "MIMIC_ROLE", "value": "gateway"}),
+    ]);
+    let mut volumes = vec![json!({
+        "name": "mimic-token",
+        "projected": {
+            "sources": [{
+                "serviceAccountToken": {
+                    "audience": "mimic.platform.io",
+                    "expirationSeconds": 3600,
+                    "path": "token",
+                }
+            }]
+        },
+    })];
+    let mut volume_mounts = vec![json!({
+        "mountPath": "/var/run/secrets/mimic.platform.io",
+        "name": "mimic-token",
+        "readOnly": true,
+    })];
+    for (idx, secret_name) in cert_secrets.iter().enumerate() {
+        let vol_name = format!("mimic-cert-{idx}");
+        volumes.push(json!({
+            "name": vol_name,
+            "secret": {
+                "defaultMode": 288,
+                "items": [
+                    {"key": "tls.crt", "path": "tls.crt"},
+                    {"key": "tls.key", "path": "tls.key"},
+                ],
+                "optional": true,
+                "secretName": secret_name,
+            },
+        }));
+        volume_mounts.push(json!({
+            "mountPath": format!("/var/run/mimic/certs/{secret_name}"),
+            "name": vol_name,
+            "readOnly": true,
+        }));
+    }
+    let mut pod_security_context = json!({
+        "runAsGroup": UID,
+        "runAsNonRoot": true,
+        "runAsUser": UID,
+        "seccompProfile": {"type": "RuntimeDefault"},
+        // Binds ports below 1024 without a capability; allowed by `restricted`.
+        "sysctls": [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "0"}],
+    });
+    if !cert_secrets.is_empty() {
+        pod_security_context["fsGroup"] = json!(UID);
+    }
     let deployment = json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -145,15 +215,7 @@ pub fn objects(
                     "automountServiceAccountToken": false,
                     "containers": [{
                         "command": [COMMAND],
-                        "env": [
-                            {"name": "MIMIC_CONTROLLER_CA", "value": literal(controller_ca)},
-                            {"name": "MIMIC_CONTROLLER_URL", "value": literal(&settings.controller_url)},
-                            {"name": "MIMIC_GATEWAY_NAME", "value": literal(&gw.name)},
-                            {"name": "MIMIC_GATEWAY_PORTS", "value": ports_env},
-                            {"name": "MIMIC_LOG", "value": literal(&settings.log)},
-                            {"name": "MIMIC_MAX_CONNECTIONS", "value": settings.max_connections.to_string()},
-                            {"name": "MIMIC_ROLE", "value": "gateway"},
-                        ],
+                        "env": env,
                         "image": settings.image,
                         "livenessProbe": {"httpGet": {"path": "/healthz", "port": ADMIN_PORT}},
                         "name": "gateway",
@@ -165,39 +227,17 @@ pub fn objects(
                             "capabilities": {"drop": ["ALL"]},
                             "readOnlyRootFilesystem": true,
                         },
-                        "volumeMounts": [{
-                            "mountPath": "/var/run/secrets/mimic.platform.io",
-                            "name": "mimic-token",
-                            "readOnly": true,
-                        }],
+                        "volumeMounts": volume_mounts,
                     }],
                     "enableServiceLinks": false,
-                    "securityContext": {
-                        "runAsGroup": UID,
-                        "runAsNonRoot": true,
-                        "runAsUser": UID,
-                        "seccompProfile": {"type": "RuntimeDefault"},
-                        // Binds ports below 1024 without a capability; allowed by `restricted`.
-                        "sysctls": [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "0"}],
-                    },
+                    "securityContext": pod_security_context,
                     "topologySpreadConstraints": [{
                         "labelSelector": {"matchLabels": selector},
                         "maxSkew": 1,
                         "topologyKey": "kubernetes.io/hostname",
                         "whenUnsatisfiable": "ScheduleAnyway",
                     }],
-                    "volumes": [{
-                        "name": "mimic-token",
-                        "projected": {
-                            "sources": [{
-                                "serviceAccountToken": {
-                                    "audience": "mimic.platform.io",
-                                    "expirationSeconds": 3600,
-                                    "path": "token",
-                                }
-                            }]
-                        },
-                    }],
+                    "volumes": volumes,
                 },
             },
         },
@@ -225,12 +265,37 @@ pub fn objects(
     })
 }
 
-/// The protocol of the first accepted listener on `port`, in lower case (`http`).
+/// Distinct ports and Secret names of the served `HTTPS` listeners, each sorted ascending.
+fn served_https<'a>(
+    gw: &'a Gateway,
+    acceptance: &Acceptance,
+) -> (BTreeSet<u16>, BTreeSet<&'a str>) {
+    let mut ports = BTreeSet::new();
+    let mut secrets = BTreeSet::new();
+    for (listener, state) in gw.listeners.iter().zip(&acceptance.listeners) {
+        if !state.served || state.protocol != "HTTPS" {
+            continue;
+        }
+        ports.insert(state.port);
+        if let Some(refs) = listener
+            .tls
+            .as_ref()
+            .and_then(|t| t.certificate_refs.as_deref())
+        {
+            for r in refs {
+                secrets.insert(r.name.as_str());
+            }
+        }
+    }
+    (ports, secrets)
+}
+
+/// The protocol of the first served listener on `port`, in lower case (`http`, `https`).
 fn protocol(acceptance: &Acceptance, port: u16) -> String {
     acceptance
         .listeners
         .iter()
-        .find(|l| l.accepted.ok && l.port == port)
+        .find(|l| l.served && l.port == port)
         .map(|l| l.protocol.to_ascii_lowercase())
         .unwrap_or_default()
 }

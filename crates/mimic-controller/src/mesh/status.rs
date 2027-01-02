@@ -1,7 +1,7 @@
 //! `status.conditions` of the `MimicConfig`s (spec §7, §7.2): computed by `mesh::policy` from
 //! each published snapshot and applied, by server-side apply with the field manager
-//! `mimic-mesh`, when it differs from what this replica applied last. Both replicas do it:
-//! equal applies change nothing in the cluster.
+//! `mimic-mesh`, when it differs from what the cluster holds. Both replicas do it, and each keeps
+//! the `lastTransitionTime` that it reads (spec §7.16).
 //!
 //! The `status.parents[]` of the `HTTPRoute`s (spec §7.9 "Routes") is written differently: the
 //! list is atomic and shared with the other controllers of the route, so it is a JSON merge patch
@@ -14,10 +14,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
-use mimic_core::condition::bounded;
-use mimic_core::gateway::attach::plan_parents;
-use mimic_core::mesh::input::{Route, Snapshot};
-use mimic_core::mesh::policy::{Condition, ConfigStatus, statuses};
+use mimic_core::gateway::attach::{is_mimic, plan_parents};
+use mimic_core::mesh::input::Route;
+#[cfg(test)]
+use mimic_core::mesh::policy::Condition;
+use mimic_core::mesh::policy::{ConfigStatus, statuses};
 use mimic_core::mesh::route::{Compiled, ParentStatus, compile};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
@@ -25,10 +26,12 @@ use tokio::time::Instant;
 
 use super::convert::Key;
 use super::hub::Hub;
+use crate::lenient::Lenient;
+use crate::written::Written;
 
 pub const FIELD_MANAGER: &str = "mimic-mesh";
 
-/// A failed apply is tried again after this long without a new publication.
+/// A failed apply is tried again after this long without another change.
 const RETRY: Duration = Duration::from_secs(30);
 
 /// Forced: `status.conditions` belongs to this manager alone, so a conflict is no second owner
@@ -65,7 +68,11 @@ impl StatusSink for KubeSink {
                 "v1alpha1",
                 "MimicConfig",
             ));
-            let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
+            let api = Api::<Lenient<DynamicObject>>::namespaced_with(
+                client.clone(),
+                namespace,
+                &resource,
+            );
             api.patch_status(name, &apply_params(), &Patch::Apply(body))
                 .await
                 .map(|_| ())
@@ -74,59 +81,83 @@ impl StatusSink for KubeSink {
     }
 }
 
-fn condition(kind: &str, c: &Condition, generation: i64) -> Value {
-    let message = bounded(&c.message);
-    let mut value = json!({
-        "type": kind,
-        "status": if c.ok { "True" } else { "False" },
-        "reason": c.reason,
-        "observedGeneration": generation,
-    });
-    if !message.is_empty() {
-        value["message"] = Value::String(message);
-    }
-    value
+/// The conditions of one `MimicConfig`; `observed` are those of the cluster, whose
+/// `lastTransitionTime` stays while the `status` does not change.
+fn conditions(status: &ConfigStatus, generation: i64, observed: &[Value], now: &str) -> Vec<Value> {
+    [
+        ("Accepted", &status.accepted),
+        ("ResolvedRefs", &status.resolved_refs),
+    ]
+    .into_iter()
+    .map(|(kind, condition)| {
+        let previous = observed.iter().find(|c| c["type"] == kind);
+        condition.to_json(kind, generation, previous, now)
+    })
+    .collect()
 }
 
 /// The object applied for one `MimicConfig`.
-fn body(name: &str, generation: i64, status: &ConfigStatus) -> Value {
+fn body(name: &str, conditions: &[Value]) -> Value {
     json!({
         "apiVersion": "mimic.platform.io/v1alpha1",
         "kind": "MimicConfig",
         "metadata": {"name": name},
-        "status": {"conditions": [
-            condition("Accepted", &status.accepted, generation),
-            condition("ResolvedRefs", &status.resolved_refs, generation),
-        ]},
+        "status": {"conditions": conditions},
     })
 }
 
-/// One pass over a snapshot: applies the statuses that differ from `last` (what was applied
-/// before). False when an apply failed: it is tried again at the next pass.
+/// What the writer of the `MimicConfig`s remembers between two passes.
+#[derive(Default)]
+pub struct ConfigState {
+    /// The `resourceVersion` an apply was computed from: the config is not decided again before the
+    /// watch delivers another one.
+    sent: BTreeMap<Key, String>,
+    written: Written,
+}
+
+/// One pass over the published snapshot: applies the conditions that differ from the cluster's
+/// (spec §7.4 "Mode applied", "Write only on change"). The same result waits
+/// [`crate::written::HOLD`] (§7.16).
+/// Returns when the next pass must run without another change.
 pub async fn pass(
-    snapshot: &Snapshot,
-    last: &mut BTreeMap<Key, Value>,
+    hub: &Hub,
+    state: &mut ConfigState,
     sink: &dyn StatusSink,
-) -> bool {
-    let statuses = statuses(snapshot);
-    let generations: BTreeMap<Key, i64> = snapshot
-        .configs
-        .iter()
-        .map(|c| ((c.namespace.clone(), c.name.clone()), c.generation))
-        .collect();
-    last.retain(|key, _| statuses.contains_key(key));
-    let mut all = true;
-    for (key, status) in &statuses {
-        let body = body(&key.1, generations.get(key).copied().unwrap_or(0), status);
-        if last.get(key) == Some(&body) {
+    now: &str,
+) -> Option<Instant> {
+    let published = hub.published();
+    let statuses = statuses(&published.snapshot);
+    state.sent.retain(|key, _| statuses.contains_key(key));
+    state.written.retain(|key| statuses.contains_key(key));
+    let mut again: Option<Instant> = None;
+    let mut wake = |at: Instant| again = Some(again.map_or(at, |before| before.min(at)));
+    for config in &published.snapshot.configs {
+        let key = (config.namespace.clone(), config.name.clone());
+        let (Some(status), Some(observed)) = (statuses.get(&key), hub.observed_config(&key)) else {
+            continue;
+        };
+        // The snapshot or the watch is behind the other: the next publication decides.
+        if observed.generation != config.generation
+            || state.sent.get(&key) == Some(&observed.resource_version)
+        {
+            continue;
+        }
+        let conditions = conditions(status, config.generation, &observed.conditions, now);
+        if conditions.iter().all(|c| observed.conditions.contains(c)) {
+            continue;
+        }
+        let body = body(&key.1, &conditions);
+        if let Some(due) = state.written.held(&key, &body["status"]) {
+            wake(due);
             continue;
         }
         match sink.apply(&key.0, &key.1, &body).await {
             Ok(()) => {
-                last.insert(key.clone(), body);
+                state.written.wrote(key.clone(), &body["status"]);
+                state.sent.insert(key, observed.resource_version);
             }
             Err(error) => {
-                all = false;
+                wake(Instant::now() + RETRY);
                 tracing::warn!(
                     namespace = key.0,
                     name = key.1,
@@ -136,29 +167,33 @@ pub async fn pass(
             }
         }
     }
-    all
+    again
 }
 
-/// Applies the statuses of every published snapshot, for ever.
+/// Applies the statuses for every publication and every config read, for ever.
 pub async fn run(hub: Arc<Hub>, sink: Arc<dyn StatusSink>) {
     let mut published = hub.subscribe();
-    let mut last = BTreeMap::new();
+    let mut observed = hub.config_changes();
+    let mut state = ConfigState::default();
     loop {
-        let current = published.borrow_and_update().clone();
-        let settled = !current.synced || pass(&current.snapshot, &mut last, &*sink).await;
-        if settled {
-            if published.changed().await.is_err() {
-                return;
-            }
-        } else {
-            tokio::select! {
-                changed = published.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
+        let synced = published.borrow_and_update().synced;
+        observed.borrow_and_update();
+        let again = match synced {
+            true => pass(&hub, &mut state, &*sink, &clock()).await,
+            false => None,
+        };
+        tokio::select! {
+            changed = published.changed() => {
+                if changed.is_err() {
+                    return;
                 }
-                () = tokio::time::sleep(RETRY) => {}
             }
+            changed = observed.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep_until(again.unwrap_or_else(Instant::now)), if again.is_some() => {}
         }
     }
 }
@@ -200,7 +235,11 @@ impl RouteSink for KubeRouteSink {
                 .get()
                 .ok_or_else(|| PatchError::Other("no Kubernetes client yet".into()))?;
             let resource = super::watch::gateway_api("v1", "HTTPRoute");
-            let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
+            let api = Api::<Lenient<DynamicObject>>::namespaced_with(
+                client.clone(),
+                namespace,
+                &resource,
+            );
             match api
                 .patch_status(name, &route_patch_params(), &Patch::Merge(body))
                 .await
@@ -229,6 +268,8 @@ pub struct RouteState {
     /// The routes whose patch failed, and when each may be tried again; present for as long as
     /// the streak lasts (one WARN per streak).
     failing: BTreeMap<Key, Instant>,
+    /// Mimic's entries of the last patch answered `ok`.
+    written: Written,
 }
 
 /// Only `status.parents` is replaced, by a merge patch (the other controllers' entries are in the
@@ -285,7 +326,8 @@ pub fn plan_route(
 }
 
 /// One pass over the published snapshot: one patch at a time, for each route whose entries differ
-/// from the cluster's. Returns when the next failed route may be tried again.
+/// from the cluster's. The same entries wait [`crate::written::HOLD`]. Returns when the next route
+/// that failed or waits may be tried again.
 pub async fn route_pass(
     hub: &Hub,
     state: &mut RouteState,
@@ -293,6 +335,7 @@ pub async fn route_pass(
     now: &str,
 ) -> Option<Instant> {
     let published = hub.published();
+    let mut held: Option<Instant> = None;
     if published.gateway_crd == Some(true) && !published.gateways_synced {
         return state.failing.values().min().copied();
     }
@@ -304,6 +347,7 @@ pub async fn route_pass(
         .collect();
     state.sent.retain(|key, _| keys.contains(key));
     state.failing.retain(|key, _| keys.contains(key));
+    state.written.retain(|key| keys.contains(key));
     for route in &snapshot.routes {
         let key = (route.namespace.clone(), route.name.clone());
         let Some(observed) = hub.observed_route(&key) else {
@@ -333,10 +377,17 @@ pub async fn route_pass(
             }
             Plan::TooMany => Some("status.parents would exceed 32 entries".to_string()),
             Plan::Write(parents) => {
+                let ours: Value = parents.iter().filter(|e| is_mimic(e)).cloned().collect();
+                if let Some(due) = state.written.held(&key, &ours) {
+                    state.failing.remove(&key);
+                    held = Some(held.map_or(due, |before| before.min(due)));
+                    continue;
+                }
                 let body = route_body(&observed.resource_version, &parents);
                 match sink.patch(&key.0, &key.1, &body).await {
                     Ok(()) => {
                         hub.count_route_status("ok");
+                        state.written.wrote(key.clone(), &ours);
                         state.sent.insert(key.clone(), observed.resource_version);
                         state.failing.remove(&key);
                         None
@@ -363,7 +414,7 @@ pub async fn route_pass(
             }
         }
     }
-    state.failing.values().min().copied()
+    state.failing.values().copied().chain(held).min()
 }
 
 /// RFC 3339, in seconds, of now.

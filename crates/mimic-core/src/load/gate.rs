@@ -61,19 +61,18 @@ pub fn targets(slices: &[EndpointSlice], deployment: &str) -> Vec<Target> {
 /// How far in the future a `:pulls` timestamp may be (clock skew between replicas).
 const SKEW_MS: u64 = 60_000;
 
-/// Whether `field` (`<mode> <ms>`) says `mock`, written within the window and not further
-/// than `SKEW_MS` ahead of `now_ms`.
+/// Whether `field` (`<mode> <ms>` or `<mode> <ms> <uid>`) says `mock`, written within the window
+/// and not further than `SKEW_MS` ahead of `now_ms`.
 fn pulled_mock(field: &str, now_ms: u64, window_ms: u64) -> bool {
-    field.split_once(' ').is_some_and(|(mode, at)| {
-        mode == Mode::Mock.as_str()
-            && at.parse::<u64>().is_ok_and(|at| {
-                at <= now_ms.saturating_add(SKEW_MS) && now_ms.saturating_sub(at) <= window_ms
-            })
+    crate::mock::parse_pull(field).is_some_and(|(mode, at, _)| {
+        mode == Mode::Mock
+            && at <= now_ms.saturating_add(SKEW_MS)
+            && now_ms.saturating_sub(at) <= window_ms
     })
 }
 
 /// The start gate: effective mode `mock`, a target, and every target pod's `:pulls` field
-/// (pod -> `<mode> <ms>`) says `mock` within the window.
+/// (pod -> `<mode> <ms>` or `<mode> <ms> <uid>`) says `mock` within the window.
 pub fn gate(
     mode: Mode,
     targets: &[Target],

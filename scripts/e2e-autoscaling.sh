@@ -84,6 +84,8 @@ metrics:
   podMonitor:
     interval: 5s
 monitoring:
+  grafana:
+    enabled: false
   prometheus:
     enabled: true
     queryFrom:

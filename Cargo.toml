@@ -1,9 +1,15 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"]
+
+# h2 with a copy of the decoded pseudo-header values and a limit on the field lines (spec §7.10,
+# "Header memory"). scripts/vendor-h2.py makes and checks the directory.
+[patch.crates-io]
+h2 = { path = "vendor/h2" }
 
 [workspace.package]
-version = "0.2.0-alpha.3"
+version = "1.0.0-beta.1.rc.1"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"

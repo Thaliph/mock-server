@@ -13,12 +13,16 @@ use super::policy::{
     MAX_FAULTS, MAX_RETRIES, MAX_SLOW_START_SECS, Policy, Winners, consents, contract, effective,
 };
 use super::route::{
-    Compiled, MatchView, ModifierView, RouteView, RuleView, compile, refused_header,
+    Compiled, MatchView, ModifierView, RouteView, RuleView, check_redirect, compile, refused_header,
 };
 use crate::Mode;
 
-/// The view format this code writes and reads.
+/// The view format this code writes and reads by default.
 pub const FORMAT: u32 = 1;
+/// The view format with pod identities, pending addresses, TLS mode and strict Services (§7.13).
+pub const FORMAT_2: u32 = 2;
+/// Maximum number of `plainPorts` in `tls` (§7.13 "One workload").
+pub const MAX_PLAIN_PORTS: usize = 16;
 
 /// How many skipped Services `Built::skipped` names.
 pub const MAX_SKIPPED_NAMES: usize = 16;
@@ -41,9 +45,26 @@ impl Default for Limits {
     }
 }
 
+/// An `appProtocol` of a Service port with an effect (§7.10): the other values are not in a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppProtocol {
+    /// HTTP/2 with prior knowledge.
+    #[serde(rename = "kubernetes.io/h2c")]
+    H2c,
+}
+
+impl AppProtocol {
+    pub fn of(value: &str) -> Option<AppProtocol> {
+        (value == "kubernetes.io/h2c").then_some(AppProtocol::H2c)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PortView {
+    /// Only in a gateway view (§7.10, #816).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_protocol: Option<AppProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub target_port: TargetPort,
@@ -59,6 +80,15 @@ pub struct EndpointView {
     pub zone: Option<String>,
 }
 
+/// `tls` in a mesh view of format 2 (§7.13 "The view, format 2").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TlsView {
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plain_ports: Vec<u16>,
+}
+
 /// Field order is alphabetical: the JSON is canonical (sorted keys).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +101,9 @@ pub struct ServiceView {
     /// Oldest route first; absent when none applies (spec §7.9 "Routes").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteView>,
+    /// `true` when the Service is strict (format 2 only); absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
 }
 
 /// Field order is alphabetical: the JSON is canonical (sorted keys).
@@ -84,9 +117,18 @@ pub struct View {
     pub cluster: String,
     pub format: u32,
     pub generations: BTreeMap<String, i64>,
+    /// Format 2 only: namespace -> {ip -> application}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identities: Option<BTreeMap<String, BTreeMap<IpAddr, String>>>,
     pub mesh: bool,
     pub mode: String,
+    /// Format 2 only: namespace -> sorted pending pod addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<BTreeMap<String, Vec<IpAddr>>>,
     pub services: BTreeMap<String, ServiceView>,
+    /// Format 2 only: effective mode and open plain ports of the caller's workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsView>,
 }
 
 impl View {
@@ -96,17 +138,47 @@ impl View {
         serde_json::to_string(self).unwrap_or_default()
     }
 
-    /// Reads a view, refusing what `build` never writes (MSH-12).
+    /// Reads a view, refusing what `build` never writes (MSH-12, MTL-38).
     pub fn from_json(text: &str, limits: &Limits) -> Result<View, String> {
         if text.len() > limits.max_view_bytes {
             return Err(format!("view over {} bytes", limits.max_view_bytes));
         }
         let mut view: View = serde_json::from_str(text).map_err(|e| short(&e.to_string()))?;
-        if view.format != FORMAT {
+        if view.format != FORMAT && view.format != FORMAT_2 {
             return Err(format!("unsupported view format {}", view.format));
         }
         if view.mode.parse::<Mode>().is_err() {
             return Err("unknown mode".into());
+        }
+        check_identities_pending(
+            view.format,
+            view.identities.as_ref(),
+            view.pending.as_ref(),
+            |_| false,
+        )?;
+        if view.format == FORMAT {
+            if view.tls.is_some() {
+                return Err("tls in a view of format 1".into());
+            }
+            if view.services.values().any(|s| s.strict) {
+                return Err("strict in a view of format 1".into());
+            }
+        } else {
+            let Some(tls) = &view.tls else {
+                return Err("missing tls in a view of format 2".into());
+            };
+            if tls.mode.parse::<super::tls::TlsMode>().is_err() {
+                return Err("unknown tls mode".into());
+            }
+            if tls.plain_ports.len() > MAX_PLAIN_PORTS {
+                return Err(format!("plainPorts over {MAX_PLAIN_PORTS}"));
+            }
+            let mut seen_ports = BTreeSet::new();
+            for &port in &tls.plain_ports {
+                if port == 0 || !seen_ports.insert(port) {
+                    return Err("invalid or duplicate port in plainPorts".into());
+                }
+            }
         }
         if let Some(contract) = view.admission {
             if !view.mesh {
@@ -133,6 +205,9 @@ impl View {
         }
         for (key, service) in &view.services {
             check_service(key, service)?;
+            if service.ports.values().any(|p| p.app_protocol.is_some()) {
+                return Err("a mesh service port holds appProtocol".into());
+            }
         }
         check_routes(&view)?;
         for service in view.services.values_mut() {
@@ -143,13 +218,90 @@ impl View {
         Ok(view)
     }
 
-    /// Endpoints over all Services and ports.
+    /// What the bound on the endpoints counts: the endpoints of the Services, and the entries of
+    /// `identities` and `pending` of format 2 (spec §7.13 "Bounds").
     pub fn endpoint_count(&self) -> usize {
+        self.service_endpoint_count()
+            + identities_pending_count(self.identities.as_ref(), self.pending.as_ref())
+    }
+
+    /// The endpoints over all Services and ports (`mimic_mesh_view_endpoints`).
+    pub fn service_endpoint_count(&self) -> usize {
         self.services
             .values()
             .map(ServiceView::endpoint_count)
             .sum()
     }
+}
+
+pub(crate) fn identities_pending_count(
+    identities: Option<&BTreeMap<String, BTreeMap<IpAddr, String>>>,
+    pending: Option<&BTreeMap<String, Vec<IpAddr>>>,
+) -> usize {
+    let ids: usize = identities
+        .into_iter()
+        .flat_map(|m| m.values())
+        .map(BTreeMap::len)
+        .sum();
+    let pend: usize = pending
+        .into_iter()
+        .flat_map(|m| m.values())
+        .map(Vec::len)
+        .sum();
+    ids + pend
+}
+
+pub(crate) fn valid_app(app: &str) -> bool {
+    !app.is_empty() && app != "mimic_load" && crate::asset::subdomain(app)
+}
+
+pub(crate) fn check_identities_pending(
+    format: u32,
+    identities: Option<&BTreeMap<String, BTreeMap<IpAddr, String>>>,
+    pending: Option<&BTreeMap<String, Vec<IpAddr>>>,
+    reject_ip: impl Fn(IpAddr) -> bool,
+) -> Result<(), String> {
+    if format == FORMAT {
+        if identities.is_some() || pending.is_some() {
+            return Err("identities or pending in a view of format 1".into());
+        }
+        return Ok(());
+    }
+    let (Some(ids), Some(pend)) = (identities, pending) else {
+        return Err("missing identities or pending in a view of format 2".into());
+    };
+    for (ns, map) in ids {
+        if ns.is_empty() {
+            return Err("empty namespace in identities".into());
+        }
+        for (&ip, app) in map {
+            if reject_ip(ip) {
+                return Err("special address in identities".into());
+            }
+            if !valid_app(app) {
+                return Err("invalid application in identities".into());
+            }
+        }
+    }
+    for (ns, list) in pend {
+        if ns.is_empty() {
+            return Err("empty namespace in pending".into());
+        }
+        let mut seen = BTreeSet::new();
+        let ns_ids = ids.get(ns);
+        for &ip in list {
+            if reject_ip(ip) {
+                return Err("special address in pending".into());
+            }
+            if !seen.insert(ip) {
+                return Err("duplicate address in pending".into());
+            }
+            if ns_ids.is_some_and(|m| m.contains_key(&ip)) {
+                return Err("address present in both identities and pending".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ServiceView {
@@ -184,7 +336,8 @@ pub(super) const MAX_MATCHES: usize = 64;
 pub(super) const MAX_ITEMS: usize = 16;
 pub(super) const MAX_WEIGHT: u32 = 1_000_000;
 const MAX_VALUE_BYTES: usize = 4096;
-const MAX_PATH_BYTES: usize = 1024;
+/// A path of a match or of a redirect.
+pub(super) const MAX_PATH_BYTES: usize = 1024;
 /// A header name (RTE-45); `Table` and the modifiers never hold more.
 const MAX_NAME_BYTES: usize = 256;
 const METHODS: [&str; 9] = [
@@ -241,6 +394,9 @@ fn check_routes(view: &View) -> Result<(), String> {
                 return Err(format!("route over {MAX_RULES} rules"));
             }
             for rule in &route.rules {
+                if rule.filters.as_ref().is_some_and(|f| f.redirect.is_some()) {
+                    return Err("a mesh route holds a redirect".into());
+                }
                 check_rule(rule, &held)?;
             }
         }
@@ -368,6 +524,9 @@ pub(crate) fn check_rule(rule: &RuleView, held: &dyn Fn(&str, u16) -> bool) -> R
         {
             check_modifier(modifier)?;
         }
+        if let Some(redirect) = &filters.redirect {
+            check_redirect(rule, redirect)?;
+        }
     }
     Ok(())
 }
@@ -416,11 +575,16 @@ pub(crate) fn short(message: &str) -> String {
     message[..end].to_string()
 }
 
-/// The ETag of canonical bytes: `"1-<sha256 hex>"`.
-pub fn etag(json: &str) -> String {
+/// The ETag of canonical bytes: `"<format>-<sha256 hex>"`.
+pub fn etag_for(format: u32, json: &str) -> String {
     let digest = Sha256::digest(json.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("\"{FORMAT}-{hex}\"")
+    format!("\"{format}-{hex}\"")
+}
+
+/// The ETag of canonical bytes for format 1: `"1-<sha256 hex>"`.
+pub fn etag(json: &str) -> String {
+    etag_for(FORMAT, json)
 }
 
 /// The key of a Service in a view; the one place that could prefix a cluster (design §16).
@@ -436,6 +600,8 @@ pub struct Built {
     pub etag: String,
     /// Services left out because of a bound.
     pub truncated: usize,
+    /// Distinct marked pods left out because a Service did not fit the bounds (format 2).
+    pub identities_truncated: usize,
     /// Keys of the first Services left out (at most `MAX_SKIPPED_NAMES`), in order.
     pub skipped: Vec<String>,
     /// `<namespace>/<name>` of the first routes left out of a Service because they name a
@@ -495,6 +661,7 @@ pub(crate) fn service_view(lookup: &Lookup<'_>, service: &Service, policy: Polic
     let mut endpoints = BTreeMap::new();
     for port in &service.ports {
         ports.entry(port.port).or_insert_with(|| PortView {
+            app_protocol: None,
             name: port.name.clone().filter(|n| !n.is_empty()),
             target_port: port.target_port.clone(),
         });
@@ -537,6 +704,7 @@ pub(crate) fn service_view(lookup: &Lookup<'_>, service: &Service, policy: Polic
         policy,
         ports,
         routes: Vec::new(),
+        strict: false,
     }
 }
 
@@ -575,7 +743,7 @@ fn scoped_routes<'a, 'b>(
     pick(&service.namespace)
 }
 
-/// The view of deployment `deployment` of `namespace` (spec §7.9).
+/// The view of deployment `deployment` of `namespace` in format 1 (spec §7.9).
 pub fn build(
     snapshot: &Snapshot,
     namespace: &str,
@@ -583,6 +751,19 @@ pub fn build(
     mode: Mode,
     limits: &Limits,
 ) -> Built {
+    build_format(snapshot, namespace, deployment, mode, limits, FORMAT)
+}
+
+/// The view of deployment `deployment` of `namespace` in `format` (`FORMAT` or `FORMAT_2`).
+pub fn build_format(
+    snapshot: &Snapshot,
+    namespace: &str,
+    deployment: &str,
+    mode: Mode,
+    limits: &Limits,
+    format: u32,
+) -> Built {
+    let is_v2 = format == FORMAT_2;
     let winners = Winners::new(&snapshot.configs);
     let own = winners.get(TargetKind::Deployment, namespace, deployment);
     let mesh = own.and_then(|c| c.mesh_enabled).unwrap_or(true);
@@ -590,11 +771,14 @@ pub fn build(
         // Set before the empty view is measured: it counts in `max_view_bytes`.
         admission: if mesh { contract(own) } else { None },
         cluster: snapshot.cluster.clone(),
-        format: FORMAT,
+        format: if is_v2 { FORMAT_2 } else { FORMAT },
         generations: BTreeMap::new(),
+        identities: is_v2.then(BTreeMap::new),
         mesh,
         mode: mode.as_str().to_string(),
+        pending: is_v2.then(BTreeMap::new),
         services: BTreeMap::new(),
+        tls: is_v2.then(|| effective_tls(snapshot.tls_mode, own)),
     };
     if let Some(c) = own {
         view.generations.insert(
@@ -602,19 +786,21 @@ pub fn build(
             c.generation,
         );
     }
-    if !view.mesh {
+    if !view.mesh && !is_v2 {
         view.generations.clear();
         let json = view.to_json();
         return Built {
-            etag: etag(&json),
+            etag: etag_for(format, &json),
             view,
             json,
             truncated: 0,
+            identities_truncated: 0,
             skipped: Vec::new(),
             skipped_routes: Vec::new(),
         };
     }
     let lookup = Lookup::new(snapshot);
+    let join_ctx = is_v2.then(|| JoinContext::new(snapshot, Some(namespace), |_| true));
     // Priority order: the Services of the namespace by name, then the declared destinations
     // that exist and consent, by key.
     let mut candidates: Vec<&Service> = lookup
@@ -637,16 +823,21 @@ pub fn build(
             .filter_map(|key| lookup.services.get(key).copied()),
     );
 
-    let mut entries: Vec<RouteEntry> = snapshot
-        .routes
-        .iter()
-        .map(|route| RouteEntry {
-            route,
-            compiled: compile(route, &snapshot.services, snapshot.grants.as_deref()),
-        })
-        .filter(|e| e.compiled.programmed)
-        .collect();
-    entries.sort_by_key(|e| (e.route.created, e.key()));
+    let entries: Vec<RouteEntry> = if view.mesh {
+        let mut list: Vec<RouteEntry> = snapshot
+            .routes
+            .iter()
+            .map(|route| RouteEntry {
+                route,
+                compiled: compile(route, &snapshot.services, snapshot.grants.as_deref()),
+            })
+            .filter(|e| e.compiled.programmed)
+            .collect();
+        list.sort_by_key(|e| (e.route.created, e.key()));
+        list
+    } else {
+        Vec::new()
+    };
 
     let empty = view.to_json().len();
     let mut fit = Fit {
@@ -654,14 +845,27 @@ pub fn build(
         endpoints: 0,
         skipped: Vec::new(),
         truncated: 0,
+        identities_truncated: 0,
     };
     let mut in_scope = BTreeSet::new();
     for service in &candidates {
         let key = service_key(&service.namespace, &service.name);
         in_scope.insert(key.clone());
-        let mut routes = scoped_routes(&entries, service, namespace);
+        let mut routes = if view.mesh {
+            scoped_routes(&entries, service, namespace)
+        } else {
+            Vec::new()
+        };
         routes.retain(|e| e.compiled.view_for(&key).is_some());
-        fit.add(&mut view, limits, &winners, &lookup, service, &routes);
+        fit.add(
+            &mut view,
+            limits,
+            &winners,
+            &lookup,
+            service,
+            &routes,
+            join_ctx.as_ref(),
+        );
     }
 
     // The closure (depth 1): what the routes of the view name and the view does not hold yet,
@@ -681,7 +885,15 @@ pub fn build(
             .split_once('/')
             .and_then(|k| lookup.services.get(&k).copied());
         if let Some(service) = service {
-            fit.add(&mut view, limits, &winners, &lookup, service, &[]);
+            fit.add(
+                &mut view,
+                limits,
+                &winners,
+                &lookup,
+                service,
+                &[],
+                join_ctx.as_ref(),
+            );
         }
     }
 
@@ -706,12 +918,368 @@ pub fn build(
     }
     let json = view.to_json();
     Built {
-        etag: etag(&json),
+        etag: etag_for(view.format, &json),
         view,
         json,
         truncated: fit.truncated,
+        identities_truncated: fit.identities_truncated,
         skipped: fit.skipped,
         skipped_routes: skipped_routes.into_iter().take(MAX_SKIPPED_NAMES).collect(),
+    }
+}
+
+fn effective_tls(cluster: super::tls::TlsMode, own: Option<&super::input::Config>) -> TlsView {
+    if cluster == super::tls::TlsMode::Off {
+        return TlsView {
+            mode: "off".to_string(),
+            plain_ports: Vec::new(),
+        };
+    }
+    let spec = own.and_then(|c| c.mesh_tls.as_ref());
+    let mode = spec
+        .and_then(|t| t.mode)
+        .map_or(cluster, |m| m.max(cluster));
+    let mut ports: BTreeSet<u16> = BTreeSet::new();
+    if let Some(spec) = spec {
+        for &p in &spec.plain_ports {
+            if p != 0 {
+                ports.insert(p);
+            }
+        }
+    }
+    TlsView {
+        mode: mode.as_str().to_string(),
+        plain_ports: ports.into_iter().take(MAX_PLAIN_PORTS).collect(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IpState<'a> {
+    /// At least one referenced pod is missing from the cache (or has a different UID).
+    Pending,
+    /// At least one referenced pod has both marks: newest `created`, then highest `uid`.
+    Marked {
+        created: i64,
+        uid: &'a str,
+        app: &'a str,
+    },
+    /// Every referenced pod is in the cache without both marks (or no `targetRef`).
+    Unmarked,
+}
+
+fn merge_ip_state<'a>(cur: IpState<'a>, next: IpState<'a>) -> IpState<'a> {
+    match (cur, next) {
+        (IpState::Pending, _) | (_, IpState::Pending) => IpState::Pending,
+        (
+            IpState::Marked {
+                created: c1,
+                uid: u1,
+                app: a1,
+            },
+            IpState::Marked {
+                created: c2,
+                uid: u2,
+                app: a2,
+            },
+        ) => {
+            if (c2, u2) > (c1, u1) {
+                IpState::Marked {
+                    created: c2,
+                    uid: u2,
+                    app: a2,
+                }
+            } else {
+                IpState::Marked {
+                    created: c1,
+                    uid: u1,
+                    app: a1,
+                }
+            }
+        }
+        (m @ IpState::Marked { .. }, IpState::Unmarked)
+        | (IpState::Unmarked, m @ IpState::Marked { .. }) => m,
+        (IpState::Unmarked, IpState::Unmarked) => IpState::Unmarked,
+    }
+}
+
+pub(crate) struct ServiceJoin {
+    pub(crate) identities: Vec<(String, IpAddr, String)>,
+    pub(crate) pending: Vec<(String, IpAddr)>,
+    pub(crate) marked_pods: usize,
+    pub(crate) strict: bool,
+}
+
+pub(crate) struct JoinContext<'a> {
+    cluster_mode: super::tls::TlsMode,
+    caller_ns: Option<&'a str>,
+    pods: BTreeMap<(&'a str, &'a str), &'a super::input::Pod>,
+    own_ns_ips: BTreeSet<IpAddr>,
+    resolved: BTreeMap<(&'a str, IpAddr), IpState<'a>>,
+    strict_deployments: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    keep_ip: Box<dyn Fn(IpAddr) -> bool + 'a>,
+}
+
+impl<'a> JoinContext<'a> {
+    pub(crate) fn new(
+        snapshot: &'a Snapshot,
+        caller_ns: Option<&'a str>,
+        keep_ip: impl Fn(IpAddr) -> bool + 'a,
+    ) -> JoinContext<'a> {
+        let pods: BTreeMap<(&str, &str), &super::input::Pod> = snapshot
+            .pods
+            .iter()
+            .map(|p| ((p.namespace.as_str(), p.name.as_str()), p))
+            .collect();
+        let mut own_ns_ips = BTreeSet::new();
+        let mut resolved: BTreeMap<(&str, IpAddr), IpState<'a>> = BTreeMap::new();
+        for slice in &snapshot.slices {
+            for ep in &slice.endpoints {
+                let Ok(ip) = ep.ip.parse::<IpAddr>() else {
+                    continue;
+                };
+                if !keep_ip(ip) {
+                    continue;
+                }
+                if caller_ns == Some(slice.namespace.as_str()) {
+                    own_ns_ips.insert(ip);
+                }
+                let state = match &ep.pod {
+                    None => IpState::Unmarked,
+                    Some(target) => {
+                        match pods.get(&(slice.namespace.as_str(), target.name.as_str())) {
+                            Some(pod) if pod.uid == target.uid => match &pod.application {
+                                Some(app) if pod.receiver => IpState::Marked {
+                                    created: pod.created,
+                                    uid: pod.uid.as_str(),
+                                    app: app.as_str(),
+                                },
+                                _ => IpState::Unmarked,
+                            },
+                            _ => IpState::Pending,
+                        }
+                    }
+                };
+                let key = (slice.namespace.as_str(), ip);
+                match resolved.get(&key).cloned() {
+                    Some(prev) => {
+                        resolved.insert(key, merge_ip_state(prev, state));
+                    }
+                    None => {
+                        resolved.insert(key, state);
+                    }
+                }
+            }
+        }
+        let mut strict_deployments: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        if snapshot.tls_mode != super::tls::TlsMode::Off {
+            let winners = Winners::new(&snapshot.configs);
+            let mut dep_names: BTreeSet<(&str, &str)> = BTreeSet::new();
+            for cfg in &snapshot.configs {
+                for t in &cfg.targets {
+                    if t.kind == TargetKind::Deployment {
+                        dep_names.insert((cfg.namespace.as_str(), t.name.as_str()));
+                    }
+                }
+            }
+            for (ns, name) in dep_names {
+                if let Some(w) = winners.get(TargetKind::Deployment, ns, name)
+                    && w.mesh_tls
+                        .as_ref()
+                        .and_then(|t| t.mode)
+                        .is_some_and(|m| m == super::tls::TlsMode::Strict)
+                {
+                    strict_deployments.entry(ns).or_default().insert(name);
+                }
+            }
+        }
+        JoinContext {
+            cluster_mode: snapshot.tls_mode,
+            caller_ns,
+            pods,
+            own_ns_ips,
+            resolved,
+            strict_deployments,
+            keep_ip: Box::new(keep_ip),
+        }
+    }
+
+    pub(crate) fn join_service(&self, lookup: &Lookup<'_>, service: &Service) -> ServiceJoin {
+        let slices = lookup
+            .slices
+            .get(&(service.namespace.as_str(), service.name.as_str()))
+            .map_or(&[][..], Vec::as_slice);
+        let ns = service.namespace.as_str();
+        let own_ns = self.caller_ns.is_none_or(|c| c == ns);
+        let strict_deps = self.strict_deployments.get(ns);
+        let mut ips: BTreeSet<IpAddr> = BTreeSet::new();
+        let mut marked_pods: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut strict = false;
+        for slice in slices {
+            for ep in &slice.endpoints {
+                let Ok(ip) = ep.ip.parse::<IpAddr>() else {
+                    continue;
+                };
+                if !(self.keep_ip)(ip) {
+                    continue;
+                }
+                if own_ns || !self.own_ns_ips.contains(&ip) {
+                    ips.insert(ip);
+                }
+                if let Some(target) = &ep.pod {
+                    let cached = self
+                        .pods
+                        .get(&(ns, target.name.as_str()))
+                        .filter(|p| p.uid == target.uid)
+                        .copied();
+                    if let Some(pod) = cached
+                        && pod.receiver
+                        && pod.application.is_some()
+                    {
+                        marked_pods.insert((pod.name.as_str(), pod.uid.as_str()));
+                        if self.cluster_mode == super::tls::TlsMode::Strict {
+                            strict = true;
+                        }
+                    }
+                    if !strict
+                        && let Some(deps) = strict_deps
+                        && pod_matches_any(target.name.as_str(), cached, deps)
+                    {
+                        strict = true;
+                    }
+                }
+            }
+        }
+        let mut identities = Vec::new();
+        let mut pending = Vec::new();
+        for ip in ips {
+            match self.resolved.get(&(ns, ip)) {
+                Some(IpState::Marked { app, .. }) => {
+                    identities.push((ns.to_string(), ip, (*app).to_string()));
+                }
+                Some(IpState::Pending) => {
+                    pending.push((ns.to_string(), ip));
+                }
+                _ => {}
+            }
+        }
+        ServiceJoin {
+            identities,
+            pending,
+            marked_pods: marked_pods.len(),
+            strict,
+        }
+    }
+}
+
+fn pod_matches_any(
+    pod_name: &str,
+    cached: Option<&super::input::Pod>,
+    strict_deps: &BTreeSet<&str>,
+) -> bool {
+    if let Some(pod) = cached
+        && let Some(owner) = &pod.owner
+    {
+        match owner.kind {
+            super::input::PodOwnerKind::ReplicaSet => {
+                for hash in [&pod.template_hash, &pod.rollout_hash]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(name) = super::application::without_hash(&owner.name, hash)
+                        && strict_deps.contains(name)
+                    {
+                        return true;
+                    }
+                }
+            }
+            super::input::PodOwnerKind::StatefulSet => {
+                if strict_deps.contains(owner.name.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    strict_deps.iter().any(|dep| {
+        crate::identity::pod_of_deployment(pod_name, dep)
+            || crate::identity::pod_of_statefulset(pod_name, dep)
+    })
+}
+
+fn format2_delta(
+    identities: &BTreeMap<String, BTreeMap<IpAddr, String>>,
+    pending: &BTreeMap<String, Vec<IpAddr>>,
+    join: &ServiceJoin,
+) -> (usize, usize) {
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    let mut id_map_empty = identities.is_empty();
+    let mut new_id_ns: BTreeMap<&str, bool> = BTreeMap::new();
+    for (ns, ip, app) in &join.identities {
+        if identities.get(ns).is_some_and(|m| m.contains_key(ip)) {
+            continue;
+        }
+        let ip_len = serde_json::to_string(ip).unwrap_or_default().len();
+        let app_len = serde_json::to_string(app).unwrap_or_default().len();
+        let entry_len = ip_len + 1 + app_len;
+        let first_in_ns = if let Some(seen) = new_id_ns.get_mut(ns.as_str()) {
+            let first = *seen;
+            *seen = false;
+            first
+        } else {
+            let exists = identities.contains_key(ns);
+            new_id_ns.insert(ns.as_str(), false);
+            !exists
+        };
+        if first_in_ns {
+            let ns_len = serde_json::to_string(ns).unwrap_or_default().len();
+            bytes += usize::from(!id_map_empty) + ns_len + 2 + entry_len + 1;
+            id_map_empty = false;
+        } else {
+            bytes += 1 + entry_len;
+        }
+        count += 1;
+    }
+    let mut pend_map_empty = pending.is_empty();
+    let mut new_pend_ns: BTreeMap<&str, bool> = BTreeMap::new();
+    for (ns, ip) in &join.pending {
+        if pending.get(ns).is_some_and(|v| v.contains(ip)) {
+            continue;
+        }
+        let ip_len = serde_json::to_string(ip).unwrap_or_default().len();
+        let first_in_ns = if let Some(seen) = new_pend_ns.get_mut(ns.as_str()) {
+            let first = *seen;
+            *seen = false;
+            first
+        } else {
+            let exists = pending.contains_key(ns);
+            new_pend_ns.insert(ns.as_str(), false);
+            !exists
+        };
+        if first_in_ns {
+            let ns_len = serde_json::to_string(ns).unwrap_or_default().len();
+            bytes += usize::from(!pend_map_empty) + ns_len + 2 + ip_len + 1;
+            pend_map_empty = false;
+        } else {
+            bytes += 1 + ip_len;
+        }
+        count += 1;
+    }
+    (bytes, count)
+}
+
+fn apply_join(
+    identities: &mut BTreeMap<String, BTreeMap<IpAddr, String>>,
+    pending: &mut BTreeMap<String, Vec<IpAddr>>,
+    join: ServiceJoin,
+) {
+    for (ns, ip, app) in join.identities {
+        identities.entry(ns).or_default().insert(ip, app);
+    }
+    for (ns, ip) in join.pending {
+        let list = pending.entry(ns).or_default();
+        if let Err(pos) = list.binary_search(&ip) {
+            list.insert(pos, ip);
+        }
     }
 }
 
@@ -721,11 +1289,13 @@ pub(crate) struct Fit {
     pub endpoints: usize,
     pub skipped: Vec<String>,
     pub truncated: usize,
+    pub identities_truncated: usize,
 }
 
 impl Fit {
     /// Adds `service` with its `routes` when it fits what is left of the bounds, else counts it
     /// as left out and tries the next one.
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         view: &mut View,
@@ -734,12 +1304,21 @@ impl Fit {
         lookup: &Lookup<'_>,
         service: &Service,
         routes: &[&RouteEntry<'_>],
+        join_ctx: Option<&JoinContext<'_>>,
     ) {
         let key = service_key(&service.namespace, &service.name);
+        let join = join_ctx.map(|ctx| ctx.join_service(lookup, service));
         // Once `max_services` is reached nothing else fits: no need to build the rest.
         let sv = (view.services.len() < limits.max_services).then(|| {
-            let config = winners.get(TargetKind::Service, &service.namespace, &service.name);
+            let config = if view.mesh {
+                winners.get(TargetKind::Service, &service.namespace, &service.name)
+            } else {
+                None
+            };
             let mut sv = service_view(lookup, service, effective(config));
+            if let Some(j) = &join {
+                sv.strict = j.strict;
+            }
             if let Some(c) = config {
                 sv.generations.insert(
                     format!("mimicconfig/{}/{}@{}", c.namespace, c.name, c.uid),
@@ -760,7 +1339,12 @@ impl Fit {
             }
             sv
         });
-        self.place(&mut view.services, limits, key, sv);
+        if let (Some(ids), Some(pend), Some(join)) = (&mut view.identities, &mut view.pending, join)
+        {
+            self.place_v2(&mut view.services, ids, pend, limits, key, sv, join);
+        } else {
+            self.place(&mut view.services, limits, key, sv);
+        }
     }
 
     /// Places `sv` into `services` when its endpoints and serialised bytes fit `limits`.
@@ -795,5 +1379,119 @@ impl Fit {
                 }
             }
         }
+    }
+
+    /// Places `sv` together with its format-2 `identities`/`pending` entries when all fit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn place_v2(
+        &mut self,
+        services: &mut BTreeMap<String, ServiceView>,
+        identities: &mut BTreeMap<String, BTreeMap<IpAddr, String>>,
+        pending: &mut BTreeMap<String, Vec<IpAddr>>,
+        limits: &Limits,
+        key: String,
+        sv: Option<ServiceView>,
+        join: ServiceJoin,
+    ) {
+        let marked_pods = join.marked_pods;
+        let fitted = sv.and_then(|sv| {
+            let svc_bytes = serde_json::to_string(&key).unwrap_or_default().len()
+                + 1
+                + serde_json::to_string(&sv).unwrap_or_default().len()
+                + usize::from(!services.is_empty());
+            let (j_bytes, j_count) = format2_delta(identities, pending, &join);
+            let entry = svc_bytes + j_bytes;
+            let count = sv.endpoint_count() + j_count;
+            (services.len() < limits.max_services
+                && self.endpoints + count <= limits.max_endpoints
+                && self.bytes + entry <= limits.max_view_bytes)
+                .then_some((sv, entry, count))
+        });
+        match fitted {
+            Some((sv, entry, count)) => {
+                self.bytes += entry;
+                self.endpoints += count;
+                services.insert(key, sv);
+                apply_join(identities, pending, join);
+            }
+            None => {
+                self.truncated += 1;
+                self.identities_truncated += marked_pods;
+                if self.skipped.len() < MAX_SKIPPED_NAMES {
+                    self.skipped.push(key);
+                }
+            }
+        }
+    }
+}
+
+/// Merges a format-1 view onto the last accepted format-2 view (spec §7.13 "A view of format 1
+/// after a view of format 2", MTL-40).
+///
+/// Preserves `identities`, `pending`, `strict` Services, and `tls` from `prev_v2`. Unknown
+/// endpoint IPs in a `mesh: true` format-1 view are added to `pending` (sorted, deduplicated, never
+/// duplicating `identities`). On `mesh: false`, preserves `prev_v2` Services/ports/endpoints/strict
+/// with default policy and without routes or admission.
+pub fn merge_format1_onto_format2(v1: &View, prev_v2: &View) -> View {
+    let identities: BTreeMap<String, BTreeMap<IpAddr, String>> =
+        prev_v2.identities.clone().unwrap_or_default();
+    let mut pending_sets: BTreeMap<String, BTreeSet<IpAddr>> = prev_v2
+        .pending
+        .as_ref()
+        .map(|p| {
+            p.iter()
+                .map(|(ns, ips)| (ns.clone(), ips.iter().copied().collect()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (services, admission) = if v1.mesh {
+        let mut services = BTreeMap::new();
+        for (key, svc) in &v1.services {
+            let mut merged_svc = svc.clone();
+            merged_svc.strict = prev_v2.services.get(key).is_some_and(|s| s.strict);
+            if let Some((ns, _)) = key.split_once('/') {
+                let ns_ids = identities.get(ns);
+                for ep in merged_svc.endpoints.values().flatten() {
+                    let known = ns_ids.is_some_and(|m| m.contains_key(&ep.ip));
+                    if !known {
+                        pending_sets
+                            .entry(ns.to_string())
+                            .or_default()
+                            .insert(ep.ip);
+                    }
+                }
+            }
+            services.insert(key.clone(), merged_svc);
+        }
+        (services, v1.admission)
+    } else {
+        let mut services = BTreeMap::new();
+        for (key, svc) in &prev_v2.services {
+            let mut merged_svc = svc.clone();
+            merged_svc.policy = super::policy::defaults();
+            merged_svc.routes = Vec::new();
+            services.insert(key.clone(), merged_svc);
+        }
+        (services, None)
+    };
+
+    let pending: BTreeMap<String, Vec<IpAddr>> = pending_sets
+        .into_iter()
+        .filter(|(_, ips)| !ips.is_empty())
+        .map(|(ns, ips)| (ns, ips.into_iter().collect()))
+        .collect();
+
+    View {
+        admission,
+        cluster: v1.cluster.clone(),
+        format: FORMAT_2,
+        generations: v1.generations.clone(),
+        identities: Some(identities),
+        mesh: v1.mesh,
+        mode: v1.mode.clone(),
+        pending: Some(pending),
+        services,
+        tls: prev_v2.tls.clone(),
     }
 }

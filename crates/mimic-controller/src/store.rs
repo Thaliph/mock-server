@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mimic_core::discovery::paths::Paths;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Limits, Report};
 use mimic_core::discovery::status::Meta as StatusMeta;
-use mimic_core::discovery::store::{Kind, Refusal, drop_expired, merge_bounded_json};
-use mimic_core::mock::valid_asset_digest;
+use mimic_core::discovery::store::{Kind, Refusal, SampleResult, drop_expired, merge_bounded_json};
+use mimic_core::mock::{MissingCalls, valid_asset_digest};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
@@ -169,9 +170,9 @@ for i = 1, #entries, 2 do
     local alive = false
     if slash then
       local pod = string.sub(field, 1, slash - 1)
-      local pull = redis.call('HGET', KEYS[2], pod)
+      local pull = redis.call('HGET', KEYS[2], pod) or redis.call('HGET', KEYS[2], 'vm:' .. pod)
       if pull then
-        local pull_ms = tonumber(string.match(pull, ' (%d+)$'))
+        local pull_ms = tonumber(string.match(pull, '^%S+ (%d+)$') or string.match(pull, '^%S+ (%d+) %S+$'))
         if pull_ms and pull_ms >= cutoff then
           alive = true
         end
@@ -203,6 +204,54 @@ redis.call('ZADD', KEYS[5], 'XX', 'GT', now, ARGV[3])
 redis.call('PEXPIRE', KEYS[5], ttl)
 redis.call('ZADD', KEYS[6], 'XX', 'GT', now, ARGV[4])
 redis.call('PEXPIRE', KEYS[6], ttl)
+return 1
+";
+
+/// The most pods of a deployment whose missing calls are held (#1027).
+const MAX_MISSING_PODS: u64 = 64;
+
+/// Replaces the field of a pod in `:missing`, or removes it for an empty value. `KEYS[2]` is the
+/// index of the deployments of the namespace that have a list. Returns, with no change, 0 for a
+/// new pod when the hash holds `ARGV[3]` pods, and -1 for a new deployment when the index holds
+/// `ARGV[8]` deployments.
+const WRITE_MISSING: &str = r"
+if ARGV[2] == '' then
+  redis.call('HDEL', KEYS[1], ARGV[1])
+  if redis.call('EXISTS', KEYS[1]) == 0 then
+    redis.call('ZREM', KEYS[2], ARGV[7])
+  end
+  return 1
+end
+local now = tonumber(ARGV[6])
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', tostring(now - tonumber(ARGV[4])))
+if not redis.call('ZSCORE', KEYS[2], ARGV[7])
+  and redis.call('ZCARD', KEYS[2]) >= tonumber(ARGV[8]) then
+  return -1
+end
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0
+  and redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[3]) then
+  return 0
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('HPEXPIRE', KEYS[1], ARGV[4], 'FIELDS', 1, ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+redis.call('ZADD', KEYS[2], now, ARGV[7])
+redis.call('PEXPIRE', KEYS[2], ARGV[4])
+return 1
+";
+
+/// Gives the pulls of a deployment that no `MimicWorkload` names a place in its namespace (spec
+/// §7.7). `KEYS[1]` is the index, `ARGV[1]` the time, `ARGV[2]` the life of a place in ms, `ARGV[3]`
+/// the deployment and `ARGV[4]` the number of places. Returns 0, with no place, when all are taken.
+const ADMIT_PULL: &str = r"
+local now = tonumber(ARGV[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tostring(now - tonumber(ARGV[2])))
+if not redis.call('ZSCORE', KEYS[1], ARGV[3])
+   and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[4]) then
+  return 0
+end
+redis.call('ZADD', KEYS[1], now, ARGV[3])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
 return 1
 ";
 
@@ -325,6 +374,10 @@ pub struct Keys {
     pub relayed: String,
     /// The normalised unquoted `ETag` of each pod's last egress pull (#610).
     pub sets: String,
+    /// The calls of each pod in `mock` that the recording does not have (#1027).
+    pub missing: String,
+    /// Per-pod mock match tier breakdown hash for the deployment (#988).
+    pub match_breakdown: String,
     /// Sorted set of live pinned mock asset digests for the deployment (#611).
     pub assets: String,
     /// Hash of the `source` of each imported asset, by digest (#709).
@@ -332,7 +385,15 @@ pub struct Keys {
     pub seq: String,
     /// Open discovery push sessions of this deployment (spec §7.3, #615).
     pub sessions: String,
+    /// Bounded 1-minute outbound call buckets for windowed map views (spec §7.5, #973).
+    pub map_buckets: String,
     pub ns_index: String,
+    /// The deployments of the namespace that have a `missing` key (#1027).
+    pub missing_index: String,
+    /// The deployments of the namespace that have a `match_breakdown` key (#988).
+    pub match_breakdown_index: String,
+    /// The deployments without a `MimicWorkload` whose pulls are noted (spec §7.7).
+    pub pulls_index: String,
     pub workloads: String,
     /// The deployment's name in `ns_index`.
     pub deployment: String,
@@ -368,15 +429,144 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         pulls: format!("{base}:pulls"),
         relayed: format!("{base}:relayed"),
         sets: format!("{base}:sets"),
+        missing: format!("{base}:missing"),
+        match_breakdown: format!("{base}:match_breakdown"),
         assets: format!("{base}:assets"),
         asset_sources: format!("{base}:asset-sources"),
         seq: format!("{base}:seq"),
         sessions: format!("{base}:sessions"),
+        map_buckets: format!("{base}:map_buckets"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
+        missing_index: format!("mimic:v1:ns:{namespace}:missing"),
+        match_breakdown_index: format!("mimic:v1:ns:{namespace}:match_breakdown"),
+        pulls_index: format!("mimic:v1:ns:{namespace}:pulls"),
         workloads: WORKLOADS_KEY.to_string(),
         deployment: deployment.to_string(),
         member: format!("{namespace}/{deployment}"),
     })
+}
+
+const MINUTE_MS: u64 = 60_000;
+const MAP_BUCKET_TTL_MS: u64 = 25 * 3600 * 1000;
+const MAX_MAP_BUCKET_AUTHORITIES: usize = 256;
+const MAX_MAP_BUCKET_BYTES: usize = 64 * 1024;
+const MAX_MAP_BUCKET_DSTS: usize = 16;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct BucketEntry {
+    exchanges: u64,
+    errors: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    dsts: BTreeSet<String>,
+}
+
+/// Extracts outbound call totals per authority from a report (shared by `:map_buckets` and `/v1/map`).
+pub(crate) fn map_calls_of(report: &Report) -> Vec<mimic_core::ui::map::Call> {
+    let mut sums: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for endpoint in report.endpoints() {
+        let (Direction::Outbound, Some(authority)) = (endpoint.direction, endpoint.authority)
+        else {
+            continue;
+        };
+        let ep_exchanges = endpoint
+            .stats
+            .statuses
+            .values()
+            .fold(0u64, |acc, n| acc.saturating_add(*n));
+        let http_5xx = endpoint
+            .stats
+            .statuses
+            .iter()
+            .filter(|(status, _)| **status >= 500)
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
+        let grpc_err = endpoint
+            .stats
+            .grpc_statuses
+            .iter()
+            .filter(|(code, _)| **code != 0)
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
+        let sum = sums.entry(authority).or_default();
+        sum.0 = sum.0.saturating_add(ep_exchanges);
+        sum.1 = sum
+            .1
+            .saturating_add(http_5xx.saturating_add(grpc_err).min(ep_exchanges));
+    }
+    sums.into_iter()
+        .map(
+            |(authority, (exchanges, errors))| mimic_core::ui::map::Call {
+                authority: authority.to_string(),
+                exchanges,
+                errors,
+                dsts: report
+                    .outbound_dsts(authority)
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            },
+        )
+        .collect()
+}
+
+fn map_call_delta(
+    before: &[mimic_core::ui::map::Call],
+    after: &[mimic_core::ui::map::Call],
+) -> BTreeMap<String, BucketEntry> {
+    let prev: BTreeMap<&str, (u64, u64)> = before
+        .iter()
+        .map(|c| (c.authority.as_str(), (c.exchanges, c.errors)))
+        .collect();
+    let mut delta = BTreeMap::new();
+    for call in after {
+        let (b_ex, b_err) = prev.get(call.authority.as_str()).copied().unwrap_or((0, 0));
+        let d_ex = call.exchanges.saturating_sub(b_ex);
+        let d_err = call.errors.saturating_sub(b_err).min(d_ex);
+        if d_ex == 0 && d_err == 0 {
+            continue;
+        }
+        let dsts: BTreeSet<String> = call
+            .dsts
+            .iter()
+            .take(MAX_MAP_BUCKET_DSTS)
+            .cloned()
+            .collect();
+        delta.insert(
+            call.authority.clone(),
+            BucketEntry {
+                exchanges: d_ex,
+                errors: d_err,
+                dsts,
+            },
+        );
+    }
+    delta
+}
+
+fn merge_map_bucket(
+    existing: Option<&str>,
+    delta: &BTreeMap<String, BucketEntry>,
+) -> Option<String> {
+    let mut bucket: BTreeMap<String, BucketEntry> = existing
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    for (authority, add) in delta {
+        if !bucket.contains_key(authority) && bucket.len() >= MAX_MAP_BUCKET_AUTHORITIES {
+            continue;
+        }
+        let entry = bucket.entry(authority.clone()).or_default();
+        entry.exchanges = entry.exchanges.saturating_add(add.exchanges);
+        entry.errors = entry.errors.saturating_add(add.errors);
+        for dst in &add.dsts {
+            if entry.dsts.len() < MAX_MAP_BUCKET_DSTS {
+                entry.dsts.insert(dst.clone());
+            }
+        }
+    }
+    let mut encoded = serde_json::to_string(&bucket).ok()?;
+    while encoded.len() > MAX_MAP_BUCKET_BYTES && !bucket.is_empty() {
+        bucket.pop_last();
+        encoded = serde_json::to_string(&bucket).ok()?;
+    }
+    (!bucket.is_empty()).then_some(encoded)
 }
 
 /// A session and sequence that passed the format check.
@@ -527,6 +717,7 @@ pub struct StoreMetrics {
     sessions: Family<Labels, Counter>,
     refused: Family<Labels, Counter>,
     evicted: Family<Labels, Counter>,
+    samples: Family<Labels, Counter>,
     expired: Family<Labels, Counter>,
 }
 
@@ -551,6 +742,7 @@ impl StoreMetrics {
             sessions: Family::default(),
             refused: Family::default(),
             evicted: Family::default(),
+            samples: Family::default(),
             expired: Family::default(),
         };
         registry.register(
@@ -585,6 +777,11 @@ impl StoreMetrics {
             "store_evicted",
             "Stored endpoints and samples displaced by the bounded merge",
             metrics.evicted.clone(),
+        );
+        registry.register(
+            "store_samples",
+            "Discovery samples processed by the bounded merge, by direction and result",
+            metrics.samples.clone(),
         );
         registry.register(
             "store_expired",
@@ -757,6 +954,8 @@ struct Pending {
     reply: oneshot::Sender<Result<Outcome, StoreError>>,
     /// Released with the push, when its write ends or the push is dropped.
     _hold: Box<dyn Send>,
+    #[cfg(test)]
+    at_ms: Option<u64>,
 }
 
 enum Attempt {
@@ -792,6 +991,8 @@ pub struct Store {
     sweep_sessions: redis::Script,
     /// The script of a pull in mock (spec §7.7).
     keep_mock: redis::Script,
+    write_missing: redis::Script,
+    admit_pull: redis::Script,
     writers: Semaphore,
     /// The cache of `MimicWorkload`s: the mode of a deployment decides what a write drops.
     workloads: OnceLock<Arc<WorkloadCache>>,
@@ -976,6 +1177,8 @@ impl Store {
             script: redis::Script::new(WRITE),
             sweep_sessions: redis::Script::new(SWEEP_SESSIONS),
             keep_mock: redis::Script::new(KEEP_MOCK),
+            write_missing: redis::Script::new(WRITE_MISSING),
+            admit_pull: redis::Script::new(ADMIT_PULL),
             writers: Semaphore::new(MAX_WRITERS),
             workloads: OnceLock::new(),
             pull_writes: Arc::new(Semaphore::new(MAX_PULL_WRITES)),
@@ -1019,9 +1222,19 @@ impl Store {
         self.workloads.get().is_some_and(|w| w.is_synced())
     }
 
-    /// The `spec.discovery.redact` names of the deployment (§7), and a deterministic SHA-256
-    /// hex digest of them and of the built-in rules (the version of this build).
-    pub(crate) fn rules(&self, namespace: &str, deployment: &str) -> (String, Vec<String>) {
+    /// The declared paths of the deployment (spec §6, #986).
+    pub(crate) fn paths(&self, namespace: &str, deployment: &str) -> Arc<Paths> {
+        let entries = self
+            .workloads
+            .get()
+            .map(|w| w.paths(namespace, deployment))
+            .unwrap_or_default();
+        Arc::new(Paths::new(entries.iter().map(String::as_str)))
+    }
+
+    /// Returns the rule digest (incorporating `spec.mock.matchHeaders` when non-empty) and the
+    /// deployment's [`Redactor`] (#989).
+    pub(crate) fn redactor_rules(&self, namespace: &str, deployment: &str) -> (String, Redactor) {
         let mut names = self
             .workloads
             .get()
@@ -1029,6 +1242,11 @@ impl Store {
             .unwrap_or_default();
         names.sort();
         names.dedup();
+        let match_headers = self
+            .workloads
+            .get()
+            .map(|w| w.match_headers(namespace, deployment))
+            .unwrap_or_default();
         let mut input = Vec::new();
         let pkg = env!("CARGO_PKG_VERSION").as_bytes();
         input.extend_from_slice(&(pkg.len() as u64).to_le_bytes());
@@ -1038,7 +1256,17 @@ impl Store {
             input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             input.extend_from_slice(bytes);
         }
-        (sha256_hex(&input), names)
+        if !match_headers.is_empty() {
+            input.extend_from_slice(b"matchHeaders");
+            for header in &match_headers {
+                let bytes = header.as_bytes();
+                input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                input.extend_from_slice(bytes);
+            }
+        }
+        let redactor = Redactor::new(names.iter().map(String::as_str))
+            .with_allowed_outbound_headers(match_headers.iter().map(String::as_str));
+        (sha256_hex(&input), redactor)
     }
 
     /// Reads raw `:asset:<digest>` bytes from Valkey without hashing on the async executor (#611).
@@ -1401,6 +1629,11 @@ impl Store {
         &self.config.limits
     }
 
+    /// The configured report retention TTL in seconds (`MIMIC_STORE_TTL`).
+    pub fn retention_seconds(&self) -> u64 {
+        self.config.ttl.as_secs()
+    }
+
     /// Merges the push into the deployment's report. Answered after the write that holds it.
     #[cfg(test)]
     pub async fn push(
@@ -1409,7 +1642,20 @@ impl Store {
         deployment: &str,
         push: Push,
     ) -> Result<Outcome, StoreError> {
-        self.push_holding(namespace, deployment, push, ()).await
+        self.push_inner(namespace, deployment, push, (), None).await
+    }
+
+    /// Test helper: as `push`, stamping the write and its `:map_buckets` entry at `at_ms`.
+    #[cfg(test)]
+    pub async fn push_at(
+        self: &Arc<Self>,
+        namespace: &str,
+        deployment: &str,
+        push: Push,
+        at_ms: u64,
+    ) -> Result<Outcome, StoreError> {
+        self.push_inner(namespace, deployment, push, (), Some(at_ms))
+            .await
     }
 
     /// As `push`, and `hold` lives until the write that applies the push ends, even if the
@@ -1422,31 +1668,39 @@ impl Store {
         push: Push,
         hold: impl Send + 'static,
     ) -> Result<Outcome, StoreError> {
+        self.push_inner(namespace, deployment, push, hold, None)
+            .await
+    }
+
+    async fn push_inner(
+        self: &Arc<Self>,
+        namespace: &str,
+        deployment: &str,
+        push: Push,
+        hold: impl Send + 'static,
+        #[cfg_attr(not(test), allow(unused_variables))] at_ms: Option<u64>,
+    ) -> Result<Outcome, StoreError> {
         let hold: Box<dyn Send> = Box::new(hold);
         let keys = keys(namespace, deployment).map_err(|_| StoreError::Name)?;
         check_name(&push.pod).map_err(|_| StoreError::Name)?;
         let (reply, answer) = oneshot::channel();
         let key = (namespace.to_string(), deployment.to_string());
+        let pending = Pending {
+            push,
+            reply,
+            _hold: hold,
+            #[cfg(test)]
+            at_ms,
+        };
         let start_writer = {
             let mut queues = lock(&self.queues);
             match queues.get_mut(&key) {
                 Some(queue) => {
-                    queue.push(Pending {
-                        push,
-                        reply,
-                        _hold: hold,
-                    });
+                    queue.push(pending);
                     false
                 }
                 None => {
-                    queues.insert(
-                        key.clone(),
-                        vec![Pending {
-                            push,
-                            reply,
-                            _hold: hold,
-                        }],
-                    );
+                    queues.insert(key.clone(), vec![pending]);
                     true
                 }
             }
@@ -1753,6 +2007,132 @@ impl Store {
     ) -> Result<BTreeMap<String, String>, ReadError> {
         let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
         self.hash(&k.sets).await
+    }
+
+    /// The missing calls of each pod of a deployment (spec §7.3 `:missing`). A field that does not
+    /// parse is left out, with one ERROR for each streak.
+    pub async fn missing(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<Vec<MissingCalls>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let fields = self.hash(&k.missing).await?;
+        let stored = fields.len();
+        // Written by a controller that checked it: the times are not after its own clock.
+        let lists: Vec<MissingCalls> = fields
+            .into_values()
+            .filter_map(|json| MissingCalls::parse(json.as_bytes(), u64::MAX))
+            .collect();
+        self.unreadable_streak(
+            namespace,
+            deployment,
+            "stored missing calls unreadable",
+            (stored - lists.len()) as u64,
+        );
+        Ok(lists)
+    }
+
+    /// Replaces the missing calls of `pod`; an empty list removes them. `TooLarge` when the
+    /// deployment already holds the lists of [`MAX_MISSING_PODS`] other pods, `Deployments` when
+    /// the namespace already holds the lists of `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments.
+    pub async fn write_missing(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        pod: &str,
+        list: &MissingCalls,
+    ) -> Result<(), StoreError> {
+        let k = keys(namespace, deployment).map_err(|_| StoreError::Name)?;
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
+        let json = if list.calls.is_empty() {
+            Vec::new()
+        } else {
+            list.to_json()
+        };
+        let mut conn = self.connection().await?;
+        let written = self
+            .write_missing
+            .key(&k.missing)
+            .key(&k.missing_index)
+            .arg(pod)
+            .arg(json)
+            .arg(MAX_MISSING_PODS)
+            .arg(ttl_ms.min(FIELD_TTL_MS))
+            .arg(ttl_ms)
+            .arg(now_ms())
+            .arg(&k.deployment)
+            .arg(self.config.max_deployments)
+            .invoke_async::<i64>(&mut conn)
+            .await;
+        match written {
+            Ok(1) => Ok(()),
+            Ok(-1) => Err(StoreError::Deployments),
+            Ok(_) => Err(StoreError::TooLarge),
+            Err(e) => Err(self.failed(e).await),
+        }
+    }
+
+    /// Per-pod mock match tier breakdowns for a deployment (`MCK-27`, #988). Unreadable entries
+    /// are skipped with one ERROR per streak.
+    pub async fn match_breakdown(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<Vec<mimic_core::mock::PodMatchBreakdown>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let fields = self.hash(&k.match_breakdown).await?;
+        let stored = fields.len();
+        let lists: Vec<mimic_core::mock::PodMatchBreakdown> = fields
+            .into_values()
+            .filter_map(|json| mimic_core::mock::PodMatchBreakdown::parse(json.as_bytes()))
+            .collect();
+        self.unreadable_streak(
+            namespace,
+            deployment,
+            "stored match breakdown unreadable",
+            (stored - lists.len()) as u64,
+        );
+        Ok(lists)
+    }
+
+    /// Replaces the match tier breakdown of `pod`; an empty breakdown removes it (`MCK-27`, #988).
+    /// Reuses the generic `write_missing` Lua script with identical pod/deployment bounds.
+    pub async fn write_match_breakdown(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        pod: &str,
+        snap: &mimic_core::mock::PodMatchBreakdown,
+    ) -> Result<(), StoreError> {
+        let k = keys(namespace, deployment).map_err(|_| StoreError::Name)?;
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
+        let json = if snap.by_endpoint.is_empty() {
+            Vec::new()
+        } else {
+            snap.to_json()
+        };
+        let mut conn = self.connection().await?;
+        let written = self
+            .write_missing
+            .key(&k.match_breakdown)
+            .key(&k.match_breakdown_index)
+            .arg(pod)
+            .arg(json)
+            .arg(MAX_MISSING_PODS)
+            .arg(ttl_ms.min(FIELD_TTL_MS))
+            .arg(ttl_ms)
+            .arg(now_ms())
+            .arg(&k.deployment)
+            .arg(self.config.max_deployments)
+            .invoke_async::<i64>(&mut conn)
+            .await;
+        match written {
+            Ok(1) => Ok(()),
+            Ok(-1) => Err(StoreError::Deployments),
+            Ok(_) => Err(StoreError::TooLarge),
+            Err(e) => Err(self.failed(e).await),
+        }
     }
 
     async fn hash(&self, key: &str) -> Result<BTreeMap<String, String>, ReadError> {
@@ -2089,6 +2469,9 @@ impl Store {
     /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), the
     /// checked `Mimic-Relayed` it sent (`:relayed`, removed when `None`, #608), and its normalised
     /// unquoted `ETag` (`:sets`, #610), in a task of its own: the answer never waits for Valkey.
+    /// Without a `MimicWorkload`, only `MIMIC_STORE_MAX_DEPLOYMENTS` deployments of a namespace are
+    /// noted.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_pull(
         self: &Arc<Self>,
         namespace: &str,
@@ -2097,6 +2480,7 @@ impl Store {
         mode: &'static str,
         relayed: Option<String>,
         etag: Option<String>,
+        pod_uid: Option<String>,
     ) {
         let Ok(k) = keys(namespace, deployment) else {
             return;
@@ -2105,23 +2489,38 @@ impl Store {
             self.metrics.write("dropped");
             return;
         };
+        let limited = !self
+            .workloads
+            .get()
+            .is_some_and(|workloads| workloads.has(namespace, deployment));
         let store = self.clone();
         let pod = pod.to_string();
         tokio::spawn(async move {
             store
-                .write_pull(&k, &pod, mode, relayed.as_deref(), etag.as_deref())
+                .write_pull(
+                    &k,
+                    limited,
+                    &pod,
+                    mode,
+                    relayed.as_deref(),
+                    etag.as_deref(),
+                    pod_uid.as_deref(),
+                )
                 .await;
             drop(permit);
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_pull(
         &self,
         k: &Keys,
+        limited: bool,
         pod: &str,
         mode: &str,
         relayed: Option<&str>,
         etag: Option<&str>,
+        pod_uid: Option<&str>,
     ) {
         #[cfg(test)]
         while self.stall_pulls.load(Ordering::SeqCst) {
@@ -2135,9 +2534,48 @@ impl Store {
             self.metrics.write("error");
             return;
         };
+        let field_ttl_ms = ttl_ms.min(FIELD_TTL_MS);
+        if limited {
+            let admitted = self
+                .admit_pull
+                .key(&k.pulls_index)
+                .arg(now)
+                .arg(field_ttl_ms)
+                .arg(&k.deployment)
+                .arg(self.config.max_deployments)
+                .invoke_async::<i64>(&mut conn)
+                .await;
+            match admitted {
+                Ok(0) => {
+                    self.metrics.write("refused");
+                    let namespace = k.member.split('/').next().unwrap_or_default();
+                    if self.once(namespace, "", "pull notes limit reached") {
+                        let limit = self.config.max_deployments;
+                        tracing::warn!(namespace, limit, "pull notes limit reached");
+                    }
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.failed(e).await;
+                    self.metrics.write("error");
+                    return;
+                }
+            }
+        }
+        let pull_value = match pod_uid {
+            Some(uid)
+                if !uid.is_empty()
+                    && uid.len() <= mimic_core::mock::MAX_PULL_UID_BYTES
+                    && uid.bytes().all(|b| b.is_ascii_graphic()) =>
+            {
+                format!("{mode} {now} {uid}")
+            }
+            _ => format!("{mode} {now}"),
+        };
         let mut pipe = redis::pipe();
         for (key, value) in [
-            (&k.pulls, Some(format!("{mode} {now}"))),
+            (&k.pulls, Some(pull_value)),
             (&k.relayed, relayed.map(str::to_string)),
             (&k.sets, etag.map(str::to_string)),
         ] {
@@ -2152,7 +2590,7 @@ impl Store {
                 .ignore()
                 .cmd("HPEXPIRE")
                 .arg(key)
-                .arg(ttl_ms.min(FIELD_TTL_MS))
+                .arg(field_ttl_ms)
                 .arg("FIELDS")
                 .arg(1)
                 .arg(pod)
@@ -2337,6 +2775,8 @@ impl Store {
             }
         };
         let mut report = Report::join(inbound, outbound);
+        let paths = self.paths(namespace, deployment);
+        report.set_paths(paths.clone());
         if let Some(bytes) = stored_grpc {
             report.apply_grpc(read_overlay(&bytes).ok_or_else(|| unreadable("grpc"))?);
         }
@@ -2357,7 +2797,16 @@ impl Store {
         }
         let read_sequences = sequences.clone();
 
-        let (now, today) = (now_ms(), now_ms() / 1000 / DAY_SECS);
+        #[cfg(test)]
+        let now = batch
+            .iter()
+            .filter_map(|p| p.at_ms)
+            .max()
+            .unwrap_or_else(now_ms);
+        #[cfg(not(test))]
+        let now = now_ms();
+        let today = now / 1000 / DAY_SECS;
+        let before_calls = map_calls_of(&report);
         // Read once, before the merge (spec §7.3, "Retention in mock"): a deployment in mock
         // answers from its outbound part, which no exchange stamps, so only the inbound part
         // expires by age. Before the cache has synced the outbound part is kept too.
@@ -2370,6 +2819,7 @@ impl Store {
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut refused: BTreeMap<Refusal, u64> = BTreeMap::new();
         let mut evicted: BTreeMap<Kind, u64> = BTreeMap::new();
+        let mut samples: BTreeMap<(Direction, SampleResult), u64> = BTreeMap::new();
         for pending in batch.iter() {
             let push = &pending.push;
             let field = push.seq.as_ref().map(|s| s.field(&push.pod));
@@ -2394,11 +2844,20 @@ impl Store {
                     for (kind, n) in merged.evicted {
                         *evicted.entry(kind).or_default() += n;
                     }
+                    for (key, n) in merged.samples {
+                        let entry = samples.entry(key).or_default();
+                        *entry = entry.saturating_add(n);
+                    }
                     Outcome::Applied
                 }
             };
             outcomes.push(outcome);
         }
+        let map_delta = if outcomes.contains(&Outcome::Applied) {
+            map_call_delta(&before_calls, &map_calls_of(&report))
+        } else {
+            BTreeMap::new()
+        };
 
         let pods: BTreeSet<&str> = batch.iter().map(|p| p.push.pod.as_str()).collect();
         let session_plan = session_actions(batch, &outcomes);
@@ -2437,10 +2896,16 @@ impl Store {
 
         // Once per rule digest stored in `:meta` (spec §7.3, MRT-05/MRT-06): if any replica wrote
         // with older or absent rules, re-redact in this write and store the updated digest.
-        let (rules_digest, names) = self.rules(namespace, deployment);
+        let (mut rules_digest, redactor) = self.redactor_rules(namespace, deployment);
+        // The declared paths apply again to what is stored, as the names do (spec §6, #986).
+        if !paths.is_empty() {
+            let text = format!("{rules_digest},{}", paths.entries().join(","));
+            rules_digest = sha256_hex(text.as_bytes());
+        }
         if stored_redaction_digest.as_deref() != Some(rules_digest.as_str()) {
             report = tokio::task::spawn_blocking(move || {
-                report.re_redact(&Redactor::new(names.iter().map(String::as_str)));
+                report.re_redact(&redactor);
+                report.apply_paths();
                 report
             })
             .await
@@ -2613,6 +3078,20 @@ impl Store {
         };
         self.metrics.write("ok");
         self.metrics.report_bytes.observe(stored_bytes as f64);
+        if !map_delta.is_empty() {
+            let minute = now / MINUTE_MS;
+            if let Err(error) = self
+                .record_map_bucket(&mut conn, &keys.map_buckets, minute, &map_delta)
+                .await
+            {
+                tracing::warn!(
+                    %error,
+                    namespace,
+                    deployment,
+                    "map bucket update skipped"
+                );
+            }
+        }
         self.count_pushes(&outcomes);
         let closed_always = u64::try_from(session_plan.close_always.len()).unwrap_or(u64::MAX);
         self.metrics
@@ -2655,7 +3134,100 @@ impl Store {
                 .get_or_create(&label("kind", kind.as_str()))
                 .inc_by(*n);
         }
+        for ((direction, result), n) in &samples {
+            self.metrics
+                .samples
+                .get_or_create(&vec![
+                    ("direction".to_string(), direction.as_str().to_string()),
+                    ("result".to_string(), result.as_str().to_string()),
+                ])
+                .inc_by(*n);
+        }
         Ok(Attempt::Done(outcomes))
+    }
+
+    async fn record_map_bucket(
+        &self,
+        conn: &mut MultiplexedConnection,
+        key: &str,
+        minute: u64,
+        delta: &BTreeMap<String, BucketEntry>,
+    ) -> Result<(), redis::RedisError> {
+        let field = minute.to_string();
+        let existing: Option<String> = redis::cmd("HGET")
+            .arg(key)
+            .arg(&field)
+            .query_async(conn)
+            .await?;
+        let Some(encoded) = merge_map_bucket(existing.as_deref(), delta) else {
+            return Ok(());
+        };
+        let mut pipe = redis::pipe();
+        pipe.cmd("HSET").arg(key).arg(&field).arg(encoded).ignore();
+        pipe.cmd("HPEXPIRE")
+            .arg(key)
+            .arg(MAP_BUCKET_TTL_MS)
+            .arg("FIELDS")
+            .arg(1)
+            .arg(&field)
+            .ignore();
+        pipe.query_async::<()>(conn).await
+    }
+
+    /// Sums bounded 1-minute outbound call buckets in `[since_ms, now_ms]` for the Map tab (#973).
+    pub async fn read_map_window(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        since_ms: u64,
+        now_ms: u64,
+    ) -> Result<Vec<mimic_core::ui::map::Call>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        let fields: BTreeMap<String, String> = match redis::cmd("HGETALL")
+            .arg(&k.map_buckets)
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(fields) => fields,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        let min_bucket = since_ms / MINUTE_MS;
+        let max_bucket = now_ms / MINUTE_MS;
+        let mut sums: BTreeMap<String, BucketEntry> = BTreeMap::new();
+        for (field, raw) in fields {
+            let Ok(minute) = field.parse::<u64>() else {
+                continue;
+            };
+            if minute < min_bucket || minute > max_bucket {
+                continue;
+            }
+            let Ok(bucket) = serde_json::from_str::<BTreeMap<String, BucketEntry>>(&raw) else {
+                continue;
+            };
+            for (authority, add) in bucket {
+                let entry = sums.entry(authority).or_default();
+                entry.exchanges = entry.exchanges.saturating_add(add.exchanges);
+                entry.errors = entry.errors.saturating_add(add.errors);
+                for dst in add.dsts {
+                    if entry.dsts.len() < MAX_MAP_BUCKET_DSTS {
+                        entry.dsts.insert(dst);
+                    }
+                }
+            }
+        }
+        Ok(sums
+            .into_iter()
+            .map(|(authority, entry)| mimic_core::ui::map::Call {
+                authority,
+                exchanges: entry.exchanges,
+                errors: entry.errors,
+                dsts: entry.dsts.into_iter().collect(),
+            })
+            .collect())
     }
 
     fn count_pushes(&self, outcomes: &[Outcome]) {

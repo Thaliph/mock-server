@@ -23,6 +23,7 @@ pub fn listener(name: &str, protocol: &str, port: u16) -> Listener {
         protocol: protocol.into(),
         allowed_from: None,
         kinds: None,
+        tls: None,
         unknown_fields: vec![],
     }
 }
@@ -76,7 +77,7 @@ pub fn settings() -> Settings {
         service_type: ServiceType::ClusterIP,
         image: format!("registry.example/mimic-sidecar@sha256:{}", "0".repeat(64)),
         log: "info".into(),
-        resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "256Mi"}}),
+        resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "448Mi"}}),
         max_connections: 512,
         controller_url: "https://mimic-controller.mimic-system.svc:8444".into(),
     }
@@ -136,6 +137,7 @@ fn any_listener(i: usize) -> impl Strategy<Value = Listener> {
                 protocol: protocol.into(),
                 allowed_from: from.map(Into::into),
                 kinds,
+                tls: None,
                 unknown_fields: if clean {
                     vec![]
                 } else {
@@ -279,6 +281,7 @@ pub fn parent_listener(name: &str, port: u16, hostname: Option<&str>) -> ParentL
         hostname: hostname.map(Into::into),
         namespaces: RouteNamespaces::Same,
         http_route: true,
+        certificates: vec![],
     }
 }
 
@@ -316,6 +319,7 @@ pub fn table_view(attached: &Attached, gateway: &str) -> GatewayView {
             })
             .collect();
         listeners.entry(l.port).or_default().push(ListenerView {
+            certificates: (!l.certificates.is_empty()).then(|| l.certificates.clone()),
             hostname,
             name: name.clone(),
             routes,
@@ -330,7 +334,10 @@ pub fn table_view(attached: &Attached, gateway: &str) -> GatewayView {
         format: 1,
         gateway: gateway.into(),
         generations: BTreeMap::new(),
+        identities: None,
         listeners,
+        pending: None,
         services: BTreeMap::new(),
+        tls: None,
     }
 }

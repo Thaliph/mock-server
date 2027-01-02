@@ -11,7 +11,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+use mimic_core::load::isolation::{IsolationMode, IsolationSpec};
 use mimic_core::load::plan::{CredentialField, plan_limit};
+use mimic_core::load::schedule::LoadModel;
 use mimic_core::load::validate::Limits;
 use mimic_runtime::config::{ConfigError, Env, parse_duration};
 use prometheus_client::metrics::counter::Counter;
@@ -30,11 +32,14 @@ use crate::workloads::WorkloadCache;
 
 mod cluster;
 mod reconcile;
+mod results;
 
 pub use cluster::{KubeCluster, Object, watch};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_results;
 
 /// The generator's reporting period (`MIMIC_LOAD_REPORT_INTERVAL`, spec §10.6).
 pub const REPORT_INTERVAL_MS: u64 = 5_000;
@@ -178,6 +183,9 @@ impl Config {
 pub struct TestSpec {
     pub concurrency: u64,
     pub rate: Option<u64>,
+    pub model: LoadModel,
+    pub model_raw: Option<String>,
+    pub max_consecutive_refusals: Option<u64>,
     pub duration_ms: u64,
     pub ramp_up_ms: u64,
     pub timeout_ms: u64,
@@ -185,6 +193,13 @@ pub struct TestSpec {
     pub exclude: BTreeSet<String>,
     pub credentials: Vec<CredentialField>,
     pub secret_name: Option<String>,
+    pub max_refusal_percent: Option<u64>,
+    pub max_error_percent: Option<u64>,
+    pub max_approximate_percent: Option<u64>,
+    pub max_fallback_percent: Option<u64>,
+    pub isolation: IsolationSpec,
+    pub isolation_mode_raw: Option<String>,
+    pub allowed_passthrough_raw: Vec<String>,
 }
 
 /// A `MimicLoadTest` as the reconciler sees it.
@@ -211,6 +226,13 @@ impl Test {
             .unwrap_or("")
     }
 
+    fn reason(&self) -> &str {
+        self.status
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+
     /// `Succeeded`, `Failed` or `Aborted`.
     pub fn ended(&self) -> bool {
         matches!(self.phase(), "Succeeded" | "Failed" | "Aborted")
@@ -223,11 +245,32 @@ struct RawSpec {
     duration: String,
     concurrency: Option<u64>,
     rate: Option<u64>,
+    model: Option<String>,
+    max_consecutive_refusals: Option<u64>,
     ramp_up: Option<String>,
     timeout: Option<String>,
     endpoints: Option<RawEndpoints>,
     credentials: Option<RawCredentials>,
+    thresholds: Option<RawThresholds>,
+    isolation: Option<RawIsolation>,
     stop: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawIsolation {
+    mode: Option<String>,
+    allowed_passthrough: Option<Vec<String>>,
+    allow_mirrors: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThresholds {
+    max_refusal_percent: Option<u64>,
+    max_error_percent: Option<u64>,
+    max_approximate_percent: Option<u64>,
+    max_fallback_percent: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -257,6 +300,39 @@ pub fn parse(object: &Object) -> Option<Test> {
         Some(c) => (Some(c.secret_name), c.fields),
         None => (None, Vec::new()),
     };
+    let (max_refusal_percent, max_error_percent, max_approximate_percent, max_fallback_percent) =
+        match spec.thresholds {
+            Some(t) => (
+                t.max_refusal_percent,
+                t.max_error_percent,
+                t.max_approximate_percent,
+                t.max_fallback_percent,
+            ),
+            None => (None, None, None, None),
+        };
+    let (isolation, isolation_mode_raw, allowed_passthrough_raw) = match spec.isolation {
+        Some(iso) => {
+            let mode_raw = iso.mode.clone();
+            let allowed_raw = iso.allowed_passthrough.clone().unwrap_or_default();
+            let parsed = IsolationSpec {
+                mode: iso
+                    .mode
+                    .as_deref()
+                    .and_then(IsolationMode::parse)
+                    .unwrap_or_default(),
+                allowed_passthrough: allowed_raw.iter().cloned().collect(),
+                allow_mirrors: iso.allow_mirrors.unwrap_or(false),
+            };
+            (parsed, mode_raw, allowed_raw)
+        }
+        None => (IsolationSpec::default(), None, Vec::new()),
+    };
+    let model_raw = spec.model.clone();
+    let model = spec
+        .model
+        .as_deref()
+        .and_then(LoadModel::parse)
+        .unwrap_or_default();
     Some(Test {
         namespace: object.metadata.namespace.clone()?,
         name: object.metadata.name.clone()?,
@@ -266,6 +342,9 @@ pub fn parse(object: &Object) -> Option<Test> {
         spec: TestSpec {
             concurrency: spec.concurrency.unwrap_or(10),
             rate: spec.rate,
+            model,
+            model_raw,
+            max_consecutive_refusals: spec.max_consecutive_refusals,
             duration_ms: millis(&spec.duration)?,
             ramp_up_ms: match spec.ramp_up {
                 Some(text) => millis(&text)?,
@@ -288,6 +367,13 @@ pub fn parse(object: &Object) -> Option<Test> {
                 .collect(),
             credentials,
             secret_name,
+            max_refusal_percent,
+            max_error_percent,
+            max_approximate_percent,
+            max_fallback_percent,
+            isolation,
+            isolation_mode_raw,
+            allowed_passthrough_raw,
         },
         stop: spec.stop.unwrap_or(false),
         status: object.data.get("status").cloned().unwrap_or(Value::Null),
@@ -295,7 +381,7 @@ pub fn parse(object: &Object) -> Option<Test> {
 }
 
 /// The `MimicLoadTest`s of the cluster by `(namespace, name)`.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Tests {
     items: RwLock<BTreeMap<(String, String), Test>>,
 }
@@ -332,6 +418,12 @@ impl Tests {
             .keys()
             .cloned()
             .collect()
+    }
+
+    /// What `pick` takes from each test, without a copy of the others.
+    pub fn select<T>(&self, pick: impl Fn(&Test) -> Option<T>) -> Vec<T> {
+        let items = self.items.read().unwrap_or_else(PoisonError::into_inner);
+        items.values().filter_map(pick).collect()
     }
 
     /// Every test, oldest first (then by namespace and name).
@@ -398,8 +490,10 @@ pub struct LoadMetrics {
 }
 
 impl LoadMetrics {
-    pub fn register(registry: &mut Registry) -> LoadMetrics {
+    /// Also the results of the runs of `tests` that ended a short time ago.
+    pub fn register(registry: &mut Registry, tests: Arc<Tests>) -> LoadMetrics {
         let metrics = LoadMetrics::default();
+        registry.register_collector(Box::new(results::RunResults(tests)));
         registry.register("load_runs", "Load test runs ended", metrics.runs.clone());
         registry.register(
             "load_active_runs",
@@ -436,11 +530,24 @@ pub struct PostsRead {
     pub posts: BTreeMap<String, crate::store::load::StoredPost>,
 }
 
-/// A plan as serialised for the store, with its ports and the skipped endpoints.
+/// A plan as serialised for the store, with its ports, skipped endpoints, and weighted coverage.
 pub struct Built {
     pub json: String,
     pub ports: Vec<u16>,
     pub skipped: BTreeMap<String, u64>,
+    pub coverage: serde_json::Value,
+}
+
+/// Reports active mesh `HTTPRoute` mirrors affecting a namespace for strict load isolation
+/// (spec §7.8, `LDT-22`, #967).
+pub trait MirrorSource: Send + Sync {
+    fn active_mirrors(&self, namespace: &str) -> Vec<String>;
+}
+
+impl MirrorSource for crate::mesh::Hub {
+    fn active_mirrors(&self, namespace: &str) -> Vec<String> {
+        crate::mesh::Hub::active_mirrors(self, namespace)
+    }
 }
 
 /// The reconciler.
@@ -452,6 +559,7 @@ pub struct Reconciler {
     pub runs: Arc<RunIndex>,
     pub slices: Arc<SliceCache>,
     pub cluster: Arc<dyn Cluster>,
+    pub mirrors: Option<Arc<dyn MirrorSource>>,
     pub seed: Arc<SeedSlot>,
     pub cert: Arc<CertSlot>,
     pub metrics: LoadMetrics,

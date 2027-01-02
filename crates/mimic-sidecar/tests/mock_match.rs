@@ -136,24 +136,22 @@ fn api_tls() -> (ServerConfig, String) {
     params
         .distinguished_name
         .push(DnType::CommonName, "controller ca".to_string());
-    let ca_key = KeyPair::generate().unwrap();
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let ca_pem = params.self_signed(&ca_key).unwrap().pem();
     let ca = Issuer::new(params, ca_key);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
     let cert = params.signed_by(&key, &ca).unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from(cert.der().to_vec())],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-    )
-    .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
     (config, ca_pem)
 }
 
@@ -255,6 +253,7 @@ fn start_puller(
         target: Some(Target {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),
+            server_name: None,
             token_file: token,
             workload: "front".into(),
         }),
@@ -376,12 +375,12 @@ fn tls_ca_for_users() -> (Arc<CaState>, CertificateDer<'static>) {
     params
         .distinguished_name
         .push(DnType::CommonName, "root".to_string());
-    let root_key = KeyPair::generate().unwrap();
+    let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let root_cert = params.self_signed(&root_key).unwrap();
     let root_der = root_cert.der().clone();
     let root = Issuer::new(params, root_key);
 
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -399,13 +398,11 @@ fn tls_ca_for_users() -> (Arc<CaState>, CertificateDer<'static>) {
 fn tls_client_config(root: &CertificateDer<'static>, alpn: &[&[u8]]) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(root.clone()).unwrap();
-    let mut cfg = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Arc::new(cfg)
 }
@@ -905,6 +902,7 @@ async fn msx_07_discovery_pull_gives_strict_before_mesh_view_switches_to_mock() 
     cfg.target = Some(mimic_sidecar::discovery::Target {
         url: format!("https://{}", mesh.addr),
         ca: mesh.ca_pem.clone(),
+        server_name: None,
         token_file: token,
         workload: "front".into(),
     });

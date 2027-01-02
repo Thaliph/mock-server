@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,8 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
-use socket2::{Domain, Socket, Type};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use socket2::{Domain, SockRef, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -222,6 +223,10 @@ pub struct Shared {
     mock: Option<Mock>,
     load: Option<crate::load::Marker>,
     mesh: Option<crate::mesh::MeshState>,
+    mesh_certificate: Option<crate::mesh::certificate::CertificateState>,
+    mesh_receiver: crate::mesh::receiver::ReceiverState,
+    mesh_tls: mimic_core::mesh::tls::TlsMode,
+    mesh_plain_ports: Vec<u16>,
     original_dst: OriginalDst,
     stop: watch::Sender<bool>,
     abort: watch::Sender<bool>,
@@ -283,6 +288,10 @@ impl Shared {
             mock: None,
             load: None,
             mesh: None,
+            mesh_certificate: None,
+            mesh_receiver: crate::mesh::receiver::ReceiverState::new(),
+            mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
+            mesh_plain_ports: Vec::new(),
             original_dst,
             stop: watch::channel(false).0,
             abort: watch::channel(false).0,
@@ -433,6 +442,53 @@ impl Shared {
         self.mesh.as_ref()
     }
 
+    /// Provides the mesh certificate state for inbound mTLS (§7.13 "The receiver").
+    pub fn with_mesh_certificate(
+        mut self,
+        certificate: crate::mesh::certificate::CertificateState,
+    ) -> Shared {
+        self.mesh_certificate = Some(certificate);
+        self
+    }
+
+    pub(crate) fn mesh_certificate(&self) -> Option<&crate::mesh::certificate::CertificateState> {
+        self.mesh_certificate.as_ref()
+    }
+
+    /// Provides the mesh receiver state (metrics, slot limits, log throttling) (§7.13).
+    pub fn with_mesh_receiver(mut self, receiver: crate::mesh::receiver::ReceiverState) -> Shared {
+        self.mesh_receiver = receiver;
+        self
+    }
+
+    pub(crate) fn mesh_receiver(&self) -> &crate::mesh::receiver::ReceiverState {
+        &self.mesh_receiver
+    }
+
+    /// Sets the mesh TLS mode for inbound mTLS (§7.13 "Modes").
+    pub fn with_mesh_tls(mut self, mode: mimic_core::mesh::tls::TlsMode) -> Shared {
+        self.mesh_tls = mode;
+        self
+    }
+
+    pub(crate) fn mesh_tls(&self) -> mimic_core::mesh::tls::TlsMode {
+        self.mesh
+            .as_ref()
+            .map_or(self.mesh_tls, |mesh| mesh.receiver_tls_mode())
+    }
+
+    /// Sets the pod ports that stay open to plain connections in `strict` mode (§7.13).
+    pub fn with_mesh_plain_ports(mut self, ports: Vec<u16>) -> Shared {
+        self.mesh_plain_ports = ports;
+        self
+    }
+
+    pub(crate) fn mesh_plain_ports(&self) -> Vec<u16> {
+        self.mesh
+            .as_ref()
+            .map_or_else(|| self.mesh_plain_ports.clone(), |mesh| mesh.plain_ports())
+    }
+
     /// Intercepts outbound TLS as `tls` says instead of passing it all through.
     pub fn with_tls(mut self, tls: Interception) -> Shared {
         self.tls = tls;
@@ -448,14 +504,46 @@ impl Shared {
     }
 }
 
+/// Builds the original IPv6 destination socket address, preserving the scope ID.
+fn ipv6_original_dst(
+    ip: Ipv6Addr,
+    port: u16,
+    flowinfo: u32,
+    raw_scope: u32,
+    local_scope: u32,
+    peer_scope: u32,
+) -> SocketAddr {
+    let scope = if raw_scope != 0 {
+        raw_scope
+    } else if (ip.segments()[0] & 0xffc0) == 0xfe80 {
+        if local_scope != 0 {
+            local_scope
+        } else {
+            peer_scope
+        }
+    } else {
+        0
+    };
+    SocketAddr::V6(SocketAddrV6::new(ip, port, flowinfo, scope))
+}
+
 /// The destination read from netfilter's `SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST`; fails when
 /// the connection was not redirected.
 pub fn kernel_original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
-    if stream.local_addr()?.is_ipv6() {
+    let local = stream.local_addr()?;
+    if let SocketAddr::V6(local_v6) = local {
         let sa = getsockopt(stream, sockopt::Ip6tOriginalDst).map_err(io::Error::from)?;
-        Ok(SocketAddr::new(
-            IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)),
+        let peer_scope = match stream.peer_addr().ok() {
+            Some(SocketAddr::V6(peer_v6)) => peer_v6.scope_id(),
+            _ => 0,
+        };
+        Ok(ipv6_original_dst(
+            Ipv6Addr::from(sa.sin6_addr.s6_addr),
             u16::from_be(sa.sin6_port),
+            sa.sin6_flowinfo,
+            sa.sin6_scope_id,
+            local_v6.scope_id(),
+            peer_scope,
         ))
     } else {
         let sa = getsockopt(stream, sockopt::OriginalDst).map_err(io::Error::from)?;
@@ -632,6 +720,69 @@ pub fn raise_fd_limit() {
     }
 }
 
+/// Serves the connections that waited in the queue of `listener` before the sidecar started, when
+/// systemd held the socket (spec §7.11, #867). One whose client already closed gets nothing: the
+/// request failed for the application, so it must not reach the destination now.
+pub fn serve_waiting(
+    listener: &TcpListener,
+    direction: Direction,
+    shared: &Arc<Shared>,
+) -> io::Result<()> {
+    let mut waiting = Vec::new();
+    // At most one full queue: new connections that keep coming must not delay the start.
+    for _ in 0..=backlog() {
+        match SockRef::from(listener).accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(true)?;
+                waiting.push(TcpStream::from_std(socket.into())?);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let (shared, stopped) = (shared.clone(), shared.stopped());
+    tokio::spawn(async move {
+        tokio::pin!(stopped);
+        let (waited, mut left) = (waiting.len(), 0);
+        for stream in waiting {
+            let slot = tokio::select! {
+                () = &mut stopped => return,
+                Ok(slot) = shared.permits(direction).acquire_owned() => slot,
+            };
+            // After the wait for the slot, so that the check is as late as possible.
+            if client_left(&stream) {
+                left += 1;
+                continue;
+            }
+            let active = shared.track(direction, slot);
+            tokio::spawn(connection::handle(
+                stream,
+                direction,
+                shared.clone(),
+                active,
+            ));
+        }
+        tracing::info!(
+            direction = direction.as_str(),
+            waited,
+            left,
+            "connections waited for the sidecar"
+        );
+    });
+    Ok(())
+}
+
+/// True when the client closed the connection, or only its sending side. An error counts too: no
+/// answer can reach this client.
+fn client_left(stream: &TcpStream) -> bool {
+    let mut fds = [PollFd::new(stream, PollFlags::RDHUP)];
+    !matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
+}
+
 /// Accepts connections on `listener` until [`Shared::shutdown`].
 pub fn spawn_listener(listener: TcpListener, direction: Direction, shared: Arc<Shared>) {
     let stopped = shared.stopped();
@@ -702,5 +853,45 @@ mod backlog_tests {
         for bad in [None, Some(""), Some("many"), Some("0"), Some("-1")] {
             assert_eq!(backlog_from(bad), 1024, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ipv6_scope_tests {
+    use std::net::{Ipv6Addr, SocketAddr};
+
+    use super::ipv6_original_dst;
+
+    #[test]
+    fn prx_ipv6_original_dst_preserves_scope_id() {
+        let ll = "fe80::1".parse::<Ipv6Addr>().unwrap();
+        let global = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+
+        // Explicit kernel scope wins over local and peer scopes.
+        let addr = ipv6_original_dst(ll, 8080, 7, 3, 2, 1);
+        let SocketAddr::V6(v6) = addr else {
+            panic!("expected IPv6 socket address");
+        };
+        assert_eq!(v6.scope_id(), 3, "raw scope ID preserved");
+        assert_eq!(v6.flowinfo(), 7, "flowinfo preserved");
+        assert_eq!(v6.port(), 8080, "port preserved");
+
+        // Link-local falls back to local_scope when raw_scope is 0.
+        let SocketAddr::V6(v6) = ipv6_original_dst(ll, 8080, 0, 0, 5, 2) else {
+            panic!("expected IPv6 socket address");
+        };
+        assert_eq!(v6.scope_id(), 5, "link-local falls back to local scope");
+
+        // Link-local falls back to peer_scope when raw_scope and local_scope are 0.
+        let SocketAddr::V6(v6) = ipv6_original_dst(ll, 8080, 0, 0, 0, 9) else {
+            panic!("expected IPv6 socket address");
+        };
+        assert_eq!(v6.scope_id(), 9, "link-local falls back to peer scope");
+
+        // Global IPv6 keeps scope_id == 0 when raw_scope is 0.
+        let SocketAddr::V6(v6) = ipv6_original_dst(global, 8080, 0, 0, 5, 9) else {
+            panic!("expected IPv6 socket address");
+        };
+        assert_eq!(v6.scope_id(), 0, "global IPv6 keeps zero scope");
     }
 }

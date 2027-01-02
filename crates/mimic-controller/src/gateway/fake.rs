@@ -38,7 +38,7 @@ pub(super) fn settings(namespaces: &[&str]) -> Settings {
         image: "ghcr.io/thaliph/mimic-sidecar@sha256:00".into(),
         log: "info".into(),
         resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"},
-                          "limits": {"memory": "256Mi"}}),
+                          "limits": {"memory": "448Mi"}}),
         max_connections: 512,
         controller_url: "https://mimic-controller.mimic-system.svc:8444".into(),
     }
@@ -61,6 +61,7 @@ pub(super) fn listener(name: &str, port: u16, protocol: &str) -> Listener {
         protocol: protocol.into(),
         allowed_from: None,
         kinds: None,
+        tls: None,
         unknown_fields: vec![],
     }
 }

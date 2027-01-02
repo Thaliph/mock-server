@@ -7,7 +7,7 @@
           "uid": "${datasource}"
         },
         "enable": true,
-        "expr": "count(time() - process_start_time_seconds{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"} < 60) > 0",
+        "expr": "count(time() - process_start_time_seconds{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"} < 60) > 0",
         "iconColor": "blue",
         "name": "Process started",
         "step": "60s",
@@ -19,7 +19,7 @@
           "uid": "${datasource}"
         },
         "enable": true,
-        "expr": "sum by (to) (increase(mimic_mock_mode_switches_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[2m])) > 0",
+        "expr": "sum by (to) (increase(mimic_mock_mode_switches_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[2m])) > 0",
         "iconColor": "blue",
         "name": "Mode switch",
         "step": "60s",
@@ -31,7 +31,7 @@
           "uid": "${datasource}"
         },
         "enable": true,
-        "expr": "max(mimic_mock_latency_factor{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}) != max(mimic_mock_latency_factor{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"} offset 2m)",
+        "expr": "max(mimic_mock_latency_factor{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}) != max(mimic_mock_latency_factor{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"} offset 2m)",
         "iconColor": "blue",
         "name": "Latency factor changed",
         "step": "60s",
@@ -78,27 +78,13 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Mode of the pods: discovery or mock. The two values differ while the pods converge.",
+      "description": "Pod count per effective mode (none, discovery, mock). Mixed states show multiple groups.",
       "fieldConfig": {
         "defaults": {
           "color": {
             "mode": "thresholds"
           },
-          "mappings": [
-            {
-              "options": {
-                "0": {
-                  "index": 0,
-                  "text": "discovery"
-                },
-                "1": {
-                  "index": 1,
-                  "text": "mock"
-                }
-              },
-              "type": "value"
-            }
-          ],
+          "mappings": [],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -138,24 +124,13 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "min(mimic_mock_mode{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
-          "legendFormat": "min",
+          "expr": "sum by (mode) (mimic_mode{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+          "legendFormat": "{{mode}}",
           "range": true,
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "editorMode": "code",
-          "expr": "max(mimic_mock_mode{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
-          "legendFormat": "max",
-          "range": true,
-          "refId": "B"
         }
       ],
-      "title": "Mode (min, max over pods)",
+      "title": "Pods by effective mode",
       "type": "stat"
     },
     {
@@ -196,7 +171,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (to) (increase(mimic_mock_mode_switches_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__range]))",
+          "expr": "sum by (to) (increase(mimic_mock_mode_switches_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__range]))",
           "instant": true,
           "legendFormat": "{{to}}",
           "refId": "A"
@@ -256,7 +231,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "min(mimic_mock_latency_factor{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+          "expr": "min(mimic_mock_latency_factor{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
           "legendFormat": "min",
           "range": true,
           "refId": "A"
@@ -267,7 +242,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(mimic_mock_latency_factor{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+          "expr": "max(mimic_mock_latency_factor{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
           "legendFormat": "max",
           "range": true,
           "refId": "B"
@@ -333,7 +308,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (result) (rate(mimic_mock_requests_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+          "expr": "sum by (result) (rate(mimic_mock_requests_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
           "legendFormat": "{{result}}",
           "range": true,
           "refId": "A"
@@ -386,7 +361,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(mimic_mock_requests_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\", result=\"miss\"}[$__rate_interval])) / sum(rate(mimic_mock_requests_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+          "expr": "sum(rate(mimic_mock_requests_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\", result=\"miss\"}[$__rate_interval])) / sum(rate(mimic_mock_requests_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
           "legendFormat": "miss ratio",
           "range": true,
           "refId": "A"
@@ -439,7 +414,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (reason) (rate(mimic_mock_miss_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+          "expr": "sum by (reason) (rate(mimic_mock_miss_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
           "legendFormat": "{{reason}}",
           "range": true,
           "refId": "A"
@@ -492,7 +467,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (decision) (rate(mimic_mock_connections_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+          "expr": "sum by (decision) (rate(mimic_mock_connections_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
           "legendFormat": "{{decision}}",
           "range": true,
           "refId": "A"
@@ -575,7 +550,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(mimic_mock_pending{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+          "expr": "max(mimic_mock_pending{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
           "legendFormat": "pending",
           "range": true,
           "refId": "A"
@@ -586,7 +561,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(mimic_limit{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\", name=\"mock_max_pending\"})",
+          "expr": "max(mimic_limit{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\", name=\"mock_max_pending\"})",
           "legendFormat": "limit",
           "range": true,
           "refId": "B"
@@ -652,7 +627,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "time() - min(mimic_egress_last_pull_timestamp_seconds{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"} > 0)",
+          "expr": "time() - min(mimic_egress_last_pull_timestamp_seconds{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"} > 0)",
           "legendFormat": "age",
           "range": true,
           "refId": "A"
@@ -663,7 +638,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "min(mimic_egress_endpoints{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+          "expr": "min(mimic_egress_endpoints{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
           "legendFormat": "endpoints",
           "range": true,
           "refId": "B"
@@ -716,7 +691,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (result) (rate(mimic_egress_pulls_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+          "expr": "sum by (result) (rate(mimic_egress_pulls_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
           "legendFormat": "{{result}}",
           "range": true,
           "refId": "A"
@@ -812,7 +787,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(mimic_load_active_runs{job=\"$controller\"})",
+          "expr": "max(mimic_load_active_runs{cluster=~\"$cluster\", job=\"$controller\"})",
           "legendFormat": "active",
           "range": true,
           "refId": "A"
@@ -823,7 +798,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(mimic_limit{job=\"$controller\", name=\"load_max_runs\"})",
+          "expr": "max(mimic_limit{cluster=~\"$cluster\", job=\"$controller\", name=\"load_max_runs\"})",
           "legendFormat": "limit",
           "range": true,
           "refId": "B"
@@ -862,7 +837,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (phase, reason) (increase(mimic_load_runs_total{job=\"$controller\"}[$__range]))",
+          "expr": "sum by (phase, reason) (increase(mimic_load_runs_total{cluster=~\"$cluster\", job=\"$controller\"}[$__range]))",
           "format": "table",
           "instant": true,
           "legendFormat": "__auto",
@@ -883,12 +858,162 @@
       "type": "table"
     },
     {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Requests of each run that ended in the selected time range, by result, from the final results. A run that is shorter than the scrape interval is here too.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 39
+      },
+      "id": 26,
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (load_test, run, result) (last_over_time(mimic_load_run_requests{cluster=~\"$cluster\", job=\"$controller\", run_namespace=\"$namespace\", deployment=\"$deployment\"}[$__range]))",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "refId": "A"
+        }
+      ],
+      "title": "Final requests of each run",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        }
+      ],
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Requests per second of each run that ended in the selected time range, with its phase and reason.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 39
+      },
+      "id": 27,
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (load_test, run, phase, reason) (last_over_time(mimic_load_run_rps{cluster=~\"$cluster\", job=\"$controller\", run_namespace=\"$namespace\", deployment=\"$deployment\"}[$__range]))",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "refId": "A"
+        }
+      ],
+      "title": "Final rate and end state of each run",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        }
+      ],
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Latency of each run that ended in the selected time range, from the final results.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 39
+      },
+      "id": 28,
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (load_test, run, quantile) (last_over_time(mimic_load_run_latency_seconds{cluster=~\"$cluster\", job=\"$controller\", run_namespace=\"$namespace\", deployment=\"$deployment\"}[$__range]))",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "__auto",
+          "refId": "A"
+        }
+      ],
+      "title": "Final latency p50, p99 of each run",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        }
+      ],
+      "type": "table"
+    },
+    {
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 39
+        "y": 47
       },
       "id": 16,
       "panels": [],
@@ -918,7 +1043,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 40
+        "y": 48
       },
       "id": 17,
       "options": {
@@ -939,8 +1064,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (load_test) (rate(mimic_load_requests_total{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
-          "legendFormat": "achieved {{load_test}}",
+          "expr": "sum by (load_test, run) (rate(mimic_load_requests_total{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
+          "legendFormat": "achieved {{load_test}} {{run}}",
           "range": true,
           "refId": "A"
         },
@@ -950,8 +1075,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (load_test) (mimic_load_planned_rate{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"})",
-          "legendFormat": "planned {{load_test}}",
+          "expr": "sum by (load_test, run) (mimic_load_planned_rate{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"})",
+          "legendFormat": "planned {{load_test}} {{run}}",
           "range": true,
           "refId": "B"
         }
@@ -982,7 +1107,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 40
+        "y": 48
       },
       "id": 18,
       "options": {
@@ -1003,8 +1128,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (load_test, result) (rate(mimic_load_requests_total{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
-          "legendFormat": "{{load_test}} {{result}}",
+          "expr": "sum by (load_test, run, result) (rate(mimic_load_requests_total{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
+          "legendFormat": "{{load_test}} {{run}} {{result}}",
           "range": true,
           "refId": "A"
         }
@@ -1035,7 +1160,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 48
+        "y": 56
       },
       "id": 19,
       "options": {
@@ -1056,8 +1181,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (endpoint) (rate(mimic_load_requests_total{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
-          "legendFormat": "{{endpoint}}",
+          "expr": "sum by (load_test, run, endpoint) (rate(mimic_load_requests_total{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
+          "legendFormat": "{{load_test}} {{run}} {{endpoint}}",
           "range": true,
           "refId": "A"
         }
@@ -1088,7 +1213,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 48
+        "y": 56
       },
       "id": 20,
       "options": {
@@ -1109,8 +1234,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, endpoint) (rate(mimic_load_request_duration_seconds_bucket{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{endpoint}}",
+          "expr": "histogram_quantile(0.5, sum by (le, load_test, run, endpoint) (rate(mimic_load_request_duration_seconds_bucket{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{load_test}} {{run}} {{endpoint}}",
           "range": true,
           "refId": "A"
         },
@@ -1120,8 +1245,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, endpoint) (rate(mimic_load_request_duration_seconds_bucket{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{endpoint}}",
+          "expr": "histogram_quantile(0.99, sum by (le, load_test, run, endpoint) (rate(mimic_load_request_duration_seconds_bucket{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{load_test}} {{run}} {{endpoint}}",
           "range": true,
           "refId": "B"
         }
@@ -1165,7 +1290,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 56
+        "y": 64
       },
       "id": 21,
       "options": {
@@ -1186,8 +1311,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (load_test) (mimic_load_in_flight{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"})",
-          "legendFormat": "in flight {{load_test}}",
+          "expr": "sum by (load_test, run) (mimic_load_in_flight{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"})",
+          "legendFormat": "in flight {{load_test}} {{run}}",
           "range": true,
           "refId": "A"
         },
@@ -1197,8 +1322,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (load_test) (rate(mimic_load_missed_total{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
-          "legendFormat": "missed {{load_test}}",
+          "expr": "sum by (load_test, run) (rate(mimic_load_missed_total{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
+          "legendFormat": "missed {{load_test}} {{run}}",
           "range": true,
           "refId": "B"
         },
@@ -1208,8 +1333,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max by (load_test) (mimic_load_targets{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"})",
-          "legendFormat": "targets {{load_test}}",
+          "expr": "max by (load_test, run) (mimic_load_targets{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"})",
+          "legendFormat": "targets {{load_test}} {{run}}",
           "range": true,
           "refId": "C"
         }
@@ -1253,7 +1378,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 56
+        "y": 64
       },
       "id": 22,
       "options": {
@@ -1274,7 +1399,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max by (pod) (process_resident_memory_bytes{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"})",
+          "expr": "max by (pod) (process_resident_memory_bytes{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"})",
           "legendFormat": "memory {{pod}}",
           "range": true,
           "refId": "A"
@@ -1285,7 +1410,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (pod) (rate(process_cpu_seconds_total{job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
+          "expr": "sum by (pod) (rate(process_cpu_seconds_total{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\", load_test=~\"$load_test\"}[$__rate_interval]))",
           "legendFormat": "cpu {{pod}}",
           "range": true,
           "refId": "B"
@@ -1300,7 +1425,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 64
+        "y": 72
       },
       "id": 23,
       "panels": [],
@@ -1330,7 +1455,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 65
+        "y": 73
       },
       "id": 24,
       "options": {
@@ -1351,7 +1476,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (result) (rate(mimic_load_inbound_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+          "expr": "sum by (result) (rate(mimic_load_inbound_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
           "legendFormat": "{{result}}",
           "range": true,
           "refId": "A"
@@ -1383,7 +1508,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 65
+        "y": 73
       },
       "id": 25,
       "options": {
@@ -1404,7 +1529,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum by (result) (rate(mimic_admission_requests_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+          "expr": "sum by (result) (rate(mimic_admission_requests_total{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
           "legendFormat": "{{result}}",
           "range": true,
           "refId": "A"
@@ -1435,11 +1560,43 @@
         "type": "datasource"
       },
       {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
         "datasource": {
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(mimic_build_info{component=\"controller\"}, job)",
+        "definition": "label_values(mimic_build_info, cluster)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Cluster",
+        "multi": true,
+        "name": "cluster",
+        "options": [],
+        "query": {
+          "qryType": 1,
+          "query": "label_values(mimic_build_info, cluster)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(mimic_build_info{cluster=~\"$cluster\", component=\"controller\"}, job)",
         "hide": 0,
         "includeAll": false,
         "label": "Controller",
@@ -1448,7 +1605,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(mimic_build_info{component=\"controller\"}, job)",
+          "query": "label_values(mimic_build_info{cluster=~\"$cluster\", component=\"controller\"}, job)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,
@@ -1461,7 +1618,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(mimic_build_info{job=\"mimic-sidecar\"}, namespace)",
+        "definition": "label_values(mimic_build_info{cluster=~\"$cluster\", job=\"mimic-sidecar\"}, namespace)",
         "hide": 0,
         "includeAll": false,
         "label": "Namespace",
@@ -1470,7 +1627,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(mimic_build_info{job=\"mimic-sidecar\"}, namespace)",
+          "query": "label_values(mimic_build_info{cluster=~\"$cluster\", job=\"mimic-sidecar\"}, namespace)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,
@@ -1483,7 +1640,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(mimic_build_info{job=\"mimic-sidecar\", namespace=\"$namespace\"}, deployment)",
+        "definition": "label_values(mimic_build_info{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\"}, deployment)",
         "hide": 0,
         "includeAll": false,
         "label": "Deployment",
@@ -1492,7 +1649,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(mimic_build_info{job=\"mimic-sidecar\", namespace=\"$namespace\"}, deployment)",
+          "query": "label_values(mimic_build_info{cluster=~\"$cluster\", job=\"mimic-sidecar\", namespace=\"$namespace\"}, deployment)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,
@@ -1505,7 +1662,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(mimic_load_in_flight{job=\"mimic-load\", namespace=\"$namespace\"}, load_test)",
+        "definition": "label_values(mimic_load_in_flight{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\"}, load_test)",
         "hide": 0,
         "includeAll": true,
         "label": "Load test",
@@ -1514,7 +1671,7 @@
         "options": [],
         "query": {
           "qryType": 1,
-          "query": "label_values(mimic_load_in_flight{job=\"mimic-load\", namespace=\"$namespace\"}, load_test)",
+          "query": "label_values(mimic_load_in_flight{cluster=~\"$cluster\", job=\"mimic-load\", namespace=\"$namespace\"}, load_test)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 2,

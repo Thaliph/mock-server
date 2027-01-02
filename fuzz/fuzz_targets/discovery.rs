@@ -26,17 +26,20 @@
 //! The controller side (spec CTL-22): the input as text, and the recorded report with bytes
 //! of the input written over its JSON, go through `Report::from_json`, the structural check,
 //! re-redaction and the bounded merge with a fixed valid report. Nothing panics, and every
-//! merge result passes the check.
+//! merge result passes the check, also after the declared paths apply (spec PTH-09).
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use mimic_core::discovery::observed::Observation;
+use mimic_core::discovery::openapi::endpoint_list;
+use mimic_core::discovery::paths::Paths;
 use mimic_core::discovery::redact::Redactor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use mimic_core::discovery::report::{
-    Direction, Exchange, Limits, Report, TUNNEL_KINDS, Via, merge,
+    Direction, Exchange, Limits, MAX_FOLDS, Report, TUNNEL_KINDS, Via, merge,
 };
 use mimic_core::discovery::scope::{ScopeKey, authority_key};
 use mimic_core::discovery::store::merge_bounded;
@@ -70,6 +73,22 @@ fn push(stored: &Report, text: &str) {
             .is_ok(),
         "a merge result fails the structural check"
     );
+    // The declared paths (spec PTH-09): valid entries of the text, and some fixed ones.
+    let entries = text.split(['"', ',']).chain(["/{a}", "/a/b", "/a/{b}/c"]);
+    let mut report = bounded.report;
+    report.set_paths(Arc::new(Paths::new(entries)));
+    report.apply_paths();
+    assert!(
+        report
+            .check(LIMITS.max_endpoints, LIMITS.max_authorities)
+            .is_ok(),
+        "a report with declared paths fails the structural check"
+    );
+    let mut again = report.clone();
+    again.apply_paths();
+    assert!(again == report, "the declared paths apply once");
+    assert!(report.folds(LIMITS.max_literals).0.len() <= MAX_FOLDS);
+    let _ = endpoint_list(&report, LIMITS.max_literals);
 }
 
 fn headers(field: &[u8]) -> Vec<(String, String)> {

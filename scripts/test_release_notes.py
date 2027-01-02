@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Tests of scripts/release-notes.py (F12, criterion REL-02).
+"""Tests of scripts/release-notes.py (F12, criterion REL-02), and of the VM archives in the
+release: scripts/release-artefacts.sh and the archive steps of release.yml (REL-09, needs yq).
 
 The shipped CHANGELOG.md must give the 0.2.0-alpha.1 notes, and a copy with each listed defect
 must fail with one line that names the cause. Offline; run from the repository root:
 python3 -I scripts/test_release_notes.py
 """
 
+import hashlib
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -102,6 +105,13 @@ class ReleaseNotes(unittest.TestCase):
         r = fails(GOOD.replace("### Features", "### Zzz").replace("### Upgrade notes", "### Features").replace("### Zzz", "### Upgrade notes"))
         self.assertEqual(r.returncode, 1)
 
+    def test_rel_02_upgrade_notes_can_come_first(self):
+        upgrade = "### Upgrade notes\n\n- Fresh install.\n"
+        first = GOOD.replace(upgrade, "").replace("### Features\n\n- One", f"What it is.\n\n{upgrade}\n### Features\n\n- One")
+        r = fails(first)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("What it is.\n\n### Upgrade notes"))
+
     def test_rel_02_missing_spec_link(self):
         r = fails(GOOD.replace(LINK, "the spec"))
         self.assertEqual(r.returncode, 1)
@@ -153,6 +163,114 @@ class ReleaseNotes(unittest.TestCase):
             len([s for s in re.findall(r"^## \[", text, re.M)]),
             len(set(re.findall(r"^## \[([^\]]+)\]", text, re.M))),
         )
+
+
+class VmArchives(unittest.TestCase):
+    def test_rel_09_notes_verify_each_vm_archive(self):
+        digest = "sha256:" + "a" * 64
+        out = subprocess.run(
+            [str(ROOT / "scripts" / "release-artefacts.sh"), VERSION, digest, digest, digest],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        for arch in ("amd64", "arm64"):
+            file = f"mimic-external-{VERSION}-linux-{arch}.tar.gz"
+            self.assertIn(
+                f"cosign verify-blob --bundle {file}.sigstore.json \\\n"
+                "  --certificate-identity https://github.com/Thaliph/mock-server/.github/workflows/"
+                f"release.yml@refs/tags/v{VERSION} \\\n"
+                "  --certificate-oidc-issuer https://token.actions.githubusercontent.com \\\n"
+                f"  {file}\n",
+                out,
+            )
+
+    def test_rel_09_publish_signs_only_the_bytes_of_the_archive_job(self):
+        """An artifact can be replaced by any job of the run, a job output cannot."""
+        workflow = ROOT / ".github" / "workflows" / "release.yml"
+        jobs = json.loads(
+            subprocess.run(["yq", "-o=json", ".jobs", str(workflow)], capture_output=True, text=True, check=True).stdout
+        )
+        for arch in ("amd64", "arm64"):
+            self.assertEqual(jobs["archive"]["outputs"][arch], "${{ steps.sum.outputs.%s }}" % arch)
+        ids = [step.get("id") for step in jobs["publish"]["steps"]]
+        self.assertLess(ids.index("archives"), ids.index("index"), "the check comes before any tag or signature")
+        step = jobs["publish"]["steps"][ids.index("archives")]
+        self.assertEqual(step["env"]["AMD64"], "${{ needs.archive.outputs.amd64 }}")
+        self.assertEqual(step["env"]["ARM64"], "${{ needs.archive.outputs.arm64 }}")
+
+        def publish(swap=None, **outputs):
+            """Exit status of the step for two archives, after `swap` replaced one with its .sha256."""
+            with tempfile.TemporaryDirectory() as d:
+                archives = Path(d) / "archives"
+                archives.mkdir()
+                env = {"PATH": "/usr/bin:/bin", "VERSION": VERSION}
+                for arch in ("amd64", "arm64"):
+                    file = archives / f"mimic-external-{VERSION}-linux-{arch}.tar.gz"
+                    env[arch.upper()] = hashlib.sha256(arch.encode()).hexdigest()
+                    file.write_bytes(b"swapped" if arch == swap else arch.encode())
+                    line = f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n"
+                    (archives / f"{file.name}.sha256").write_text(line, encoding="utf-8")
+                return subprocess.run(
+                    ["bash", "-e", "-c", step["run"]], cwd=d, env={**env, **outputs}, capture_output=True
+                ).returncode
+
+        self.assertEqual(publish(), 0)
+        self.assertNotEqual(publish(swap="amd64"), 0)
+        self.assertNotEqual(publish(swap="arm64"), 0)
+        self.assertNotEqual(publish(AMD64=""), 0)
+
+    def test_rel_09_the_release_attaches_only_the_checked_files(self):
+        """A file that another job adds to an archive artifact does not reach the release page."""
+        workflow = ROOT / ".github" / "workflows" / "release.yml"
+        run = subprocess.run(
+            ["yq", "-r", '.jobs.publish.steps[] | select(.name == "GitHub release") | .run', str(workflow)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        names = [f"mimic-external-{VERSION}-linux-{arch}.tar.gz{suffix}"
+                 for arch in ("amd64", "arm64") for suffix in ("", ".sha256", ".sigstore.json")]
+        planted = f"mimic-external-{VERSION}-linux-x.tar.gz.sigstore.json"
+        with tempfile.TemporaryDirectory() as d:
+            # Stubs for the notes, and a `gh` that records its arguments.
+            for stub, body in {"bin/gh": 'printf "%s\\n" "$@" > gh.args', "bin/python3": ":",
+                               "scripts/release-artefacts.sh": ":"}.items():
+                path = Path(d) / stub
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                path.chmod(0o755)
+            (Path(d) / "archives").mkdir()
+            for name in [*names, planted]:
+                (Path(d) / "archives" / name).touch()
+            env = {"PATH": f"{d}/bin:/usr/bin:/bin", "TAG": f"v{VERSION}", "VERSION": VERSION, "PRERELEASE": "false"}
+            subprocess.run(["bash", "-e", "-c", run], cwd=d, env=env, check=True, capture_output=True)
+            args = (Path(d) / "gh.args").read_text(encoding="utf-8").splitlines()
+        attached = [a for a in args if a.startswith(("dist/", "archives/"))]
+        self.assertEqual(sorted(attached), sorted([f"dist/mimic-{VERSION}.tgz", *(f"archives/{n}" for n in names)]))
+
+    def test_rel_05_07_image_digests_use_build_job_outputs(self):
+        """Image digests flow through build job outputs rather than replaceable artifacts (#893)."""
+        workflow = ROOT / ".github" / "workflows" / "release.yml"
+        text = workflow.read_text(encoding="utf-8")
+        self.assertNotIn("digest-", text, "release.yml must not pass image digests through digest-* artifacts")
+        jobs = json.loads(
+            subprocess.run(["yq", "-o=json", ".jobs", str(workflow)], capture_output=True, text=True, check=True).stdout
+        )
+        expected_keys = ("app_amd64", "app_arm64", "init_amd64", "init_arm64")
+        for key in expected_keys:
+            self.assertEqual(jobs["build"]["outputs"][key], "${{ steps.digest.outputs.%s }}" % key)
+        self.assertIn("build", jobs["dry-run-summary"]["needs"])
+
+        e2e_step = next(s for s in jobs["e2e"]["steps"] if s.get("name") == "Pull the amd64 digests")
+        self.assertEqual(e2e_step["env"]["APP_AMD64"], "${{ needs.build.outputs.app_amd64 }}")
+        self.assertEqual(e2e_step["env"]["INIT_AMD64"], "${{ needs.build.outputs.init_amd64 }}")
+
+        dry_step = next(
+            s for s in jobs["dry-run-summary"]["steps"] if s.get("name") == "Release notes and indexes (dry run)"
+        )
+        for key in expected_keys:
+            self.assertEqual(dry_step["env"][key.upper()], "${{ needs.build.outputs.%s }}" % key)
+
+        index_step = next(s for s in jobs["publish"]["steps"] if s.get("id") == "index")
+        for key in expected_keys:
+            self.assertEqual(index_step["env"][key.upper()], "${{ needs.build.outputs.%s }}" % key)
 
 
 if __name__ == "__main__":

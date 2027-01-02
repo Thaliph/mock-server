@@ -7,9 +7,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimic_core::Mode;
 use mimic_core::load::gate::{self, Gate};
+use mimic_core::load::isolation::{
+    IsolationInput, IsolationMode, check_isolation, format_violations, validate_isolation,
+};
 use mimic_core::load::job::{JobInput, PolicyInput, job, job_name, network_policy};
 use mimic_core::load::plan::{self, Plan};
-use mimic_core::load::schedule::pods;
+use mimic_core::load::schedule::{LoadModel, effective_rate, pods};
 use mimic_core::load::summary::{PodResults, Summary, summary};
 use mimic_core::load::ticket::{self, Payload};
 use mimic_core::load::validate::{Params, validate};
@@ -124,6 +127,16 @@ impl Reconciler {
         self.metrics.active.set(running);
     }
 
+    fn resolved_rate(&self, test: &Test) -> Option<u64> {
+        effective_rate(
+            test.spec.model,
+            test.spec.rate,
+            test.spec.concurrency,
+            self.config.limits.max_rate,
+            self.config.limits.pod_concurrency,
+        )
+    }
+
     fn run_info(&self, test: &Test) -> RunInfo {
         RunInfo {
             namespace: test.namespace.clone(),
@@ -131,12 +144,13 @@ impl Reconciler {
             uid: test.uid.clone(),
             deployment: test.deployment.clone(),
             concurrency: test.spec.concurrency,
-            rate: test.spec.rate,
+            rate: self.resolved_rate(test),
             duration_ms: test.spec.duration_ms,
             ramp_up_ms: test.spec.ramp_up_ms,
             timeout_ms: test.spec.timeout_ms,
             start_timeout_ms: ms(self.config.start_timeout),
             pod_concurrency: self.config.limits.pod_concurrency,
+            max_consecutive_refusals: test.spec.max_consecutive_refusals,
             stop: test.stop,
         }
     }
@@ -259,15 +273,37 @@ impl Reconciler {
                 )
                 .await;
         }
+        if test
+            .spec
+            .model_raw
+            .as_deref()
+            .is_some_and(|m| LoadModel::parse(m).is_none())
+        {
+            return self
+                .fail(test, "Invalid", "spec.model must be open or closed", now_ms)
+                .await;
+        }
         let params = Params {
+            model: test.spec.model,
             concurrency: test.spec.concurrency,
             rate: test.spec.rate,
             duration_ms: test.spec.duration_ms,
             ramp_up_ms: test.spec.ramp_up_ms,
             timeout_ms: test.spec.timeout_ms,
+            max_refusal_percent: test.spec.max_refusal_percent,
+            max_error_percent: test.spec.max_error_percent,
+            max_approximate_percent: test.spec.max_approximate_percent,
+            max_fallback_percent: test.spec.max_fallback_percent,
+            max_consecutive_refusals: test.spec.max_consecutive_refusals,
         };
         if let Err(invalid) = validate(&params, &cfg.limits) {
             return self.fail(test, "Invalid", &invalid.message, now_ms).await;
+        }
+        if let Err((_field, message)) = validate_isolation(
+            test.spec.isolation_mode_raw.as_deref(),
+            &test.spec.allowed_passthrough_raw,
+        ) {
+            return self.fail(test, "Invalid", &message, now_ms).await;
         }
         if test.stop {
             let message = "stopped before it started";
@@ -278,6 +314,35 @@ impl Reconciler {
         if rank >= cfg.max_pending {
             let message = "too many Pending runs in the namespace (MIMIC_LOAD_MAX_PENDING)";
             return self.fail(test, "TooManyPending", message, now_ms).await;
+        }
+        if test.spec.isolation.mode == IsolationMode::Strict {
+            let effective = self.workloads.effective(&test.namespace, &test.deployment);
+            let active_mirrors = self
+                .mirrors
+                .as_ref()
+                .map(|m| m.active_mirrors(&test.namespace))
+                .unwrap_or_default();
+            // Pass mock: true during preflight so non-mock deployments still wait in WaitingForMock
+            // unless an egress violation is already present.
+            let violations = check_isolation(
+                &test.spec.isolation,
+                &IsolationInput {
+                    mock: true,
+                    tcp: effective.tcp,
+                    passthrough: &effective.passthrough,
+                    active_mirrors: &active_mirrors,
+                },
+            );
+            if !violations.is_empty() {
+                return self
+                    .fail(
+                        test,
+                        "IsolationViolation",
+                        &format_violations(&violations),
+                        now_ms,
+                    )
+                    .await;
+            }
         }
         let (waiting, failed, message) = if !self.slices.is_synced() {
             (
@@ -370,10 +435,19 @@ impl Reconciler {
                         .into_iter()
                         .map(|(reason, count)| (reason.to_string(), count))
                         .collect();
+                    let coverage = json!({
+                        "totalExchanges": planned.coverage.total_exchanges,
+                        "coveredExchanges": planned.coverage.covered_exchanges,
+                        "skippedExchanges": planned.coverage.skipped_exchanges,
+                        "coveragePermille": planned.coverage.coverage_permille,
+                        "coveragePercent": planned.coverage.coverage_percent,
+                        "skippedByReason": planned.coverage.skipped_by_reason,
+                    });
                     Some(Built {
                         json,
                         ports,
                         skipped,
+                        coverage,
                     })
                 })
                 .await
@@ -403,6 +477,7 @@ impl Reconciler {
                 "no endpoint of the report can be loaded",
             );
             status["skipped"] = json!(skipped);
+            status["coverage"] = built.coverage.clone();
             status["endTime"] = json!(rfc3339(now_ms));
             self.set_status(test, status).await;
             self.count("Failed", "NoEndpoints");
@@ -436,10 +511,13 @@ impl Reconciler {
         };
         let ticket = ticket::issue(&payload, |input| root.sign(input));
         let workers = pods(test.spec.concurrency, cfg.limits.pod_concurrency);
+        let resolved_rate = self.resolved_rate(test);
         let spec_json = json!({
             "name": test.name, "deployment": dep, "concurrency": test.spec.concurrency,
-            "rate": test.spec.rate, "durationMs": test.spec.duration_ms,
+            "model": test.spec.model.as_str(),
+            "rate": resolved_rate, "durationMs": test.spec.duration_ms,
             "rampUpMs": test.spec.ramp_up_ms, "timeoutMs": test.spec.timeout_ms,
+            "maxConsecutiveRefusals": test.spec.max_consecutive_refusals,
         })
         .to_string();
         let admitted = self
@@ -468,7 +546,7 @@ impl Reconciler {
         let (reason, message) = match admitted {
             Ok(()) => {
                 return self
-                    .start(test, ports, targets, &skipped, &ca, now_ms)
+                    .start(test, ports, targets, &skipped, &built.coverage, &ca, now_ms)
                     .await;
             }
             Err(AdmitError::Unavailable) => {
@@ -496,12 +574,14 @@ impl Reconciler {
     }
 
     /// Creates the NetworkPolicy and the Job of an admitted run (both idempotent).
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         &self,
         test: &Test,
         ports: &[u16],
         targets: usize,
         skipped: &BTreeMap<&str, u64>,
+        coverage: &Value,
         ca: &str,
         now_ms: u64,
     ) {
@@ -551,6 +631,7 @@ impl Reconciler {
                 status["targets"] = json!(targets);
                 status["pods"] = json!(0);
                 status["skipped"] = json!(skipped);
+                status["coverage"] = coverage.clone();
                 self.with_state(&test.uid, |s| s.start_ms = Some(now_ms));
                 self.set_status(test, status).await;
                 if new {
@@ -560,7 +641,8 @@ impl Reconciler {
                         deployment = test.deployment,
                         uid = test.uid,
                         concurrency = test.spec.concurrency,
-                        rate = test.spec.rate.unwrap_or(0),
+                        model = test.spec.model.as_str(),
+                        rate = self.resolved_rate(test).unwrap_or(0),
                         duration_ms = test.spec.duration_ms,
                         targets,
                         "load test started"
@@ -637,11 +719,40 @@ impl Reconciler {
                 )
                 .await;
         }
-        if !self.workloads.effective(ns, dep).mock {
+        let effective = self.workloads.effective(ns, dep);
+        if !effective.mock {
             let message = "the deployment left mock mode";
             return self
                 .end(test, "Aborted", "ModeLeft", message, now_ms, true)
                 .await;
+        }
+        if test.spec.isolation.mode == IsolationMode::Strict {
+            let active_mirrors = self
+                .mirrors
+                .as_ref()
+                .map(|m| m.active_mirrors(ns))
+                .unwrap_or_default();
+            let violations = check_isolation(
+                &test.spec.isolation,
+                &IsolationInput {
+                    mock: effective.mock,
+                    tcp: effective.tcp,
+                    passthrough: &effective.passthrough,
+                    active_mirrors: &active_mirrors,
+                },
+            );
+            if !violations.is_empty() {
+                return self
+                    .end(
+                        test,
+                        "Aborted",
+                        "IsolationViolation",
+                        &format_violations(&violations),
+                        now_ms,
+                        true,
+                    )
+                    .await;
+            }
         }
         let Some(posts) = self.posts_of(test, now_ms).await else {
             return;
@@ -836,6 +947,10 @@ impl Reconciler {
         now_ms: u64,
         cleanup: bool,
     ) {
+        debug_assert!(
+            super::results::REASONS.contains(&reason),
+            "a reason that the series of the runs do not know"
+        );
         let (ns, dep, uid) = (&test.namespace, &test.deployment, &test.uid);
         if cleanup {
             // The flag first: a generator that polls before its pod is gone stops.
@@ -857,6 +972,71 @@ impl Reconciler {
         let start = self.start_of(test, now_ms).await;
         let results: Vec<PodResults> = posts.values().map(|p| p.results.clone()).collect();
         let summary: Summary = summary(&plan, &results, now_ms.saturating_sub(start));
+        let thresholds = mimic_core::load::summary::Thresholds {
+            max_refusal_percent: test
+                .spec
+                .max_refusal_percent
+                .and_then(|v| u8::try_from(v).ok()),
+            max_error_percent: test
+                .spec
+                .max_error_percent
+                .and_then(|v| u8::try_from(v).ok()),
+        };
+        let (phase, reason, message) = if phase == "Succeeded"
+            && reason == "Completed"
+            && let Some(breach) = thresholds.check(&summary.total)
+        {
+            ("Failed", "ThresholdExceeded", breach.message())
+        } else if phase == "Succeeded"
+            && reason == "Completed"
+            && (test.spec.max_approximate_percent.is_some()
+                || test.spec.max_fallback_percent.is_some())
+        {
+            let pods = self
+                .store
+                .match_breakdown(ns, dep)
+                .await
+                .unwrap_or_default();
+            let (merged, _truncated) = mimic_core::mock::merge_pod_breakdowns(pods);
+            let match_thresholds = mimic_core::mock::MatchThresholds {
+                max_approximate_permille: test
+                    .spec
+                    .max_approximate_percent
+                    .and_then(|p| u16::try_from(p).ok())
+                    .map(|p| p.saturating_mul(10)),
+                max_fallback_permille: test
+                    .spec
+                    .max_fallback_percent
+                    .and_then(|p| u16::try_from(p).ok())
+                    .map(|p| p.saturating_mul(10)),
+                max_miss_permille: None,
+            };
+            match mimic_core::mock::evaluate_match_breakdown(merged, match_thresholds) {
+                Ok(report) if !report.passed => {
+                    let first = report.violations.first();
+                    let msg = match first {
+                        Some(v) if v.metric == "approximate" => format!(
+                            "spec.thresholds.maxApproximatePercent exceeded: {} permille > {} permille",
+                            v.observed_permille, v.limit_permille
+                        ),
+                        Some(v) if v.metric == "fallback" => format!(
+                            "spec.thresholds.maxFallbackPercent exceeded: {} permille > {} permille",
+                            v.observed_permille, v.limit_permille
+                        ),
+                        Some(v) => format!(
+                            "match breakdown threshold {} exceeded: {} permille > {} permille",
+                            v.metric, v.observed_permille, v.limit_permille
+                        ),
+                        None => "match breakdown threshold exceeded".to_string(),
+                    };
+                    ("Failed", "ThresholdExceeded", msg)
+                }
+                _ => (phase, reason, message.to_string()),
+            }
+        } else {
+            (phase, reason, message.to_string())
+        };
+        let message = message.as_str();
         let text = summary_json(&summary);
         let ended = Ended {
             phase,
@@ -888,7 +1068,7 @@ impl Reconciler {
         status["startTime"] = test.status.get("startTime").cloned().unwrap_or(Value::Null);
         status["endTime"] = json!(rfc3339(now_ms));
         status["pods"] = json!(posts.len());
-        for field in ["targets", "skipped"] {
+        for field in ["targets", "skipped", "coverage"] {
             if let Some(value) = test.status.get(field) {
                 status[field] = value.clone();
             }
@@ -920,7 +1100,7 @@ impl Reconciler {
         let mut status = status_of(phase, reason, "");
         status["startTime"] = test.status.get("startTime").cloned().unwrap_or(Value::Null);
         status["endTime"] = json!(rfc3339(end_ms));
-        for field in ["targets", "skipped"] {
+        for field in ["targets", "skipped", "coverage"] {
             if let Some(value) = test.status.get(field) {
                 status[field] = value.clone();
             }

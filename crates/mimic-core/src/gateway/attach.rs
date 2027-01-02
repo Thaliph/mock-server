@@ -11,7 +11,9 @@ use crate::condition::{Condition, bounded};
 use crate::mesh::input::{
     GATEWAY_GROUP, ParentGateway, ParentListener, ParentRef, Route, RouteNamespaces, Snapshot,
 };
-use crate::mesh::route::{CONTROLLER_NAME as MESH_CONTROLLER, Compiled, ParentStatus, compile};
+use crate::mesh::route::{
+    CONTROLLER_NAME as MESH_CONTROLLER, Compiled, ParentStatus, compile_for_gateway,
+};
 
 /// A route attached to a listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +32,7 @@ pub struct AttachedRoute {
 pub struct ListenerRoutes {
     pub port: u16,
     pub hostname: Option<String>,
+    pub certificates: Vec<String>,
     pub routes: Vec<AttachedRoute>,
 }
 
@@ -68,6 +71,7 @@ pub fn attach(snapshot: &Snapshot) -> Attached {
                     let routes = ListenerRoutes {
                         port: l.port,
                         hostname: l.hostname.clone(),
+                        certificates: l.certificates.clone(),
                         routes: vec![],
                     };
                     (l.name.clone(), routes)
@@ -100,7 +104,7 @@ pub fn attach(snapshot: &Snapshot) -> Attached {
         if named.is_empty() {
             continue;
         }
-        let c = compile(route, &snapshot.services, snapshot.grants.as_deref());
+        let c = compile_for_gateway(route, &snapshot.services, snapshot.grants.as_deref());
         // (Gateway key, listener name) -> effective hostnames, each listener once.
         let mut joins: BTreeMap<(String, &str), Vec<String>> = BTreeMap::new();
         let mut entries = vec![];
@@ -228,7 +232,7 @@ fn parent_ref(p: &ParentRef) -> Value {
 }
 
 /// An entry of one of mimic's two controllers: the mesh (Service parents) or the Gateway.
-fn is_mimic(entry: &Value) -> bool {
+pub fn is_mimic(entry: &Value) -> bool {
     entry["controllerName"] == MESH_CONTROLLER || entry["controllerName"] == CONTROLLER_NAME
 }
 

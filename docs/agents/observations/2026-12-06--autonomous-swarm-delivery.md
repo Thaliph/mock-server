@@ -16,7 +16,7 @@
    - `architect` — `antigravity` — `gemini-4-neon-high` — design, code-critic, and security-auditor passes (`ha_14` `NOAUTH`, `MAP` fail-closed ETag, `guard-command.sh` `e2e-journey` gap) — `escalation: none` — `quota: ok`
    - `verifier` — `antigravity` — `gemini-4-neon-medium` — independent PR review and delta checks across `#648`–`#653`, `#610`, `#612`, `#615` — `escalation: none` — `quota: ok`
    - `rust-dev` — `antigravity` — `gemini-4-hydrogen-high` — TDD red->green implementation for `#607`, `#615`, `#612`, `#610`, `#624`, `#621`, `#552` — `escalation: none (0 escalations needed)` — `quota: ok`
-   - `ops-ci` / `ops-docs` — `antigravity` — `gemini-4-hydrogen-medium` — CI sharding, hook/e2e updates, STE docs, threat model, retrospective — `escalation: none` — `quota: brief low-quota switch to claude-sonnet-5-5-low then restored`
+   - `ops-ci` / `ops-docs` — `antigravity` — `gemini-4-hydrogen-medium` — CI sharding, hook/e2e updates, STE docs, threat model, retrospective — `escalation: none` — `quota: brief low-quota switch to claude-sonnet-5-6-low then restored`
    - `monitor` — `antigravity` — `gemini-4-hydrogen-low` — swarm stall detection — `escalation: none` — `quota: ok`
    - Claude quota pool preserved at 50% weekly / 100% 5h as strict 0% fallback.
 5. **Useful tools and skills**: `/swarm` explicit per-worker model pinning, isolated Git worktrees (`.claude/worktrees/*`), `scripts/check-threat-model.sh`, `scripts/test_ci_plan.py`, `scripts/check-test-messages.sh`, `bash .claude/skills/deliver-feature/ship.sh`, and local `.graphifyignore` (18s incremental update, 15,721 nodes).

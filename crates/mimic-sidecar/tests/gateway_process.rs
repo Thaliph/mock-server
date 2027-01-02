@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -240,4 +241,47 @@ fn gw_20_admin_paths_answer_on_the_admin_port_only() {
     for path in ["/healthz", "/metrics", "/readyz"] {
         get(&mut connect(port), path).assert_no_route(&[]);
     }
+}
+
+#[test]
+fn gw_113_https_config_invalid_vars_exit_2_and_empty_reads_no_cert_dir() {
+    let _logs = capture_logs();
+    let p1 = free_port();
+    let p2 = free_port();
+    let ports_val = ports_value(&[p1]);
+    for (var, val) in [
+        ("MIMIC_GATEWAY_HTTPS_PORTS", p2.to_string().as_str()),
+        ("MIMIC_GATEWAY_HTTPS_PORTS", &ports_value(&[p1, p1])),
+        ("MIMIC_GATEWAY_HTTPS_PORTS", "x"),
+        ("MIMIC_GATEWAY_CERT_POLL", "0s"),
+        ("MIMIC_GATEWAY_CERT_POLL", "6m"),
+    ] {
+        let (code, stdout, stderr) = run_bounded(&[
+            ADMIN,
+            ("MIMIC_ROLE", "gateway"),
+            ("MIMIC_GATEWAY_PORTS", &ports_val),
+            (var, val),
+        ]);
+        assert_eq!(code, Some(2), "{var}={val}: {stderr}");
+        assert!(stderr.contains(var), "{var}={val}: {stderr}");
+        assert!(!stdout.contains("admin listening"), "{var}={val}");
+    }
+
+    // Without MIMIC_GATEWAY_HTTPS_PORTS: behaves as #457 and reads nothing from CERT_DIR.
+    let cert_dir = tempfile::tempdir().unwrap();
+    let sec = cert_dir.path().join("bad-tls");
+    fs::create_dir_all(&sec).unwrap();
+    fs::write(sec.join("tls.crt"), "corrupt-should-never-be-read").unwrap();
+    let (mut process, admin) = gateway(
+        &[p1],
+        &[("MIMIC_GATEWAY_CERT_DIR", cert_dir.path().to_str().unwrap())],
+    );
+    assert_eq!(http_get(admin, "/readyz").0, 200);
+    get(&mut connect(p1), "/").assert_no_route(&[]);
+    let logs = process.lines();
+    assert!(
+        !logs.iter().any(|l| l.contains("gateway certificate")),
+        "must not touch CERT_DIR without HTTPS ports"
+    );
+    drop(process);
 }

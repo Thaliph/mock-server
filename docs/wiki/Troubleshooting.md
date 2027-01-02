@@ -2,6 +2,7 @@
 
 Symptom, then cause and fix. Messages are the ones mimic logs; see [Operations](Operations#logs) for how
 to read the logs, and [Access logs](Access-logs) for the sidecar's access lines.
+Not listed here? [How to report it](https://github.com/Thaliph/mock-server/blob/main/docs/agents/feedback.md).
 
 ## Injection
 
@@ -13,6 +14,35 @@ Check the annotation: `kubectl -n demo get pod <pod> -o jsonpath='{.metadata.ann
 - No annotation: the pod is out of scope. Label the namespace (`mimic.platform.io/inject=enabled`), or
   use `selected` plus a `MimicWorkload` for the Deployment; the pod label `disabled` opts out.
   Injection only happens at pod creation: `kubectl rollout restart deploy/<name>`.
+
+**A pod has the annotation `mimic.platform.io/mesh-skipped: invalid-application`.** The label
+`mimic.platform.io/application` of its pod template is not a valid name. The pod has its sidecar, and its mode does not
+change. Write a DNS-1123 name, for example `cart`, or remove the label. Then restart the Deployment.
+
+**The API server refuses a pod or a change with `mesh marks: ...`.** The policy `mimic-mesh-marks` protects the keys that
+[mimic writes](Configuration#labels-and-annotations-of-a-pod).
+
+| The message names | What to do |
+|---|---|
+| `only mimic writes the annotation mimic.platform.io/mesh-application`, or `must be the application of the pod` | Remove the annotation from the manifest or the pod template. A copy of a running pod often has it. If you use `kubectl debug --copy-to`, see below. |
+| `no pod can have the label mimic.platform.io/mesh-tls yet` | Remove the label from the manifest or the pod template. |
+| `of a pod cannot change`, or `of a pod with a mark cannot change` | Change the pod template, and restart the workload. Do not change the running pod. |
+| `a binding cannot hold a mark` | Your scheduler copies the annotations of the pod to its binding, and the pod stays `Pending`. Volcano does this. Add the user of the scheduler to [`mesh.trustedSchedulers`](Configuration#helm-values). |
+
+When the webhook sees a new pod, it corrects these keys before the policy reads them. Thus the policy refuses a new pod in
+three cases:
+
+- the controller does not answer;
+- the namespace and the pod do not have the label `mimic.platform.io/inject`;
+- the pod has this label with the value `disabled`.
+
+**`kubectl debug --copy-to` is refused with `mesh marks: ...`.** With the profile `legacy`, `kubectl` copies the annotations of the
+pod, but not its labels and its owner. In a namespace without the label `mimic.platform.io/inject`, the webhook is not called for this
+copy. Use the profile `general`, which does not copy the annotations:
+
+```bash
+kubectl -n <namespace> debug <pod> --copy-to=<new name> --image=<image> --profile=general -it
+```
 
 **ReplicaSet shows `FailedCreate` ... `violates PodSecurity "baseline"` (or `restricted`).**
 `mimic-init` needs `NET_ADMIN`/`NET_RAW`. Set `pod-security.kubernetes.io/enforce=privileged` on the
@@ -29,12 +59,32 @@ from port 8443. A `FailedCreate` event that names `inject.mimic.platform.io` sho
 [Emergency: stop injection](Operations#emergency-stop-injection).
 
 **A `MimicWorkload` or label change had no effect.** It applies to pods created afterwards:
-`kubectl rollout restart`. This includes `spec.tls.exclude` and `spec.discovery.redact`.
+`kubectl rollout restart`. This includes `spec.tls.exclude`, `spec.discovery.redact` and `spec.discovery.paths`.
 
 **App containers do not start, the pod stays in init.** The sidecar is ready only once its listeners
 are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` (ERROR
 `redirection failed` means the iptables rules were not installed; the nodes need the nft backend) and
 `-c mimic-sidecar`.
+
+## Docker Compose
+
+**The calls are real, but the item is in `mock`.** Do the check of step 5 in
+[Docker Compose](Docker-Compose#add-mimic-to-your-project). Its table gives the causes. The most frequent one is a name in
+`workloads.json` that is not equal to `MIMIC_WORKLOAD`. The calls to a database without TLS are real by default, also in
+`mock`: see [Databases, brokers and WebSockets](Docker-Compose#databases-brokers-and-websockets).
+
+**The first calls can be real after a restart of the daemon or of the laptop.** No order of start exists there. Do
+`docker compose restart` before you use a project in `mock`.
+
+**`docker compose up` fails, or a service has no network.** See the table in
+[Restarts](Docker-Compose#restarts).
+
+**The service gets the status `599`.** It is in `mock`, and mimic has no recording of this request. To see
+the calls without a recording: open `http://localhost:8080/ui/workloads/local/<service>`. See
+[Find the calls to record](Mock-mode#find-the-calls-to-record).
+
+**A database or a socket is closed in `mock`.** See
+[Databases, brokers and WebSockets](Docker-Compose#databases-brokers-and-websockets).
 
 ## Controller
 
@@ -45,6 +95,28 @@ TLS seed. It does not need Valkey. Logs: `webhook certificate not in place yet`,
 **`mimic_valkey_up` is 0, or the log shows `valkey unreachable`.** The controller is still Ready and
 injects pods. Pushes get `503`. Check Valkey: `kubectl -n mimic-system get pods,pvc`; a Valkey stuck
 Pending usually has no StorageClass.
+
+**The log shows `mesh authority not ready`.** The controller cannot use the Secret `mimic-mesh-ca`. It stays Ready and
+injects pods. [Mesh](Mesh#what-is-coming) tells what uses this Secret today. The controller never creates a second
+authority while the record of the first one exists. Do not remove the record before the steps of
+[the restore](Operations#restore-the-authority-of-the-mesh) tell you to. `reason` gives the cause, and `error` gives the detail:
+
+| `reason` | Cause | What to do |
+|---|---|---|
+| `missing` | The Secret is absent, or it is empty and an authority existed. An [option of Helm](Install#upgrade) can cause this. | [Restore it](Operations#restore-the-authority-of-the-mesh) |
+| `invalid` | The Secret does not hold a root and its key, or the root expired. | [Restore it](Operations#restore-the-authority-of-the-mesh) |
+| `unknown_root` | The Secret holds an authority that is not the recorded one. | [Restore it](Operations#restore-the-authority-of-the-mesh) |
+| `unread` | The controller cannot read or write one of the Secrets, or its check failed. | Check the RBAC of the controller and the API server. If `error` is `the check of the Secrets panicked`, report it as an issue, without the Secret |
+
+**The log shows `mesh authority not read`.** One read or write of a Secret of the authority failed: `error` gives the cause.
+The controller keeps its last state, and tries again every 2 s. After a success, it writes no line if nothing changed. If
+`mimic_mesh_ca_ready` is `1`, the authority is loaded: do nothing. If the line comes back, check the RBAC of the controller and
+the API server.
+
+**The log of the controller shows `mesh watch error` with `pods is forbidden`.** The ClusterRole of the controller does not have
+the rule on pods of this version, for example after an upgrade of the image only. The injection, the mocks and the mesh work
+without it. Upgrade the chart, or add `list` and `watch` on `pods` to the ClusterRole. The controller asks again each 10 s, so it
+needs no restart.
 
 **Sidecars log `egress pull failed`, and the status shows no pod.** The sidecars cannot reach the
 sidecar API of the controller. If the controller is Ready, look for a NetworkPolicy of the app
@@ -106,6 +178,18 @@ the controller for `MIMIC_MESH_STALE_AFTER`. Calls still work, through the Clust
 the sidecar (`mimic_mesh_fallbacks_total` rises). Check the controller pods, the sidecar's
 `mesh view pull failed` lines (`kubectl logs <pod> -c mimic-sidecar`) and any NetworkPolicy towards the
 controller's sidecar API port. The sidecar goes back to pod IPs by itself at the next successful pull.
+
+**Log line `mesh certificate request failed`.** The sidecar did not get its certificate for the
+[encryption between pods](Mesh#what-is-coming). Nothing uses this certificate yet, so your traffic does not change. The
+sidecar tries again after at most 60 s, or after the time that the controller gives. The field `error` gives the cause:
+
+- `status 403 Forbidden`: the pod has no application. Look at its annotation `mimic.platform.io/mesh-skipped`.
+- `status 404 Not Found`: the controller is older than the sidecar, or it has `mesh.enabled: false`.
+- `status 503 Service Unavailable`: the authority is not ready. Look for `mesh authority not ready` in the logs of the controller.
+- `answer refused: expired`: the clock of the node and the clock of the controller differ.
+
+When the certificate arrives, the sidecar writes `mesh certificate loaded`. If you see `mesh certificate expired`, the sidecar
+got no new certificate for 16 h or more, or the clock of the node changed.
 
 **`503 watch_limit` in the controller logs.** A pod holds more than 2 view long-polls, or a namespace
 more than 25 % of the watch budget (`MIMIC_SIDECAR_API_MAX_WATCHES_PER_POD`,
@@ -210,7 +294,8 @@ the caller's sidecar ([Mesh](Mesh#mirroring)); a copy is best effort and each re
   sidecar memory limit with the total) or accept the skips; with `MIMIC_MESH_RETRY_BUFFER=0` no request with a
   body is mirrored.
 - `skipped_limit`: 256 copies to that Service port, or 1024 for the sidecar, were already in flight: the
-  mirror is slow or silent. The primary is not affected.
+  mirror is slow or silent. The primary is not affected. A gateway also counts here a request with a head of more
+  than about 15 KiB (less with many field lines), which it does not mirror.
 - `error`: no copy got a response head: the mirror Service has no ready endpoint, refuses connections, resets,
   or did not answer within 10 s (or the rule's `timeouts`). Over intercepted TLS the mirror pods must present a
   certificate valid for the name the app sent. A copy is never retried.
@@ -457,7 +542,8 @@ it. Reset that deployment's keys ([Operations](Operations#valkey)).
 
 **Too many or too few endpoints.** More than 32 literals at one path position are absorbed into a
 parameter (INFO `template absorbed`); ids are only recognised when id-like (digits, UUID, ULID, hex
-8+, long mixed). See [Discovery and redaction](Discovery-and-redaction#path-templating).
+8+, long mixed). Declare the paths that you know, and see why a segment is a parameter:
+[Paths that you declare](Discovery-and-redaction#paths-that-you-declare).
 
 **`kubectl get mimicworkload` shows empty columns.** The status refreshes every 30 s; a deployment
 without data has zero counts and no last push. WARN `status not updated` means Valkey is unavailable.
@@ -468,6 +554,10 @@ The status requires a CRD with the status subresource (upgrade the chart).
 **Pushes get `507`; sidecar WARN `report rejected` with `status` 507.** One report had more endpoints
 than `MIMIC_STORE_MAX_PUSH_ENDPOINTS` in a direction (256), or the namespace already has
 `MIMIC_STORE_MAX_DEPLOYMENTS` (50) deployments with data. The report is dropped whole.
+
+**Controller WARN `pull notes limit reached`; `mimic_store_writes_total{result="refused"}` rises.** The `namespace` has more than
+`MIMIC_STORE_MAX_DEPLOYMENTS` (50) injected deployments without a `MimicWorkload`. The controller does not note the last
+pull of the others. This changes no answer and no status. Raise the variable, or create a `MimicWorkload`.
 
 **Controller WARN `store limit reached` / `store evicted`.** A deployment exceeded
 `MIMIC_STORE_MAX_ENDPOINTS` or the sample budget; the busiest endpoints are kept. Check
@@ -498,6 +588,10 @@ no restart is needed.
 intermediate: look for ERROR `tls ca mismatch` (the seed changed; recreate the pod), ERROR `trust volume
 not published`, or WARN `intermediate request failed` (sidecar API unreachable or `503` while the seed
 is not loaded).
+
+**In `mock`, the connection to a database fails or is closed.** The access line has `"result":"mock_closed"`. The
+database uses TLS, or `spec.mock.tcp` is `refuse`. Add the database to `spec.mock.passthrough`, then restart the pods:
+see [Databases and other TCP protocols](Mock-mode#databases-and-other-tcp-protocols).
 
 **mTLS to a provider breaks.** Add the host to `spec.tls.exclude` (the connection is also remembered as
 `client_cert_requested` after the first).

@@ -1,3 +1,14 @@
+{{- if .Values.vm.enabled }}
+{{- if not .Values.vm.sourceRanges }}
+{{- fail "vm.enabled needs vm.sourceRanges (one or more CIDRs)" }}
+{{- end }}
+{{- if not (has .Values.vm.service.type (list "LoadBalancer" "NodePort")) }}
+{{- fail "vm.service.type must be LoadBalancer or NodePort" }}
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+{{- fail "vm.enabled requires networkPolicy.enabled=true: a NodePort Service, and the node port of a LoadBalancer (vm.service.type), apply no loadBalancerSourceRanges" }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -100,6 +111,13 @@ spec:
             # The mesh view (spec §7.2, §10.2); off: no view is served (404) and nothing is watched.
             - name: MIMIC_MESH
               value: {{ ternary "on" "off" .Values.mesh.enabled | quote }}
+            # The authority and the mode of the mesh certificates (spec §7.13).
+            - name: MIMIC_MESH_CA_SECRET
+              value: {{ include "mimic.meshCaSecret" . | quote }}
+            - name: MIMIC_MESH_TLS
+              value: {{ include "mimic.meshTlsMode" . | quote }}
+            - name: MIMIC_MESH_TRUST_DOMAIN
+              value: {{ include "mimic.meshTrustDomain" . | quote }}
             - name: MIMIC_CLUSTER_NAME
               value: {{ .Values.mesh.clusterName | quote }}
             - name: MIMIC_MESH_WATCH_TIMEOUT
@@ -155,6 +173,11 @@ spec:
             - name: MIMIC_GATEWAY_RESOURCES
               value: {{ toJson .Values.gateway.resources | quote }}
             {{- end }}
+            {{- if .Values.vm.enabled }}
+            # External VM listener (spec §7.11, #586).
+            - name: MIMIC_VM_API_ADDR
+              value: {{ printf "0.0.0.0:%v" (.Values.vm.port | int64) | quote }}
+            {{- end }}
           ports:
             - name: admin
               containerPort: 8081
@@ -162,11 +185,23 @@ spec:
               containerPort: 8443
             - name: sidecar-api
               containerPort: {{ .Values.controller.sidecarApiPort }}
+            {{- if .Values.vm.enabled }}
+            - name: vm-api
+              containerPort: {{ .Values.vm.port | int64 }}
+              protocol: TCP
+            {{- end }}
             # The read API and UI (spec §7.5) listen on MIMIC_UI_ADDR, 127.0.0.1:8080 by default: loopback only, reached
             # with kubectl port-forward. Declared for information; no Service or NetworkPolicy port exposes it (UI-14).
             - name: mimic-ui
               containerPort: 8080
               protocol: TCP
+          # SIGTERM comes after this sleep. Meanwhile the Service removes the endpoint of the pod and the webhook
+          # still answers. HA-15 measures a rolling update; spec §11.1 has the cases where a pod still gets no sidecar.
+          # shortcut: fixed at 5 s; a cluster that removes endpoints more slowly needs a value.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           livenessProbe:
             httpGet: {path: /healthz, port: admin}
             periodSeconds: 10
@@ -228,3 +263,33 @@ spec:
     - name: sidecar-api
       port: {{ .Values.controller.sidecarApiPort }}
       targetPort: sidecar-api
+{{- if .Values.vm.enabled }}
+---
+# VM listener Service (spec §7.11, #586): externalTrafficPolicy Local preserves client source IP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-vm-api
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mimic-controller
+  {{- with .Values.vm.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.vm.service.type }}
+  externalTrafficPolicy: Local
+  {{- if eq .Values.vm.service.type "LoadBalancer" }}
+  loadBalancerSourceRanges:
+    {{- toYaml .Values.vm.sourceRanges | nindent 4 }}
+  {{- end }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/name: mimic-controller
+  ports:
+    - name: vm-api
+      port: {{ .Values.vm.port | int64 }}
+      targetPort: vm-api
+      protocol: TCP
+{{- end }}
