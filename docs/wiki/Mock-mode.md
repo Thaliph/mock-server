@@ -147,6 +147,16 @@ The sidecar answers from the **egress snapshot** of its own Deployment, and from
    The destination is still not called. Each distinct miss is logged once per mock period (WARN `mock miss`, the
    path without its query).
 
+## Match tier breakdown
+
+Each sidecar counts mocked requests by match tier (`exact`, `endpoint`, `fallback`, and `miss`) under
+redacted endpoint keys and posts snapshots to the controller (`POST /v1/workloads/<dep>/match-breakdown`).
+Read the merged deployment breakdown and check optional lenient thresholds (`0` to `1000` permille) with:
+
+```bash
+curl -s 'localhost:8080/v1/workloads/demo/front/match-breakdown?maxApproximatePermille=200' | jq
+```
+
 ## Find the calls to record
 
 The controller keeps a list of the calls that got `599` because the recording does not have them. The page of the service

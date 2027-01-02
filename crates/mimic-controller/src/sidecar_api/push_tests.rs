@@ -1175,6 +1175,7 @@ async fn dsc_25_store_samples_metrics_track_retention_truncation_and_eviction() 
 }
 
 mod assets;
+mod breakdown;
 
 #[tokio::test]
 async fn shp_02_http_push_defaults_missing_final_to_false_and_honors_final_true() {

@@ -333,3 +333,31 @@ impl MissingTable {
         (self.revision, list)
     }
 }
+
+/// Builds a redacted, bounded endpoint key `"{method} {authority}{template}"` for match tier
+/// breakdown reporting (`MCK-27`, #988), reusing the same redaction and templating as missing
+/// calls so no raw IDs or secrets enter breakdown keys.
+pub fn breakdown_key(authority: &str, method_raw: &str, path: &str, grpc: bool) -> String {
+    let m = method(method_raw);
+    let t = template(path, grpc);
+    let mut key = if authority.is_empty() {
+        format!("{m} {t}")
+    } else {
+        format!("{m} {authority}{t}")
+    };
+    if key.chars().any(char::is_control) {
+        key = key.chars().filter(|c| !c.is_control()).collect();
+    }
+    if key.len() > super::breakdown::MAX_BREAKDOWN_KEY_BYTES {
+        let mut end = super::breakdown::MAX_BREAKDOWN_KEY_BYTES;
+        while !key.is_char_boundary(end) {
+            end -= 1;
+        }
+        key.truncate(end);
+    }
+    if key.is_empty() {
+        super::breakdown::OTHER_ENDPOINT.to_string()
+    } else {
+        key
+    }
+}
