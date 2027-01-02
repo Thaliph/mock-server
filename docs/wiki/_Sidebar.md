@@ -22,6 +22,7 @@
 **Run**
 - [Configuration](Configuration)
 - [Operations](Operations)
+- [Build provenance](Build-provenance)
 - [Access logs](Access-logs)
 - [Monitoring](Monitoring)
 - [Security](Security)
