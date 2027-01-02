@@ -310,7 +310,7 @@ fn tls_client(addr: SocketAddr, ca_pem: &[u8]) -> Tls {
     for cert in CertificateDer::pem_slice_iter(ca_pem) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(mimic_mesh_tls::ring_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -2275,7 +2275,7 @@ fn https_request(
 fn intermediate_payload(deployment: &str) -> Vec<u8> {
     use base64::Engine;
     use rcgen::PublicKeyData;
-    let kp = rcgen::KeyPair::generate().unwrap();
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     serde_json::to_vec(&serde_json::json!({
         "deployment": deployment,
         "public_key": base64::engine::general_purpose::STANDARD

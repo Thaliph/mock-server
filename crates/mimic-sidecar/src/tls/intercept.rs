@@ -464,7 +464,7 @@ impl Plan {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(mimic_mesh_tls::ring_provider())
 }
 
 /// The first existing of `stores`, plus `dir/trust/*/image-ca.pem`. Unreadable files are

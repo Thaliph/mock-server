@@ -50,7 +50,7 @@ struct FakePki {
 }
 
 fn make_fake_pki() -> FakePki {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = mimic_mesh_tls::ring_provider().install_default();
 
     // Controller HTTPS cert (SAN 127.0.0.1).
     let mut ctrl_ca_params = CertificateParams::default();
@@ -66,13 +66,16 @@ fn make_fake_pki() -> FakePki {
     leaf_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
     let leaf_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf_cert = leaf_params.signed_by(&leaf_kp, &ctrl_issuer).unwrap();
-    let mut ctrl_cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![leaf_cert.der().clone()],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_kp.serialize_der())),
-        )
-        .unwrap();
+    let mut ctrl_cfg =
+        ServerConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf_cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_kp.serialize_der())),
+            )
+            .unwrap();
     ctrl_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     // Workload root CA (returned in `root` key on VM listener).

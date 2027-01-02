@@ -30,7 +30,7 @@ use super::mesh_pods::cluster_ip;
 pub type Authority = Issuer<'static, KeyPair>;
 
 pub fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
-    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+    Arc::new(mimic_mesh_tls::ring_provider())
 }
 
 pub fn authority(name: &str) -> (Authority, CertificateDer<'static>) {
@@ -41,7 +41,7 @@ pub fn authority(name: &str) -> (Authority, CertificateDer<'static>) {
     params
         .distinguished_name
         .push(DnType::CommonName, name.to_string());
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     (Issuer::new(params, key), cert.der().clone())
 }
@@ -62,7 +62,7 @@ pub fn pem(der: &CertificateDer<'_>) -> String {
 
 pub fn ca_state() -> (Arc<CaState>, CertificateDer<'static>) {
     let (root, root_der) = authority("mimic root");
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -85,7 +85,7 @@ pub struct SilentTls {
 }
 
 async fn silent_tls(ca: &Authority) -> SilentTls {
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = ["cart.shop.svc", "other.shop.svc"]
         .iter()
@@ -204,7 +204,7 @@ pub async fn http_tls_pod(name: &str, ca: &Authority, sans: &[&str]) -> super::m
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use std::sync::atomic::Ordering;
 
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = sans
         .iter()

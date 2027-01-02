@@ -80,7 +80,7 @@ async fn trc_02_trace_fields_cross_an_intercepted_tls_connection() {
     for proto in Proto::ALL {
         let alpn: &[u8] = if proto.h2() { b"h2" } else { b"http/1.1" };
         let (pod_ca, pod_root) = authority("pods");
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::default();
         params.subject_alt_names = vec![SanType::DnsName(CART.0.try_into().unwrap())];
         let cert = params.signed_by(&key, &pod_ca).unwrap();

@@ -571,7 +571,7 @@ impl Sidecar<'_> {
         roots
             .add(CertificateDer::from_pem_slice(&ca).unwrap())
             .unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(mimic_mesh_tls::ring_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -613,7 +613,7 @@ impl Sidecar<'_> {
     fn root(&self) -> String {
         use rcgen::PublicKeyData;
 
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let body = json!({
             "deployment": "front",
             "public_key": STANDARD.encode(key.subject_public_key_info()),

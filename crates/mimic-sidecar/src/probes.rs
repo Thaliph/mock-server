@@ -342,7 +342,7 @@ async fn health_check(
 /// and no proxy from the environment.
 fn client() -> Result<Client, reqwest::Error> {
     // Already installed by an earlier call: the existing provider is the same one.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = mimic_mesh_tls::ring_provider().install_default();
     Client::builder()
         .danger_accept_invalid_certs(true)
         .redirect(redirect::Policy::none())

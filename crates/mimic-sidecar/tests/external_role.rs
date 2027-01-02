@@ -49,7 +49,7 @@ struct ControllerCert {
 
 /// Generates a self-signed CA and a leaf certificate whose ONLY SAN is `dns_san` (no IP SAN).
 fn controller_cert_dns_only(dns_san: &str) -> ControllerCert {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = mimic_mesh_tls::ring_provider().install_default();
 
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -70,7 +70,9 @@ fn controller_cert_dns_only(dns_san: &str) -> ControllerCert {
 
     let chain: Vec<CertificateDer<'static>> = vec![leaf_cert.der().clone()];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_kp.serialize_der()));
-    let mut cfg = ServerConfig::builder()
+    let mut cfg = ServerConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .unwrap();

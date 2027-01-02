@@ -208,7 +208,7 @@ fn load_certified_key(crt_pem: &str, prv_pem: &str) -> Arc<CertifiedKey> {
         .unwrap()
         .unwrap();
     let der = PrivateKeyDer::try_from(prv.contents).unwrap();
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = mimic_mesh_tls::ring_provider();
     let signer = provider.key_provider.load_private_key(der).unwrap();
     Arc::new(CertifiedKey::new(certs, signer))
 }
@@ -227,7 +227,7 @@ fn write_kubelet_cert(cert_root: &Path, dir_name: &str, crt_pem: &str, prv_pem: 
 fn client_config(ca_der: CertificateDer<'static>, force_hrr: bool) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(ca_der).unwrap();
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = mimic_mesh_tls::ring_provider();
     if force_hrr {
         // Put an unsupported group before X25519 so client sends no X25519 key_share while
         // advertising X25519; server replies with HelloRetryRequest for X25519.

@@ -435,7 +435,7 @@ async fn prx_08_opaque_connection_line() {
 
 /// Sends a TLS ClientHello for `name` to the proxy; the destination reads it and closes.
 async fn client_hello(f_addr: SocketAddr, name: &'static str) {
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(mimic_mesh_tls::ring_provider());
     let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
