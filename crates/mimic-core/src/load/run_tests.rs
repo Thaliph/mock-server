@@ -1,6 +1,6 @@
 //! LDT-03, LDT-04 and LDT-05: schedule, results, validation, gate and the run's objects.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use serde_json::{Value, json};
@@ -9,7 +9,10 @@ use super::gate::{Gate, Target, gate, targets};
 use super::histogram::Histogram;
 use super::job::{JobInput, PolicyInput, job, job_name, network_policy};
 use super::plan::{Endpoint, Plan};
-use super::schedule::{Pacer, Share, planned_rate, pods, sends_due, split, workers};
+use super::schedule::{
+    ClosedBackoff, LoadModel, Pacer, Share, effective_rate, planned_rate, pods, sends_due, split,
+    workers,
+};
 use super::summary::{Class, ErrorKind, PodResults, Stats, summary};
 use super::validate::{Limits, Params, validate};
 use crate::Mode;
@@ -164,6 +167,7 @@ fn plan2() -> Plan {
 
 mod results_tests {
     use super::*;
+    use crate::load::summary::Thresholds;
 
     #[test]
     fn ldt_04_a_bucket_bound_is_at_most_4_4_percent_above_its_values() {
@@ -312,6 +316,76 @@ mod results_tests {
         assert!(serde_json::from_value::<Stats>(bad).is_err());
     }
 
+    /// The paths of `status.results` in the MimicLoadTest CRD, each with its type.
+    /// `scripts/check-chart.sh` compares this file with the CRD.
+    const RESULTS_KEYS: &str = include_str!("results_keys.txt");
+
+    /// One line `<path> <type>` for each leaf of `value`; the items of a list have the path `<list>[]`.
+    fn leaves(path: &str, value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    leaves(&format!("{path}.{key}"), value, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    leaves(&format!("{path}[]"), item, out);
+                }
+            }
+            Value::String(_) => {
+                out.insert(format!("{path} string"));
+            }
+            Value::Number(n) if n.is_u64() => {
+                out.insert(format!("{path} integer"));
+            }
+            _ => panic!("{path} is not a text or a whole number"),
+        }
+    }
+
+    #[test]
+    fn crv_04_the_summary_has_the_paths_of_results_keys_and_no_other() {
+        let mut stats = Stats::default();
+        for status in [200, 300, 400, 500] {
+            stats.response(status, 10);
+        }
+        // A new kind does not compile here until the list has it.
+        let kinds = [
+            ErrorKind::Timeout,
+            ErrorKind::Connect,
+            ErrorKind::Reset,
+            ErrorKind::Protocol,
+            ErrorKind::Refused,
+            ErrorKind::Unverified,
+        ];
+        for kind in kinds {
+            match kind {
+                ErrorKind::Timeout
+                | ErrorKind::Connect
+                | ErrorKind::Reset
+                | ErrorKind::Protocol
+                | ErrorKind::Refused
+                | ErrorKind::Unverified => stats.error(kind),
+            }
+        }
+        for reason in Reason::trusted_inbound() {
+            stats.refusal(MimicError::new(reason).expect("an inbound refusal"));
+        }
+        let plan = Plan {
+            endpoints: vec![endpoint("GET", "/a"); 64],
+            ..plan2()
+        };
+        let pods = [PodResults {
+            endpoints: vec![stats; 64],
+        }];
+        let results = serde_json::to_value(summary(&plan, &pods, 1_000)).expect("JSON");
+        assert_eq!(results["endpoints"].as_array().map(Vec::len), Some(64));
+        let mut got = BTreeSet::new();
+        leaves("results", &results, &mut got);
+        let want: BTreeSet<String> = RESULTS_KEYS.lines().map(str::to_string).collect();
+        assert_eq!(got, want);
+    }
+
     /// Every object key and string of a JSON value.
     fn words(v: &Value, out: &mut Vec<String>) {
         match v {
@@ -368,6 +442,12 @@ mod results_tests {
             "protocol",
             "refused",
             "unverified",
+            "offered",
+            "useful2xx",
+            "usefulRps",
+            "refusals",
+            "errorCount",
+            "timedResponses",
         ];
         for w in &seen {
             assert!(allowed.contains(&w.as_str()), "unexpected {w:?}");
@@ -636,6 +716,12 @@ mod results_tests {
                 p99: max,
                 max,
             },
+            offered: Some(max),
+            useful_2xx: Some(max),
+            useful_rps: Some(max),
+            refusals: Some(max),
+            error_count: Some(max),
+            timed_responses: Some(max),
         };
         let s = Summary {
             total: row.clone(),
@@ -651,6 +737,181 @@ mod results_tests {
         let len = serde_json::to_string(&s).unwrap_or_default().len();
         assert!(len > 170_000 && len <= 192 << 10, "{len}");
     }
+
+    #[test]
+    fn ldt_21_summary_separates_offered_useful_2xx_refusals_errors_and_timed_responses() {
+        let mut s = Stats::default();
+        s.response(200, 1_000);
+        s.response(201, 2_000);
+        s.response(404, 3_000);
+        s.response(502, 4_000);
+        s.error(ErrorKind::Timeout);
+        s.error(ErrorKind::Refused);
+        s.refusal(key(Reason::Overloaded));
+        s.refusal(key(Reason::QueueTimeout));
+        s.refusal(key(Reason::Overloaded));
+        s.missed(5);
+
+        let sum = summary(&plan2(), &[PodResults { endpoints: vec![s] }], 2_000);
+        let row = &sum.total;
+        assert_eq!(row.requests, 9, "total sent requests must equal 9");
+        assert_eq!(row.missed, 5, "missed sends must equal 5");
+        assert_eq!(
+            row.offered,
+            Some(14),
+            "offered must equal requests + missed"
+        );
+        assert_eq!(
+            row.useful_2xx,
+            Some(2),
+            "useful2xx must count 2xx responses only"
+        );
+        assert_eq!(
+            row.useful_rps,
+            Some(1),
+            "usefulRps must be useful2xx * 1000 / elapsed_ms"
+        );
+        assert_eq!(
+            row.refusals,
+            Some(4),
+            "refusals must sum mimicErrors and errors.refused"
+        );
+        assert_eq!(
+            row.error_count,
+            Some(2),
+            "errorCount must sum non-refused errors and 5xx"
+        );
+        assert_eq!(
+            row.timed_responses,
+            Some(4),
+            "timedResponses must count responses included in latencyMicros"
+        );
+        let json = serde_json::to_value(row).expect("Row serialises");
+        assert_eq!(json["offered"], 14, "JSON must include offered");
+        assert_eq!(json["useful2xx"], 2, "JSON must include useful2xx");
+        assert_eq!(json["usefulRps"], 1, "JSON must include usefulRps");
+        assert_eq!(json["refusals"], 4, "JSON must include refusals");
+        assert_eq!(json["errorCount"], 2, "JSON must include errorCount");
+        assert_eq!(
+            json["timedResponses"], 4,
+            "JSON must include timedResponses"
+        );
+    }
+
+    #[test]
+    fn ldt_21_thresholds_fail_when_refusal_or_error_ratio_exceeds_limit() {
+        // 80% refusals (8 of 10) vs 1% threshold -> breach.
+        let mut s80 = Stats::default();
+        for _ in 0..2 {
+            s80.response(200, 500);
+        }
+        for _ in 0..8 {
+            s80.refusal(key(Reason::Overloaded));
+        }
+        let r80 = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s80],
+            }],
+            1_000,
+        )
+        .total;
+        let t1 = Thresholds {
+            max_refusal_percent: Some(1),
+            max_error_percent: None,
+        };
+        let breach = t1.check(&r80).expect("80% refusals must breach 1% limit");
+        assert_eq!(
+            breach.field, "spec.thresholds.maxRefusalPercent",
+            "breach must name maxRefusalPercent"
+        );
+        assert_eq!(breach.count, 8, "breach count must equal 8 refusals");
+        assert_eq!(breach.total, 10, "breach total must equal 10 sent requests");
+        assert!(
+            breach.message().contains("8/10"),
+            "breach message must include counts: {}",
+            breach.message()
+        );
+
+        // Exact boundary: 1 of 100 vs 1% -> pass; 1 of 1000 vs 0% -> breach.
+        let mut s1 = Stats::default();
+        for _ in 0..99 {
+            s1.response(200, 500);
+        }
+        s1.refusal(key(Reason::QueueTimeout));
+        let r1 = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s1],
+            }],
+            1_000,
+        )
+        .total;
+        assert!(
+            t1.check(&r1).is_none(),
+            "1/100 refusals must pass 1% threshold"
+        );
+        let t0 = Thresholds {
+            max_refusal_percent: Some(0),
+            max_error_percent: None,
+        };
+        let mut s_tiny = Stats::default();
+        for _ in 0..999 {
+            s_tiny.response(200, 500);
+        }
+        s_tiny.error(ErrorKind::Refused);
+        let r_tiny = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s_tiny],
+            }],
+            1_000,
+        )
+        .total;
+        assert!(
+            t0.check(&r_tiny).is_some(),
+            "1/1000 refusal must breach 0% threshold"
+        );
+
+        // Error threshold counts 5xx + non-refused errors.
+        let mut s_err = Stats::default();
+        for _ in 0..98 {
+            s_err.response(200, 500);
+        }
+        s_err.response(503, 500);
+        s_err.error(ErrorKind::Timeout);
+        let r_err = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s_err],
+            }],
+            1_000,
+        )
+        .total;
+        let te = Thresholds {
+            max_refusal_percent: None,
+            max_error_percent: Some(1),
+        };
+        let ebreach = te.check(&r_err).expect("2/100 errors must breach 1% limit");
+        assert_eq!(
+            ebreach.field, "spec.thresholds.maxErrorPercent",
+            "breach must name maxErrorPercent"
+        );
+
+        // Zero sent requests must not trigger a breach.
+        let empty = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![Stats::default()],
+            }],
+            1_000,
+        )
+        .total;
+        assert!(
+            t0.check(&empty).is_none(),
+            "zero sent requests must never breach a threshold"
+        );
+    }
 }
 
 fn limits() -> Limits {
@@ -664,11 +925,17 @@ fn limits() -> Limits {
 
 fn params() -> Params {
     Params {
+        model: LoadModel::Open,
         concurrency: 10,
         rate: Some(200),
         duration_ms: 300_000,
         ramp_up_ms: 30_000,
         timeout_ms: 10_000,
+        max_refusal_percent: None,
+        max_error_percent: None,
+        max_approximate_percent: None,
+        max_fallback_percent: None,
+        max_consecutive_refusals: None,
     }
 }
 
@@ -783,16 +1050,23 @@ mod validation_tests {
         );
         // The edges are valid; the closed model has no rate.
         let edge = Params {
+            model: LoadModel::Open,
             concurrency: 256,
             rate: Some(2000),
             duration_ms: 30 * 60_000,
             ramp_up_ms: 30 * 60_000,
             timeout_ms: 100,
+            max_refusal_percent: None,
+            max_error_percent: None,
+            max_consecutive_refusals: None,
+            max_approximate_percent: None,
+            max_fallback_percent: None,
         };
         assert_eq!(validate(&edge, &limits()), Ok(()));
         assert_eq!(
             validate(
                 &Params {
+                    model: LoadModel::Closed,
                     rate: None,
                     ..params()
                 },
@@ -856,6 +1130,38 @@ mod gate_tests {
         let edge = format!("mock {}", NOW - WINDOW);
         let at_edge = pulls(&[("a-6d4c8f9b7-xxxxx", &fresh), ("a-6d4c8f9b7-zzzzz", &edge)]);
         assert_eq!(gate(Mode::Mock, &two(), &at_edge, NOW, WINDOW), Gate::Open);
+        // 3-token entry with valid pod UID opens the gate (#966).
+        let with_uid = format!("mock {} uid-pod-1", NOW - 1_000);
+        let uid_ok = pulls(&[
+            ("a-6d4c8f9b7-xxxxx", &with_uid),
+            ("a-6d4c8f9b7-zzzzz", &fresh),
+        ]);
+        assert_eq!(
+            gate(Mode::Mock, &two(), &uid_ok, NOW, WINDOW),
+            Gate::Open,
+            "3-token mock pull with valid pod UID must open the gate"
+        );
+        // Invalid UID (> 128 bytes or extra whitespace token) keeps the gate waiting.
+        let long_uid = format!("mock {} {}", NOW - 1_000, "x".repeat(129));
+        let bad_uid = pulls(&[
+            ("a-6d4c8f9b7-xxxxx", &long_uid),
+            ("a-6d4c8f9b7-zzzzz", &fresh),
+        ]);
+        assert_eq!(
+            gate(Mode::Mock, &two(), &bad_uid, NOW, WINDOW),
+            Gate::WaitingForMock,
+            "overlong pod UID in :pulls must be rejected"
+        );
+        let spaced_uid = format!("mock {} a b", NOW - 1_000);
+        let extra_tok = pulls(&[
+            ("a-6d4c8f9b7-xxxxx", &spaced_uid),
+            ("a-6d4c8f9b7-zzzzz", &fresh),
+        ]);
+        assert_eq!(
+            gate(Mode::Mock, &two(), &extra_tok, NOW, WINDOW),
+            Gate::WaitingForMock,
+            "extra whitespace token in :pulls must be rejected"
+        );
         // No field at all, and a field that does not parse.
         let missing = pulls(&[("a-6d4c8f9b7-xxxxx", &fresh)]);
         assert_eq!(
@@ -914,7 +1220,11 @@ mod gate_tests {
         assert!(s.iter().all(|s| s.rate.is_some_and(|r| r >= 1)));
         assert_eq!(s.iter().filter_map(|s| s.rate).sum::<u64>(), 2);
         // Closed model has no such rule.
-        let closed = Params { rate: None, ..p(1) };
+        let closed = Params {
+            model: LoadModel::Closed,
+            rate: None,
+            ..p(1)
+        };
         assert_eq!(validate(&closed, &limits()), Ok(()));
     }
 
@@ -1180,6 +1490,11 @@ mod object_tests {
         assert_eq!(
             t["metadata"]["labels"]["mimic.platform.io/load-test"],
             "load-1"
+        );
+        // LDT-25: the identity of the run, the same as in the name of the Job.
+        assert_eq!(
+            t["metadata"]["labels"]["mimic.platform.io/load-run"],
+            "7c9e66797425"
         );
         assert_eq!(t["spec"]["restartPolicy"], "Never");
         assert_eq!(t["spec"]["automountServiceAccountToken"], false);
@@ -1478,5 +1793,126 @@ mod object_tests {
             n,
             network_policy(&policy(&[8080], &controller, &dns, &from))
         );
+    }
+}
+
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn ldt_24_effective_rate_defaults_to_capped_open_model() {
+        assert_eq!(LoadModel::default(), LoadModel::Open);
+        assert_eq!(LoadModel::parse("open"), Some(LoadModel::Open));
+        assert_eq!(LoadModel::parse("closed"), Some(LoadModel::Closed));
+        assert_eq!(LoadModel::parse("burst"), None);
+        assert_eq!(
+            effective_rate(LoadModel::Open, None, 10, 2000, 128),
+            Some(100),
+            "default open-model rate should be concurrency * 10"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Open, None, 256, 2000, 128),
+            Some(2000),
+            "default open-model rate must be capped at max_rate"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Open, None, 1, 2000, 128),
+            Some(10),
+            "default open-model rate for concurrency 1 should be 10"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Open, None, 256, 2000, 1),
+            Some(2000),
+            "default open-model rate is capped at max_rate and stays at least pod count"
+        );
+        assert!(
+            effective_rate(LoadModel::Open, None, 256, 2000, 1).is_some_and(|r| r >= pods(256, 1)),
+            "default open-model rate must be at least the pod count"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Open, Some(42), 10, 2000, 128),
+            Some(42),
+            "explicit open-model rate must be preserved"
+        );
+        assert_eq!(
+            effective_rate(LoadModel::Closed, None, 10, 2000, 128),
+            None,
+            "closed model must have no planned rate"
+        );
+    }
+
+    #[test]
+    fn ldt_24_validate_rejects_closed_with_rate_and_zero_refusal_cap() {
+        let base = params();
+        let closed_with_rate = Params {
+            model: LoadModel::Closed,
+            rate: Some(10),
+            ..base
+        };
+        assert_eq!(
+            validate(&closed_with_rate, &limits())
+                .err()
+                .map(|e| e.field),
+            Some("spec.rate"),
+            "closed model must reject explicit spec.rate"
+        );
+        let zero_cap = Params {
+            model: LoadModel::Closed,
+            rate: None,
+            max_consecutive_refusals: Some(0),
+            ..base
+        };
+        assert_eq!(
+            validate(&zero_cap, &limits()).err().map(|e| e.field),
+            Some("spec.maxConsecutiveRefusals"),
+            "maxConsecutiveRefusals 0 must be rejected"
+        );
+        let pods_over_cap = Params {
+            model: LoadModel::Open,
+            concurrency: 256,
+            rate: None,
+            ..base
+        };
+        let tight = Limits {
+            max_rate: 1,
+            pod_concurrency: 128,
+            ..limits()
+        };
+        assert_eq!(
+            validate(&pods_over_cap, &tight).err().map(|e| e.field),
+            Some("spec.rate"),
+            "default open-model rate must fail when pod count exceeds max_rate"
+        );
+        let closed_ok = Params {
+            model: LoadModel::Closed,
+            rate: None,
+            max_consecutive_refusals: Some(5),
+            ..base
+        };
+        assert_eq!(
+            validate(&closed_ok, &limits()),
+            Ok(()),
+            "valid closed-model params with positive maxConsecutiveRefusals must pass"
+        );
+    }
+
+    #[test]
+    fn ldt_24_closed_backoff_scales_exponentially_caps_resets_and_stops() {
+        let mut bounded = ClosedBackoff::new(Some(3));
+        assert_eq!(bounded.record_refusal(), 10);
+        assert!(!bounded.exceeded());
+        assert_eq!(bounded.record_refusal(), 20);
+        assert!(!bounded.exceeded());
+        assert_eq!(bounded.record_refusal(), 40);
+        assert!(bounded.exceeded());
+        bounded.record_ok();
+        assert_eq!(bounded.consecutive(), 0);
+        assert!(!bounded.exceeded());
+        assert_eq!(bounded.record_refusal(), 10);
+
+        let mut unbounded = ClosedBackoff::new(None);
+        let delays: Vec<u64> = (0..9).map(|_| unbounded.record_refusal()).collect();
+        assert_eq!(delays, vec![10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
+        assert!(!unbounded.exceeded());
     }
 }

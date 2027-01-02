@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,12 +16,12 @@ use mimic_core::mesh::outlier::{self, Outlier, Restoration};
 use mimic_core::mesh::policy::{OutlierDetection, Policy};
 use mimic_core::mesh::retry::{Budget, Decision, Next, Planner, Verdict, decide};
 use mimic_core::mesh::route::{RouteView, Table};
-use mimic_core::mesh::view::{ServiceView, View};
+use mimic_core::mesh::view::{AppProtocol, ServiceView, View};
 use prometheus_client::metrics::gauge::Gauge;
 
 use super::MeshConfig;
 use super::metrics::MeshMetrics;
-use super::pool::{self, PoolTuning, Pools, Redirect};
+use super::pool::{self, PoolTuning, Pools, Protocol, Redirect};
 use crate::gateway::config::GatewayConfig;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,6 +113,9 @@ pub(crate) struct ServiceRetry {
     in_flight: Arc<AtomicUsize>,
     max_requests: AtomicU32,
     max_connections: pool::Limit,
+    max_requests_gauge: Gauge,
+    active_gauge: Gauge,
+    streaming_gauge: Gauge,
     opened: Mutex<Limiter>,
     /// The faults of the Service (spec §7.9 "Fault injection"), made once per view.
     faults: RwLock<Arc<Faults>>,
@@ -120,16 +123,50 @@ pub(crate) struct ServiceRetry {
 
 /// A slot of a Service's breaker, taken by a request and given back when dropped (the count it
 /// was taken on outlives the Service that left the view).
-pub(crate) struct Permit(Arc<AtomicUsize>);
+pub(crate) struct Permit {
+    in_flight: Arc<AtomicUsize>,
+    active_gauge: Gauge,
+    streaming_gauge: Option<Gauge>,
+}
+
+impl Permit {
+    /// Marks this slot as held past the response head while streaming an open response body.
+    pub(crate) fn mark_streaming(&mut self, retry: &ServiceRetry) {
+        if self.streaming_gauge.is_none() {
+            retry.streaming_gauge.inc();
+            self.streaming_gauge = Some(retry.streaming_gauge.clone());
+        }
+    }
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.active_gauge.dec();
+        if let Some(gauge) = self.streaming_gauge.take() {
+            gauge.dec();
+        }
     }
 }
 
 impl ServiceRetry {
+    #[cfg(test)]
     fn new(policy: &Policy) -> ServiceRetry {
+        Self::build(
+            policy,
+            (Gauge::default(), Gauge::default(), Gauge::default()),
+        )
+    }
+
+    fn new_with_metrics(policy: &Policy, service: &str, metrics: &MeshMetrics) -> ServiceRetry {
+        let gauges = metrics.breaker_service_seen(service, policy.circuit_breaker.max_requests);
+        Self::build(policy, gauges)
+    }
+
+    fn build(
+        policy: &Policy,
+        (max_requests_gauge, active_gauge, streaming_gauge): (Gauge, Gauge, Gauge),
+    ) -> ServiceRetry {
         let b = &policy.retry_budget;
         ServiceRetry {
             retries: AtomicU32::new(policy.retries),
@@ -144,6 +181,9 @@ impl ServiceRetry {
             in_flight: Arc::default(),
             max_requests: AtomicU32::new(policy.circuit_breaker.max_requests),
             max_connections: Arc::new(AtomicU32::new(policy.circuit_breaker.max_connections)),
+            max_requests_gauge,
+            active_gauge,
+            streaming_gauge,
             opened: Mutex::new(Limiter::default()),
             faults: RwLock::new(Arc::new(Faults::new(&policy.faults))),
         }
@@ -157,6 +197,8 @@ impl ServiceRetry {
             Arc::new(Faults::new(&policy.faults));
         self.max_requests
             .store(policy.circuit_breaker.max_requests, Ordering::Release);
+        self.max_requests_gauge
+            .set(i64::from(policy.circuit_breaker.max_requests));
         self.max_connections
             .store(policy.circuit_breaker.max_connections, Ordering::Release);
         let b = &policy.retry_budget;
@@ -164,10 +206,14 @@ impl ServiceRetry {
         if held.0 == b.window_seconds {
             held.1.set_rates(b.percent, b.min_per_second);
         } else {
-            *held = ServiceRetry::new(policy)
-                .budget
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner);
+            *held = (
+                b.window_seconds,
+                Budget::new(
+                    b.percent,
+                    b.min_per_second,
+                    Duration::from_secs(u64::from(b.window_seconds)),
+                ),
+            );
         }
     }
 
@@ -206,7 +252,14 @@ impl ServiceRetry {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < max).then_some(n + 1)
             })
-            .map(|_| Permit(self.in_flight.clone()))
+            .map(|_| {
+                self.active_gauge.inc();
+                Permit {
+                    in_flight: self.in_flight.clone(),
+                    active_gauge: self.active_gauge.clone(),
+                    streaming_gauge: None,
+                }
+            })
     }
 
     /// A request: the first try of one, or an L4 connection.
@@ -271,6 +324,8 @@ pub(crate) struct Backend {
     /// The ClusterIP and port of the Service in the view held, where the fallback goes; none
     /// for a headless Service.
     original: Mutex<Option<SocketAddr>>,
+    /// The port speaks HTTP/2 with prior knowledge to every client (a gateway view only, #816).
+    h2c: AtomicBool,
 }
 
 impl Backend {
@@ -293,7 +348,24 @@ impl Backend {
             }),
             routed: RwLock::new(None),
             original: Mutex::new(None),
+            h2c: AtomicBool::new(false),
         }
+    }
+
+    /// The protocol of a try: HTTP/2 when the port has the `appProtocol` `kubernetes.io/h2c` in
+    /// the view held (a gateway's only, §7.10), else `otherwise`.
+    pub(crate) fn protocol(&self, otherwise: Protocol) -> Protocol {
+        if self.h2c.load(Ordering::Acquire) {
+            Protocol::Http2
+        } else {
+            otherwise
+        }
+    }
+
+    /// The pod did not answer in HTTP/2, on a port that does not declare it: the content type of
+    /// the client chose HTTP/2, so this is no fault of the pod (§7.10).
+    pub(crate) fn guessed_http2(&self, e: &std::io::Error) -> bool {
+        pool::is_not_http2(e) && !self.h2c.load(Ordering::Acquire)
     }
 
     /// The ClusterIP and port of the Service, none when it is headless.
@@ -362,10 +434,11 @@ impl Backend {
         old.into_keys().collect()
     }
 
-    /// The restorations of a view or a sweep: the gauge and one line each.
+    /// The restorations of a view or a sweep: the gauge, counter and one line each.
     fn restored(&self, restored: &[Restoration], ejected: usize, metrics: &MeshMetrics) {
         metrics.ejected_endpoints(&self.label, ejected);
         for r in restored {
+            metrics.restoration(&self.label, r.cause.label());
             tracing::info!(
                 service = &*self.service,
                 backend = &*self.label,
@@ -440,8 +513,10 @@ impl Backend {
         })
     }
 
-    /// A request was answered `breaker-open`: logged at most once per second per Service.
+    /// A request was answered `breaker-open`: counted always, logged at most once per second per
+    /// Service.
     pub(crate) fn opened(&self, router: &Router, cause: &'static str, in_flight: usize) {
+        router.metrics.breaker_refusal(&self.label, cause);
         let now = router.started.elapsed();
         let Some(suppressed) = lock(&self.retry.opened).refused(now) else {
             return;
@@ -584,6 +659,9 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// The gateway sends no mirror copy whose head uses more memory, with its encoded form (spec §7.10).
+const GATEWAY_MIRROR_HEAD: usize = 32 * 1024;
+
 pub(crate) struct Router {
     started: Instant,
     /// SplitMix64 state: one atomic add per draw, no lock.
@@ -595,6 +673,9 @@ pub(crate) struct Router {
     /// The pools of the copies sent to mirrors, apart from those of every other request.
     pub(crate) mirror_pools: Arc<Pools>,
     mirror_slots: Arc<Slots>,
+    /// Most memory of the head of a mirror copy. The gateway sets it: its memory budget (spec
+    /// §7.10) has a fixed reserve for the copies.
+    pub(crate) mirror_max_head: Option<usize>,
     /// The deadline of a copy when the rule has no shorter timeout.
     pub(crate) mirror_timeout: Duration,
     pub(crate) metrics: MeshMetrics,
@@ -621,6 +702,7 @@ impl Router {
             config.max_endpoint_labels,
             config.mirror_max_in_flight,
             config.mirror_max_in_flight_total,
+            None,
             config.mirror_timeout,
             config.avoid_failed_for,
             config.refusal_delay,
@@ -637,6 +719,7 @@ impl Router {
             config.max_endpoint_labels,
             mirror::MAX_IN_FLIGHT,
             256,
+            Some(GATEWAY_MIRROR_HEAD),
             config.mirror_timeout,
             config.avoid_failed_for,
             config.refusal_delay,
@@ -653,6 +736,7 @@ impl Router {
         max_endpoint_labels: usize,
         mirror_max_port: usize,
         mirror_max_total: usize,
+        mirror_max_head: Option<usize>,
         mirror_timeout: Duration,
         avoid: Duration,
         refusal_delay: Duration,
@@ -673,6 +757,7 @@ impl Router {
                 max_total: mirror_max_total,
                 held: Mutex::new((0, BTreeMap::new())),
             }),
+            mirror_max_head,
             mirror_timeout,
             metrics: MeshMetrics::new(max_endpoint_labels),
             connect_timeout,
@@ -874,14 +959,22 @@ impl Router {
         let mut live = HashSet::new();
         let mut held = std::mem::take(&mut *lock(&self.services));
         for (key, service) in services {
-            let retry = held
-                .remove(key)
-                .unwrap_or_else(|| Arc::new(ServiceRetry::new(&service.policy)));
+            let retry = match held.remove(key) {
+                Some(retry) => {
+                    self.metrics.breaker_service_active(key);
+                    retry
+                }
+                None => Arc::new(ServiceRetry::new_with_metrics(
+                    &service.policy,
+                    key,
+                    &self.metrics,
+                )),
+            };
             retry.configure(&service.policy);
             lock(&self.services).insert(key.clone(), retry.clone());
             let window =
                 Duration::from_secs(u64::from(service.policy.load_balancer.slow_start_seconds));
-            for port in service.ports.keys() {
+            for (port, port_view) in &service.ports {
                 let label = format!("{key}:{port}");
                 let addrs: Vec<SocketAddr> = service
                     .endpoints
@@ -901,6 +994,10 @@ impl Router {
                     ))
                 });
                 backend.set_routes(&service.routes, *port);
+                backend.h2c.store(
+                    port_view.app_protocol == Some(AppProtocol::H2c),
+                    Ordering::Release,
+                );
                 *lock(&backend.original) = service
                     .ips
                     .first()
@@ -931,6 +1028,8 @@ impl Router {
         drop(backends);
         let names: BTreeSet<&str> = route_names.into_iter().collect();
         self.metrics.routes_in_view(&names, now);
+        let live_services: BTreeSet<&str> = services.keys().map(String::as_str).collect();
+        self.metrics.services_in_view(&live_services, now);
         self.pools.retain(&live);
         self.mirror_pools.retain(&live);
     }
@@ -982,6 +1081,22 @@ mod tests {
         assert_eq!(retry.faults().decide(&req, 0, 0), None);
         retry.configure(&policy);
         assert!(!retry.faults().is_empty());
+    }
+
+    #[test]
+    fn gw_130_a_port_with_h2c_gets_http2_for_every_client() {
+        let policy = mimic_core::mesh::policy::defaults();
+        let backend = Backend::new(
+            "shop/cart",
+            "shop/cart:80".to_string(),
+            Arc::new(ServiceRetry::new(&policy)),
+            &policy.outlier_detection,
+        );
+        assert_eq!(backend.protocol(Protocol::Http1), Protocol::Http1);
+        assert_eq!(backend.protocol(Protocol::Http2), Protocol::Http2);
+        backend.h2c.store(true, Ordering::Release);
+        assert_eq!(backend.protocol(Protocol::Http1), Protocol::Http2);
+        assert_eq!(backend.protocol(Protocol::Http2), Protocol::Http2);
     }
 
     #[test]

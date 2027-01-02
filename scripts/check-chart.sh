@@ -15,7 +15,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 fail() { echo "FAIL $*" >&2; exit 1; }
 # render [helm flags...]: the chart as CI renders it (the Valkey Secret is given, so the output is stable).
-render() { helm template mimic "$chart" -n mimic-system --set valkey.existingSecret=golden "$@"; }
+render() { helm template mimic "$chart" -n mimic-system --set valkey.existingSecret=golden --set monitoring.grafana.existingSecret=golden-grafana "$@"; }
 # lint <name> [helm flags...]: helm lint --strict of one variant.
 lint() {
   local name=$1; shift
@@ -70,6 +70,17 @@ ha_01() { # ha_01 <rendered file> <name>
     || fail "ha_01: the 3 webhooks of $2 are not failurePolicy Ignore, timeoutSeconds 2 (got: $(tr '\n' ';' <<<"$out"))"
 }
 ha_01 "$tmp/default.yaml" "the default render"
+
+# HA-15: the kubelet sends SIGTERM to a controller pod 5 s after it starts to stop it, so the pod still answers
+# the webhook while the Service removes its endpoint (HA-15; the cases that stay are in spec §11.1).
+ha_15() { # ha_15 <rendered file> <name>
+  local sleep
+  sleep=$(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[] | select(.name == "controller") | .lifecycle.preStop.sleep.seconds' "$1") \
+    || fail "ha_15: cannot read the controller of $2"
+  [[ $sleep == 5 ]] || fail "ha_15: the controller of $2 has no preStop sleep of 5 s (got: $sleep)"
+}
+ha_15 "$tmp/default.yaml" "the default render"
+echo "ha_15: the controller of the default render has a preStop sleep of 5 s"
 
 # HA-06 (C): the NetworkPolicy keeps the shape of the webhook port: open to any source by default, narrowed to
 # networkPolicy.webhookFrom when it is set, and no other rule opens port 8443.
@@ -228,16 +239,32 @@ expr=$(load_expression "$tmp/load-pm.yaml")
 grep -qF '[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"mimic-system"}}}]' <<<"$expr" \
   || fail "mon_01: loadTest.metricsFrom does not fall back to the release namespace with metrics.podMonitor.enabled"
 
-render --set loadTest.enabled=true --set image.digest="$digest" > "$tmp/load.yaml"
+render --set loadTest.enabled=true --set image.digest="$digest" --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false --set metrics.podMonitor.enabled=false > "$tmp/load.yaml"
 expr=$(load_expression "$tmp/load.yaml")
 grep -qF 'variables.ingress == []' <<<"$expr" \
-  || fail "mon_01: loadTest.metricsFrom admits a peer without metrics.podMonitor.enabled"
+  || fail "mon_01: loadTest.metricsFrom admits a peer without metrics.podMonitor.enabled or monitoring.prometheus.enabled"
 
 render --set loadTest.enabled=true --set image.digest="$digest" --set metrics.podMonitor.enabled=true \
   --set 'loadTest.metricsFrom[0].podSelector.matchLabels.app=scrape' > "$tmp/load-set.yaml"
 expr=$(load_expression "$tmp/load-set.yaml")
 grep -qF '"app":"scrape"' <<<"$expr" || fail "mon_01: a set loadTest.metricsFrom does not win over the fallback"
 echo "mon_01: loadTest.metricsFrom falls back, and a set value wins"
+
+# MON-01 (#958): metrics.{serviceMonitor,podMonitor}.enabled=auto detects CRDs via Capabilities.APIVersions.
+[[ -z $(yq 'select(.kind == "ServiceMonitor" or .kind == "PodMonitor")' "$tmp/default.yaml") ]] \
+  || fail "mon_01: auto rendered ServiceMonitor/PodMonitor without monitoring.coreos.com CRDs"
+render --api-versions monitoring.coreos.com/v1/ServiceMonitor --api-versions monitoring.coreos.com/v1/PodMonitor > "$tmp/auto-on.yaml"
+[[ -n $(yq 'select(.kind == "ServiceMonitor" and .metadata.name == "mimic-controller")' "$tmp/auto-on.yaml") ]] \
+  || fail "mon_01: auto did not render ServiceMonitor when CRD exists"
+[[ -n $(yq 'select(.kind == "PodMonitor" and .metadata.name == "mimic-sidecar")' "$tmp/auto-on.yaml") ]] \
+  || fail "mon_01: auto did not render PodMonitor when CRD exists"
+if render --set metrics.serviceMonitor.enabled=bogus >/dev/null 2>&1; then
+  fail "mon_01: invalid metrics.serviceMonitor.enabled did not fail render"
+fi
+if render --set metrics.podMonitor.enabled=bogus >/dev/null 2>&1; then
+  fail "mon_01: invalid metrics.podMonitor.enabled did not fail render"
+fi
+echo "mon_01: metrics.{serviceMonitor,podMonitor}.enabled=auto follows CRD availability and rejects invalid values"
 
 # MON-01, PodMonitors (#378, MON-03): the sidecar and load monitors scrape the named port mimic-admin, with the target
 # labels of §10.7; the interval and the namespace selector come from the values; the default has none of them; the
@@ -276,6 +303,8 @@ targets=$(printf '%s\n' "$sidecar" | yq -r '.spec.podMetricsEndpoints[0].relabel
   || fail "mon_01: the load PodMonitor does not scrape the port named mimic-admin"
 [[ $(printf '%s\n' "$load" | yq -r '.spec.podMetricsEndpoints[0].relabelings[] | select(.targetLabel == "load_test") | .sourceLabels[0]') == __meta_kubernetes_pod_label_mimic_platform_io_load_test ]] \
   || fail "mon_01: the load_test target label is not the pod label mimic.platform.io/load-test"
+[[ $(printf '%s\n' "$load" | yq -r '.spec.podMetricsEndpoints[0].relabelings[] | select(.targetLabel == "run") | .sourceLabels[0]') == __meta_kubernetes_pod_label_mimic_platform_io_load_run ]] \
+  || fail "ldt_25: the run target label is not the pod label mimic.platform.io/load-run"
 [[ $(printf '%s\n' "$load" | yq -r '.spec.podMetricsEndpoints[0].relabelings[] | select(.targetLabel == "job") | .replacement') == mimic-load ]] \
   || fail "mon_01: the load job is not mimic-load"
 
@@ -315,13 +344,13 @@ netpol_check() {
   fi
   echo "mon_01: $name: MIMIC_LOAD_NETWORK_POLICY is JSON, and metricsFrom $peers is the admission policy's peers"
 }
-netpol_check fallback-none
+netpol_check fallback-none --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false --set metrics.podMonitor.enabled=false
 netpol_check fallback-podmonitor --set metrics.podMonitor.enabled=true
 netpol_check fallback-selector --set metrics.podMonitor.enabled=true \
   --set 'networkPolicy.metricsNamespaceSelector.matchLabels.team=ops'
 netpol_check set-metricsfrom --set metrics.podMonitor.enabled=true \
   --set 'loadTest.metricsFrom[0].podSelector.matchLabels.app=scrape'
-netpol_check set-metricsfrom-no-podmonitor --set 'loadTest.metricsFrom[0].podSelector.matchLabels.app=scrape'
+netpol_check set-metricsfrom-no-podmonitor --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false --set 'loadTest.metricsFrom[0].podSelector.matchLabels.app=scrape'
 
 # networkPolicy off: no env; the default render (loadTest disabled) has none either (golden above).
 render --set loadTest.enabled=true --set image.digest="$digest" --set loadTest.networkPolicy=false > "$tmp/no-netpol.yaml"
@@ -329,8 +358,10 @@ render --set loadTest.enabled=true --set image.digest="$digest" --set loadTest.n
 [[ -z $(load_env "$tmp/default.yaml") ]] || fail "mon_01: MIMIC_LOAD_NETWORK_POLICY is set in the default render"
 echo "mon_01: MIMIC_LOAD_NETWORK_POLICY is absent without loadTest.networkPolicy and in the default render"
 
-# MON-14 (off part, #379): the bundled Prometheus and Grafana are absent by default and with the monitors on.
-for f in default pm on load-pm; do
+# MON-14 (off part, #379, #958): bundled Prometheus and Grafana are absent when explicitly disabled.
+render --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false > "$tmp/mon-off.yaml"
+render --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false --set metrics.podMonitor.enabled=true --set valkey.metrics.enabled=true > "$tmp/mon-off-pm.yaml"
+for f in mon-off mon-off-pm; do
   if yq -r '.metadata.name' "$tmp/$f.yaml" | grep -qE '^mimic-(prometheus|grafana)'; then
     fail "mon_14: a bundled monitoring object is rendered with monitoring off ($f)"
   fi
@@ -386,19 +417,61 @@ mon_17() {
   done
 }
 
-# The four jobs with every monitor on; the valkey job only with valkey.metrics; the namespaces of each job.
+# The five jobs with every monitor on; the valkey job only with valkey.metrics; the namespaces of each job.
 render --set monitoring.prometheus.enabled=true --set metrics.serviceMonitor.enabled=true \
   --set metrics.podMonitor.enabled=true --set valkey.metrics.enabled=true > "$tmp/prom.yaml"
-mon_17 "$tmp/prom.yaml" "mimic-controller mimic-sidecar mimic-load mimic-valkey" yes
+mon_17 "$tmp/prom.yaml" "mimic-controller mimic-sidecar mimic-load mimic-gateway mimic-valkey" yes
 
 render --set monitoring.prometheus.enabled=true --set metrics.serviceMonitor.enabled=true \
   --set metrics.podMonitor.enabled=true > "$tmp/prom-novalkey.yaml"
-mon_17 "$tmp/prom-novalkey.yaml" "mimic-controller mimic-sidecar mimic-load" yes
+mon_17 "$tmp/prom-novalkey.yaml" "mimic-controller mimic-sidecar mimic-load mimic-gateway" yes
 [[ $(yq 'select(.kind == "PodMonitor" and .metadata.name == "mimic-valkey")' "$tmp/prom-novalkey.yaml") == "" ]] \
   || fail "mon_17: the Valkey PodMonitor is rendered without valkey.metrics.enabled"
 
 render --set monitoring.prometheus.enabled=true > "$tmp/prom-only.yaml"
-mon_17 "$tmp/prom-only.yaml" "mimic-controller mimic-sidecar mimic-load" no
+mon_17 "$tmp/prom-only.yaml" "mimic-controller mimic-sidecar mimic-load mimic-gateway" no
+
+# #978: matchLabels is unsupported by PodMonitor NamespaceSelector; any: true + matchNames fails render.
+if render --set metrics.podMonitor.enabled=true --set 'metrics.podMonitor.namespaceSelector.matchNames[0]=demo' > /dev/null 2>&1; then
+  fail "mon_01: namespaceSelector combining any: true and matchNames should fail"
+fi
+if render --set metrics.podMonitor.enabled=true --set 'metrics.podMonitor.namespaceSelector.matchLabels.env=dev' > /dev/null 2>&1; then
+  fail "mon_01: namespaceSelector with matchLabels (any: true) should fail"
+fi
+if render --set metrics.podMonitor.enabled=true --set metrics.podMonitor.namespaceSelector.any=false \
+  --set 'metrics.podMonitor.namespaceSelector.matchLabels.env=dev' > /dev/null 2>&1; then
+  fail "mon_01: namespaceSelector with matchLabels (any: false) should fail"
+fi
+render --set metrics.podMonitor.enabled=true --set metrics.podMonitor.namespaceSelector.any=false \
+  --set 'metrics.podMonitor.namespaceSelector.matchNames[0]=demo' > "$tmp/pm-narrow.yaml"
+[[ $(yq 'select(.kind == "PodMonitor" and .metadata.name == "mimic-sidecar") | .spec.namespaceSelector.any' "$tmp/pm-narrow.yaml") != "true" ]] \
+  || fail "mon_01: narrowed PodMonitor still sets any: true"
+[[ $(yq -r 'select(.kind == "PodMonitor" and .metadata.name == "mimic-sidecar") | .spec.namespaceSelector.matchNames[0]' "$tmp/pm-narrow.yaml") == "demo" ]] \
+  || fail "mon_01: narrowed PodMonitor missing matchNames demo"
+echo "mon_01: invalid/contradictory podMonitor.namespaceSelector fails (#978)"
+
+# #980: custom labels and annotations propagate to ServiceMonitor and all PodMonitors.
+render --set metrics.serviceMonitor.enabled=true --set metrics.podMonitor.enabled=true --set valkey.metrics.enabled=true \
+  --set metrics.serviceMonitor.labels.release=kube-prometheus-stack \
+  --set metrics.serviceMonitor.annotations.team=platform \
+  --set metrics.podMonitor.labels.release=kube-prometheus-stack \
+  --set metrics.podMonitor.annotations.team=platform > "$tmp/mon-meta.yaml"
+[[ $(yq -r 'select(.kind == "ServiceMonitor" and .metadata.name == "mimic-controller") | .metadata.labels.release' "$tmp/mon-meta.yaml") == "kube-prometheus-stack" ]] \
+  || fail "mon_01: ServiceMonitor missing custom label"
+[[ $(yq -r 'select(.kind == "ServiceMonitor" and .metadata.name == "mimic-controller") | .metadata.annotations.team' "$tmp/mon-meta.yaml") == "platform" ]] \
+  || fail "mon_01: ServiceMonitor missing custom annotation"
+for pm_name in mimic-sidecar mimic-load mimic-gateway mimic-valkey; do
+  [[ $(yq -r "select(.kind == \"PodMonitor\" and .metadata.name == \"$pm_name\") | .metadata.labels.release" "$tmp/mon-meta.yaml") == "kube-prometheus-stack" ]] \
+    || fail "mon_01: PodMonitor $pm_name missing custom label"
+  [[ $(yq -r "select(.kind == \"PodMonitor\" and .metadata.name == \"$pm_name\") | .metadata.annotations.team" "$tmp/mon-meta.yaml") == "platform" ]] \
+    || fail "mon_01: PodMonitor $pm_name missing custom annotation"
+done
+echo "mon_01: custom labels and annotations propagate to ServiceMonitor and PodMonitors (#980)"
+
+# #981: mimic-gateway selects mimic.platform.io/gateway (not mimic.platform.io/deployment).
+gw_expr=$(yq -r 'select(.kind == "PodMonitor" and .metadata.name == "mimic-gateway") | .spec.selector.matchExpressions[0].key' "$tmp/mon-meta.yaml")
+[[ $gw_expr == "mimic.platform.io/gateway" ]] || fail "mon_17: mimic-gateway PodMonitor selector is '$gw_expr'"
+echo "mon_17: mimic-gateway PodMonitor selects mimic.platform.io/gateway (#981)"
 
 # Namespaces (§10.7): the controller job is the release namespace; the pod jobs are every namespace (no names key)
 # unless monitoring.prometheus.namespaces is set, then those namespaces and the release namespace.
@@ -411,11 +484,14 @@ job_names() { # job_names <render> <job>: the namespaces names of one job, comma
 [[ $(job_names "$tmp/prom-only.yaml" mimic-controller) == mimic-system ]] \
   || fail "mon_17: the controller job is not in the release namespace only"
 [[ -z $(job_names "$tmp/prom-only.yaml" mimic-sidecar) ]] || fail "mon_17: the sidecar job is not in every namespace"
+[[ -z $(job_names "$tmp/prom-only.yaml" mimic-gateway) ]] || fail "mon_17: the gateway job is not in every namespace"
 render --set monitoring.prometheus.enabled=true --set 'monitoring.prometheus.namespaces[0]=apps' > "$tmp/prom-ns.yaml"
 [[ $(job_names "$tmp/prom-ns.yaml" mimic-sidecar) == "apps,mimic-system" ]] \
   || fail "mon_17: the sidecar job does not select the listed namespaces and the release namespace"
 [[ $(job_names "$tmp/prom-ns.yaml" mimic-load) == "apps,mimic-system" ]] \
   || fail "mon_17: the load job does not select the listed namespaces and the release namespace"
+[[ $(job_names "$tmp/prom-ns.yaml" mimic-gateway) == "apps,mimic-system" ]] \
+  || fail "mon_17: the gateway job does not select the listed namespaces and the release namespace"
 [[ $(job_names "$tmp/prom-ns.yaml" mimic-controller) == mimic-system ]] \
   || fail "mon_17: the controller job leaves the release namespace"
 echo "mon_17: the scrape jobs and the monitors agree, and the namespaces follow monitoring.prometheus.namespaces"
@@ -428,7 +504,7 @@ ctr=$(yq '.spec.template.spec.containers[0]' <<<"$prom_dep")
 pod_sc=$(yq '.spec.template.spec.securityContext' <<<"$prom_dep")
 [[ $(yq -r '.spec.replicas' <<<"$prom_dep") == 1 ]] || fail "mon_16: the Deployment has not 1 replica"
 [[ $(yq -r '.spec.strategy.type' <<<"$prom_dep") == Recreate ]] || fail "mon_16: the strategy is not Recreate"
-[[ $(yq -r '.image' <<<"$ctr") == quay.io/prometheus/prometheus:v3.16.0@sha256:* ]] || fail "mon_16: the image is not the pinned Prometheus"
+[[ $(yq -r '.image' <<<"$ctr") == quay.io/prometheus/prometheus:v3.17.0@sha256:* ]] || fail "mon_16: the image is not the pinned Prometheus"
 [[ $(yq -r '.args | join(" ")' <<<"$ctr") == "--config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=24h --storage.tsdb.retention.size=800MB --web.listen-address=:9090 --log.format=json --query.timeout=15s --query.max-samples=5000000 --query.max-concurrency=4" ]] \
   || fail "mon_16: the Prometheus arguments are not those of §10.7: $(yq -r '.args | join(" ")' <<<"$ctr")"
 grep -qE 'enable-admin-api|enable-lifecycle|remote-write|otlp' <<<"$ctr" && fail "mon_16: an admin, lifecycle, remote-write or OTLP flag is set"
@@ -499,7 +575,7 @@ echo "mon_18: no Prometheus rule names secrets, nodes, a subresource or a verb o
 
 # MON-20 (#379, Prometheus part): the NetworkPolicy of the bundled Prometheus. No ingress until Grafana is rendered;
 # egress exactly to 15100, 8081, 9121 (with valkey.metrics) and 443 and 6443; no DNS.
-render --set monitoring.prometheus.enabled=true --set valkey.metrics.enabled=true > "$tmp/np-prom.yaml"
+render --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=false --set valkey.metrics.enabled=true > "$tmp/np-prom.yaml"
 npp=$(yq 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-prometheus")' "$tmp/np-prom.yaml")
 [[ -n $npp ]] || fail "mon_20: no NetworkPolicy mimic-prometheus"
 [[ $(yq -r '.spec.policyTypes | join(",")' <<<"$npp") == Ingress,Egress ]] || fail "mon_20: the policy types are not Ingress and Egress"
@@ -517,7 +593,7 @@ npp=$(yq 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-prometheu
 [[ $(yq -r '.spec.egress[3].to | tojson' <<<"$npp") == null ]] || fail "mon_20: the API server egress has a peer with no apiServerCIDR"
 grep -qE 'secrets|nodes/' <<<"$npp" && fail "mon_20: the Prometheus policy names secrets or nodes/*"
 
-render --set monitoring.prometheus.enabled=true > "$tmp/np-prom-novalkey.yaml"
+render --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=false > "$tmp/np-prom-novalkey.yaml"
 [[ $(yq -r '[.spec.egress[].ports[].port] | join(",")' <(yq 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-prometheus")' "$tmp/np-prom-novalkey.yaml")) == "15100,8081,443,6443" ]] \
   || fail "mon_20: the Valkey egress is present without valkey.metrics.enabled"
 
@@ -548,7 +624,8 @@ echo "mon_20: loadTest.metricsFrom falls back to the release namespace with the 
 
 # MON-19 (#379): the bundled Grafana: a Deployment of the grafana and dashboards containers, the admin Secret as a file in
 # grafana only, grafana.ini and the provisioning, the dashboards sidecar without credentials, and a ClusterIP Service.
-render --set monitoring.grafana.enabled=true --set monitoring.prometheus.enabled=true > "$tmp/grafana.yaml"
+# Rendered without monitoring.grafana.existingSecret so the generated 32-character Secret is tested.
+helm template mimic "$chart" -n mimic-system --set valkey.existingSecret=golden --set monitoring.grafana.enabled=true --set monitoring.prometheus.enabled=true > "$tmp/grafana.yaml"
 gdep=$(yq 'select(.kind == "Deployment" and .metadata.name == "mimic-grafana")' "$tmp/grafana.yaml")
 [[ -n $gdep ]] || fail "mon_19: no Deployment mimic-grafana"
 [[ $(yq -r '.spec.replicas' <<<"$gdep") == 1 && $(yq -r '.spec.strategy.type' <<<"$gdep") == Recreate ]] \
@@ -559,8 +636,8 @@ gdep=$(yq 'select(.kind == "Deployment" and .metadata.name == "mimic-grafana")' 
 [[ $(yq -r '.spec.template.spec.automountServiceAccountToken' <<<"$gdep") == false ]] || fail "mon_19: the token is automounted"
 gctr=$(yq '.spec.template.spec.containers[] | select(.name == "grafana")' <<<"$gdep")
 dctr=$(yq '.spec.template.spec.containers[] | select(.name == "dashboards")' <<<"$gdep")
-[[ $(yq -r '.image' <<<"$gctr") == docker.io/grafana/grafana:13.3.2-distroless@sha256:* ]] || fail "mon_19: the grafana image is not the pinned one"
-[[ $(yq -r '.image' <<<"$dctr") == quay.io/kiwigrid/k8s-sidecar:2.14.3@sha256:* ]] || fail "mon_19: the sidecar image is not the pinned one"
+[[ $(yq -r '.image' <<<"$gctr") == docker.io/grafana/grafana:13.3.3-distroless@sha256:* ]] || fail "mon_19: the grafana image is not the pinned one"
+[[ $(yq -r '.image' <<<"$dctr") == quay.io/kiwigrid/k8s-sidecar:2.20.1@sha256:* ]] || fail "mon_19: the sidecar image is not the pinned one"
 tmpvol=$(yq -r '.volumeMounts[] | select(.mountPath == "/tmp") | .name' <<<"$gctr")
 [[ -n $tmpvol && $(yq -r ".spec.template.spec.volumes[] | select(.name == \"$tmpvol\") | .emptyDir.medium" <<<"$gdep") == Memory ]] \
   || fail "mon_19: grafana has no memory emptyDir on /tmp (its backend plugins need it on the read-only root)"
@@ -686,7 +763,7 @@ grep -qE 'secrets|nodes/' <<<"$gnp" && fail "mon_20: the Grafana policy names se
   || fail "mon_20: the Prometheus ingress is not from the Grafana pods"
 [[ $(yq -r '[.spec.ingress[].ports[].port] | join(",")' <<<"$(yq 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-prometheus")' "$tmp/grafana.yaml")") == 9090 ]] \
   || fail "mon_20: the Prometheus ingress is not TCP 9090"
-render --set monitoring.prometheus.enabled=true --set networkPolicy.enabled=true > "$tmp/np-prom-nog.yaml"
+render --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=false --set networkPolicy.enabled=true > "$tmp/np-prom-nog.yaml"
 [[ $(yq -r '.spec.ingress | length' <<<"$(yq 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-prometheus")' "$tmp/np-prom-nog.yaml")") == 0 ]] \
   || fail "mon_20: the Prometheus policy admits ingress without Grafana"
 render --set monitoring.grafana.enabled=true --set networkPolicy.enabled=false > "$tmp/np-grafana-off.yaml"
@@ -699,7 +776,7 @@ qf=(--set 'monitoring.prometheus.queryFrom[0].namespaceSelector.matchLabels.kube
   --set 'monitoring.prometheus.queryFrom[0].podSelector.matchLabels.app=keda-operator'
   --set 'monitoring.prometheus.queryFrom[1].ipBlock.cidr=10.30.0.0/16')
 pnp() { yq 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-prometheus")' "$1"; }
-render --set monitoring.prometheus.enabled=true "${qf[@]}" > "$tmp/qf-nog.yaml"
+render --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=false "${qf[@]}" > "$tmp/qf-nog.yaml"
 render --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=true "${qf[@]}" > "$tmp/qf-g.yaml"
 for f in qf-nog qf-g; do
   np=$(pnp "$tmp/$f.yaml")
@@ -713,9 +790,18 @@ done
 [[ $(yq -r '.spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/name"]' <<<"$(pnp "$tmp/qf-g.yaml")") == mimic-grafana ]] \
   || fail "adm_67: the Grafana rule is not first"
 render --set monitoring.prometheus.enabled=true --set networkPolicy.enabled=false "${qf[@]}" > "$tmp/qf-off.yaml"
-render "${qf[@]}" > "$tmp/qf-noprom.yaml"
+render --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false "${qf[@]}" > "$tmp/qf-noprom.yaml"
 [[ -z $(pnp "$tmp/qf-off.yaml") && -z $(pnp "$tmp/qf-noprom.yaml") ]] || fail "adm_67: the Prometheus policy is rendered with networkPolicy off or Prometheus off"
-render --set monitoring.prometheus.enabled=true --set monitoring.prometheus.queryFrom=null > "$tmp/qf-null.yaml"
+# #979: Grafana enabled without bundled Prometheus and without datasourceUrl fails render.
+if render --set monitoring.grafana.enabled=true --set monitoring.prometheus.enabled=false > /dev/null 2>&1; then
+  fail "mon_19: grafana enabled without bundled prometheus or datasourceUrl should fail"
+fi
+render --set monitoring.grafana.enabled=true --set monitoring.prometheus.enabled=false \
+  --set monitoring.grafana.datasourceUrl=http://ext-prom:9090 > "$tmp/grafana-ext-ok.yaml"
+[[ -n $(yq 'select(.kind == "Deployment" and .metadata.name == "mimic-grafana")' "$tmp/grafana-ext-ok.yaml") ]] \
+  || fail "mon_19: grafana with external datasourceUrl did not render"
+echo "mon_19: grafana without bundled prometheus requires datasourceUrl (#979)"
+render --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=false --set monitoring.prometheus.queryFrom=null > "$tmp/qf-null.yaml"
 cmp -s <(pnp "$tmp/np-prom-novalkey.yaml") <(pnp "$tmp/qf-null.yaml") || fail "adm_67: an empty queryFrom changes the policy"
 for g in true false; do
   helm lint --strict "$chart" --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=$g "${qf[@]}" >/dev/null \
@@ -741,12 +827,12 @@ echo "mon_20: datasourceEgress is appended only with datasourceUrl set"
 python3 -I scripts/check-dashboards.py || fail "mon_22: scripts/check-dashboards.py"
 python3 -I scripts/test_check_dashboards.py >/dev/null 2>&1 || fail "mon_22: scripts/test_check_dashboards.py"
 
-# MON-23: one ConfigMap per dashboard file, with monitoring.dashboards.enabled or the bundled Grafana, none by default.
+# MON-23: one ConfigMap per dashboard file, with monitoring.dashboards.enabled or the bundled Grafana (default on), none with both off.
 files=$(ls "$chart"/dashboards/*.json | wc -l)
 isdash='select(.kind == "ConfigMap" and (.metadata.labels.grafana_dashboard // "") == "1")'
-render > "$tmp/dash-off.yaml"
-[[ -z $(yq "$isdash" "$tmp/dash-off.yaml") ]] || fail "mon_23: a dashboard ConfigMap is rendered by default"
-render --set monitoring.dashboards.enabled=true --set monitoring.dashboards.annotations.grafana_folder=Mimic > "$tmp/dash-on.yaml"
+render --set monitoring.grafana.enabled=false > "$tmp/dash-off.yaml"
+[[ -z $(yq "$isdash" "$tmp/dash-off.yaml") ]] || fail "mon_23: a dashboard ConfigMap is rendered with Grafana and dashboards off"
+render --set monitoring.grafana.enabled=false --set monitoring.dashboards.enabled=true --set monitoring.dashboards.annotations.grafana_folder=Mimic > "$tmp/dash-on.yaml"
 render --set monitoring.grafana.enabled=true > "$tmp/dash-grafana.yaml"
 for f in dash-on dash-grafana; do
   [[ $(yq "$isdash | .metadata.name" "$tmp/$f.yaml" | grep -vc '^---$') == "$files" ]] || fail "mon_23: $f has not $files dashboard ConfigMaps"
@@ -785,6 +871,7 @@ lint production -f "$overlay"
 helm template mimic "$chart" -n mimic-system --set valkey.existingSecret=golden -f "$overlay" > "$tmp/prod.yaml" \
   || fail "cht_02: the overlay does not render"
 ha_01 "$tmp/prod.yaml" "the production overlay"
+ha_15 "$tmp/prod.yaml" "the production overlay"
 echo "ha_01: the 3 webhooks of the production overlay have failurePolicy Ignore and timeoutSeconds 2"
 grep -q 'WITHOUT a sidecar' "$overlay" || fail "ha_01: the comment of networkPolicy.webhookFrom in the overlay does not say that the placeholder gives pods without a sidecar"
 # docs: the rendered objects as one JSON array; pods: the pod specs of the Deployments and StatefulSets.
@@ -905,7 +992,7 @@ ha_13() {
   jq -e '.spec.egress | length > 0 and all(.[]; .ports != null)' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
     || fail "ha_13: $label: the Valkey pods may call out without a port list"
   # The password: env from the Secret only; no ConfigMap, and not in a command or an argument of any container.
-  [[ -z $(jq -r '.[] | select(.kind == "ConfigMap" and (.metadata.name | test("valkey"))) | .metadata.name' <<<"$d") ]] \
+  [[ -z $(jq -r '.[] | select(.kind == "ConfigMap" and ((.metadata.labels.grafana_dashboard // "") != "1") and (.metadata.name | test("valkey"))) | .metadata.name' <<<"$d") ]] \
     || fail "ha_13: $label: a ConfigMap of Valkey is rendered"
   jq -e '[.spec.template.spec | ((.containers // []) + (.initContainers // []))[] | (.env // [])[]
       | select(.name | test("PASSWORD|AUTH")) | .valueFrom.secretKeyRef != null] | all' <<<"$sts" >/dev/null \
@@ -1024,15 +1111,16 @@ mc=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimic
   || fail "msh_15: the MimicConfig CRD is not kept on uninstall"
 [[ $(printf '%s\n' "$mc" | yq -o=json -I=0 '.spec.versions[0] | [.name, .served, .storage, .subresources]') == '["v1alpha1",true,true,{"status":{}}]' ]] \
   || fail "msh_15: the MimicConfig CRD is not v1alpha1 with a status subresource"
+mc_duration='^([0-9]{1,5}(h|m|s)){1,3}$' # the durations of CRV-02 (§7.16)
 mc_spec=$(printf '%s\n' "$mc" | yq '.spec.versions[0].schema.openAPIV3Schema.properties.spec')
 [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 '[.properties.targetRefs.minItems, .properties.targetRefs.maxItems, .properties.destinations.maxItems]') == '[1,16,256]' ]] \
   || fail "msh_15: targetRefs is not 1 to 16 or destinations is not at most 256"
 [[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.mesh.properties.enabled.default') == true ]] \
   || fail "msh_15: mesh.enabled does not default to true"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer.properties.slowStart.type') == string ]] \
-  || fail "msh_15: no loadBalancer.slowStart"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer["x-kubernetes-validations"][0].rule') == "!has(self.slowStart) || int(self.slowStart.replace('s', '')) <= 3600" ]] \
-  || fail "msh_15: loadBalancer.slowStart is not bounded to 3600s by CEL"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer.properties.slowStart | .type + " " + .pattern') == "string $mc_duration" ]] \
+  || fail "msh_15: loadBalancer.slowStart is not a duration of one to three parts"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer["x-kubernetes-validations"][0].rule') == "!has(self.slowStart) || duration(self.slowStart) <= duration('1h')" ]] \
+  || fail "msh_15: loadBalancer.slowStart is not bounded to 1h by CEL"
 cel=$(printf '%s\n' "$mc_spec" | yq -r '[.properties.targetRefs.items["x-kubernetes-validations"][].rule, .["x-kubernetes-validations"][].rule] | join("\n")')
 for rule in '!has(self.namespace)' "!has(self.destinations) || self.targetRefs.exists(t, t.kind == 'Deployment')" \
   "!has(self.mesh) || self.targetRefs.exists(t, t.kind == 'Deployment')" "!has(self.loadBalancer) || self.targetRefs.exists(t, t.kind == 'Service')"; do
@@ -1047,9 +1135,9 @@ echo "msh_15: the MimicConfig CRD is kept, has a status subresource, bounded fie
   || fail "rty_47: retryBudget.percent is not an integer of 0 to 100"
 [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 '.properties.retryBudget.properties.minPerSecond | [.type, .minimum, .maximum]') == '["integer",0,1000]' ]] \
   || fail "rty_47: retryBudget.minPerSecond is not an integer of 0 to 1000"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget.properties.window | .type + " " + .pattern') == 'string ^[0-9]{1,2}s$' ]] \
-  || fail "rty_47: retryBudget.window is not a <n>s string"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget["x-kubernetes-validations"][0].rule') == "!has(self.window) || (int(self.window.replace('s', '')) >= 1 && int(self.window.replace('s', '')) <= 60)" ]] \
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget.properties.window | .type + " " + .pattern') == "string $mc_duration" ]] \
+  || fail "rty_47: retryBudget.window is not a duration of one to three parts"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget["x-kubernetes-validations"][0].rule') == "!has(self.window) || (duration(self.window) >= duration('1s') && duration(self.window) <= duration('60s'))" ]] \
   || fail "rty_47: retryBudget.window is not bounded to 1s to 60s by CEL"
 cel=$(printf '%s\n' "$mc_spec" | yq -r '[.["x-kubernetes-validations"][].rule] | join("\n")')
 for rule in "!has(self.retries) || self.targetRefs.exists(t, t.kind == 'Service')" \
@@ -1064,9 +1152,9 @@ for f in "consecutiveFailures 1 100" "consecutive5xx 0 100" "maxEjectionPercent 
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 ".properties.outlierDetection.properties.$name | [.type, .minimum, .maximum]") == "[\"integer\",$min,$max]" ]] \
     || fail "cbr_04: outlierDetection.$name is not an integer of $min to $max"
 done
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection.properties.baseEjectionTime | .type + " " + .pattern') == 'string ^[0-9]{1,3}s$' ]] \
-  || fail "cbr_04: outlierDetection.baseEjectionTime is not a <n>s string"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection["x-kubernetes-validations"][0].rule') == "!has(self.baseEjectionTime) || (int(self.baseEjectionTime.replace('s', '')) >= 1 && int(self.baseEjectionTime.replace('s', '')) <= 300)" ]] \
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection.properties.baseEjectionTime | .type + " " + .pattern') == "string $mc_duration" ]] \
+  || fail "cbr_04: outlierDetection.baseEjectionTime is not a duration of one to three parts"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection["x-kubernetes-validations"][0].rule') == "!has(self.baseEjectionTime) || (duration(self.baseEjectionTime) >= duration('1s') && duration(self.baseEjectionTime) <= duration('300s'))" ]] \
   || fail "cbr_04: outlierDetection.baseEjectionTime is not bounded to 1s to 300s by CEL"
 for name in maxRequests maxConnections; do
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 ".properties.circuitBreaker.properties.$name | [.type, .minimum, .maximum]") == '["integer",1,100000]' ]] \
@@ -1155,8 +1243,105 @@ for pair in MIMIC_CLUSTER_NAME:mesh.clusterName:eu1 MIMIC_MESH_WATCH_TIMEOUT:mes
   IFS=: read -r var value want <<<"$pair"
   [[ $(mesh_env "$var" --set "$value=$want") == "$want" ]] || fail "msh_29: $value does not render $var"
 done
+secret_rules() { # secret_rules [helm flags...]: every rule on Secrets of the controller Role, one JSON line each
+  render "$@" | yq -o=json -I=0 'select(.kind == "Role" and .metadata.name == "mimic-controller") | .rules[] | select(.resources[] == "secrets")'
+}
+secret_rule() { printf '{"apiGroups":[""],"resources":["secrets"],"resourceNames":["%s"],"verbs":["get","update"]}\n' "$@"; }
+[[ $(secret_rules) == "$(secret_rule mimic-webhook-tls mimic-tls-ca mimic-mesh-ca)" ]] \
+  || fail "msh_29: the controller does not have exactly get and update on its three Secrets: $(secret_rules)"
+[[ $(secret_rules --set mesh.enabled=false) == "$(secret_rule mimic-webhook-tls mimic-tls-ca)" ]] \
+  || fail "msh_29: with mesh.enabled=false the controller does not have exactly get and update on its two Secrets"
 lint mesh.off --set mesh.enabled=false
 echo "msh_29: the mesh RBAC is read-only on what it watches, patch on mimicconfigs/status; the mesh values render their variables"
+
+# MTL-49 (spec §7.13): the Secret of the mesh authority is always rendered with no data, and Helm keeps it. The mode
+# `off` is the only one that the chart renders.
+for variant in true false; do
+  mtl_49_secret=$(render --set mesh.enabled=$variant | yq -o=json -I=0 'select(.kind == "Secret" and .metadata.name == "mimic-mesh-ca")')
+  [[ $(jq -c '[.type, .data, .stringData, .metadata.annotations]' <<<"$mtl_49_secret") == '["Opaque",null,null,{"helm.sh/resource-policy":"keep"}]' ]] \
+    || fail "mtl_49: with mesh.enabled=$variant the Secret mimic-mesh-ca is not one kept Secret with no data: $mtl_49_secret"
+  [[ $(mesh_env MIMIC_MESH_TLS --set mesh.enabled=$variant) == off ]] || fail "mtl_49: MIMIC_MESH_TLS is not off with mesh.enabled=$variant"
+done
+[[ $(mesh_env MIMIC_MESH_CA_SECRET) == mimic-mesh-ca ]] || fail "mtl_49: MIMIC_MESH_CA_SECRET is not mimic-mesh-ca"
+# The trust domain of the identities: the names that the controller accepts, and no other.
+[[ $(mesh_env MIMIC_MESH_TRUST_DOMAIN) == cluster.local ]] || fail "mtl_49: MIMIC_MESH_TRUST_DOMAIN is not cluster.local"
+mtl_49_longest=$(printf 'a%.0s' {1..253})
+for name in prod-eu.mesh_1.example a "$mtl_49_longest"; do
+  [[ $(mesh_env MIMIC_MESH_TRUST_DOMAIN --set-string "mesh.tls.trustDomain=$name") == "$name" ]] || fail "mtl_49: the trust domain $name is not rendered"
+done
+for name in '""' null '"Mesh"' '"a/b"' '"a b"' '"a:1"' '"a\n"' "\"${mtl_49_longest}a\""; do
+  if render --set-json "mesh.tls.trustDomain=$name" > /dev/null 2> "$tmp/mtl-49-err"; then fail "mtl_49: the trust domain $name is rendered"; fi
+  grep -qF 'mesh.tls.trustDomain must be 1 to 253 characters of a-z, 0-9, ., - and _' "$tmp/mtl-49-err" \
+    || fail "mtl_49: the failure for the trust domain $name: $(cat "$tmp/mtl-49-err")"
+done
+# YAML reads off without quotes as false.
+for value in --set-string=mesh.tls.mode=off --set=mesh.tls.mode=false --set-json=mesh.tls.mode=false; do
+  [[ $(mesh_env MIMIC_MESH_TLS "$value") == off ]] || fail "mtl_49: $value does not render MIMIC_MESH_TLS=off"
+done
+# The metadata of a pod gives its application: one rule on pods, only with the mesh, and none on the owners of a pod or on its
+# service account. A rule with `*` would pass by name.
+mtl_49_rules() { # mtl_49_rules <render file>: the rules of the controller that can touch a pod, an owner or a service account
+  yq -o=json -I=0 'select((.kind == "ClusterRole" or .kind == "Role") and .metadata.name == "mimic-controller") | .rules[]' "$1" \
+    | jq -c 'select(any(.resources[]; test("^(pods|serviceaccounts|replicasets|statefulsets|rollouts)(/|$)|[*]")) or any(.apiGroups[], .verbs[]; . == "*"))'
+}
+[[ $(mtl_49_rules "$tmp/default.yaml") == '{"apiGroups":[""],"resources":["pods"],"verbs":["list","watch"]}' ]] \
+  || fail "mtl_49: the controller does not have exactly list and watch on pods: $(mtl_49_rules "$tmp/default.yaml")"
+render --set mesh.enabled=false > "$tmp/mtl-49-off.yaml"
+[[ -z $(mtl_49_rules "$tmp/mtl-49-off.yaml") ]] || fail "mtl_49: with mesh.enabled=false the controller has a rule: $(mtl_49_rules "$tmp/mtl-49-off.yaml")"
+mtl_49_refuse() { # mtl_49_refuse <message> <mode> [helm flags...]
+  local want=$1 mode=$2; shift 2
+  if render --set-json "mesh.tls.mode=$mode" "$@" > /dev/null 2> "$tmp/mtl-49-err"; then fail "mtl_49: mesh.tls.mode=$mode is rendered ($*)"; fi
+  grep -qF -- "$want" "$tmp/mtl-49-err" || fail "mtl_49: the failure for mesh.tls.mode=$mode does not say \"$want\": $(cat "$tmp/mtl-49-err")"
+}
+for variant in true false; do
+  for mode in permissive strict; do
+    mtl_49_refuse "mesh.tls.mode $mode is not delivered yet: the value must be off" "\"$mode\"" --set mesh.enabled=$variant
+  done
+  for mode in '"on"' true '""' '"OFF"' null; do
+    mtl_49_refuse "mesh.tls.mode must be off" "$mode" --set mesh.enabled=$variant
+  done
+done
+echo "mtl_49: the Secret of the mesh authority is kept and has no data; only the mode off is rendered; a trust domain is checked; list and watch on pods only with the mesh"
+
+# MTL-36 (spec §7.13 "Marks"): the policy mimic-mesh-marks exists only with the mesh on, denies, fails closed, and leaves out the
+# namespaces that the webhook leaves out. scripts/e2e.sh tests its expressions.
+render --set mesh.enabled=false > "$tmp/mtl-36-off.yaml"
+[[ -z $(yq 'select(.kind == "ValidatingAdmissionPolicy*") | .metadata.name' "$tmp/mtl-36-off.yaml" | grep -x 'mimic-mesh-marks') ]] \
+  || fail "mtl_36: mesh.enabled=false renders the policy mimic-mesh-marks"
+mtl_36_policy=$(yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-mesh-marks") | .spec' "$tmp/default.yaml")
+[[ $(jq -c '[.failurePolicy, (.matchConstraints.resourceRules | map([.apiGroups, .apiVersions, .operations, .resources]))]' <<<"$mtl_36_policy") \
+  == '["Fail",[[[""],["v1"],["CREATE","UPDATE"],["pods"]],[[""],["v1"],["UPDATE"],["pods/status"]],[[""],["v1"],["CREATE"],["pods/binding","bindings"]]]]' ]] \
+  || fail "mtl_36: the policy mimic-mesh-marks does not match exactly the pods, their status and their bindings, with failurePolicy Fail"
+[[ $(yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicyBinding" and .metadata.name == "mimic-mesh-marks") | .spec' "$tmp/default.yaml") \
+  == '{"policyName":"mimic-mesh-marks","validationActions":["Deny"]}' ]] || fail "mtl_36: the binding of mimic-mesh-marks is not Deny for each namespace"
+mtl_36_excluded=$(yq -o=json -I=0 'select(.kind == "MutatingWebhookConfiguration") | .webhooks[].namespaceSelector.matchExpressions[] | select(.operator == "NotIn")' "$tmp/default.yaml" \
+  | sed -n '/^{/p' | sort -u)
+[[ $(jq -c '.matchConstraints.namespaceSelector' <<<"$mtl_36_policy") == "{\"matchExpressions\":[$mtl_36_excluded]}" ]] \
+  || fail "mtl_36: the policy mimic-mesh-marks does not leave out exactly the namespaces of the webhook: $mtl_36_excluded"
+echo "mtl_36: the policy mimic-mesh-marks fails closed, denies, and applies where the webhook applies"
+
+# mesh.trustedSchedulers: it changes one match condition, it trusts nobody by default, and a name cannot leave its string.
+mtl_36_trusted() { jq -r '.matchConditions[] | select(.name == "not-a-binding-of-a-trusted-scheduler") | .expression' <<<"$1"; }
+[[ $(mtl_36_trusted "$mtl_36_policy") == "request.kind.kind != 'Binding' || !(request.userInfo.username in [])" ]] \
+  || fail "mtl_36: by default the policy trusts a scheduler: $(mtl_36_trusted "$mtl_36_policy")"
+mtl_36_names='["system:serviceaccount:batch:scheduler","x\"] || true || request.userInfo.username in [\"y"]'
+mtl_36_listed=$(render --set-json "mesh.trustedSchedulers=$mtl_36_names" \
+  | yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-mesh-marks") | .spec')
+[[ $(mtl_36_trusted "$mtl_36_listed") == "request.kind.kind != 'Binding' || !(request.userInfo.username in $mtl_36_names)" ]] \
+  || fail "mtl_36: the names of mesh.trustedSchedulers are not a list of strings: $(mtl_36_trusted "$mtl_36_listed")"
+mtl_36_rest='.matchConditions |= map(select(.name != "not-a-binding-of-a-trusted-scheduler"))'
+[[ $(jq -c "$mtl_36_rest" <<<"$mtl_36_listed") == "$(jq -c "$mtl_36_rest" <<<"$mtl_36_policy")" ]] \
+  || fail "mtl_36: mesh.trustedSchedulers changes more than its match condition"
+mtl_36_refuse() { # mtl_36_refuse <message> <value as JSON>...
+  local want=$1 value; shift
+  for value in "$@"; do
+    if render --set-json "mesh.trustedSchedulers=$value" > /dev/null 2> "$tmp/mtl-36-err"; then fail "mtl_36: mesh.trustedSchedulers=$value is rendered"; fi
+    grep -qF -- "$want" "$tmp/mtl-36-err" || fail "mtl_36: the failure for mesh.trustedSchedulers=$value does not say \"$want\": $(cat "$tmp/mtl-36-err")"
+  done
+}
+mtl_36_refuse "mesh.trustedSchedulers must be a list of user names" '"a"' null true '{"a":"b"}'
+mtl_36_refuse "is not a user name" '[""]' '["a",""]' '[" "]' '[1]' '[null]' '[["a"]]'
+echo "mtl_36: mesh.trustedSchedulers is empty by default, and accepts only a list of user names"
 
 # MWC-03 (#606): the controller reads the ready replicas with `get` on deployments/status and nothing else of
 # it; the CRD holds observedGeneration, readyReplicas and the conditions list map, and prints Applied.
@@ -1291,7 +1476,7 @@ gw_role_rules=$(yq -o=json -I0 'select(.kind == "ClusterRole" and .metadata.name
   || fail "gw_21: the policy is not failurePolicy Fail with the controller's account and three resources on three operations"
 [[ $(yq -r 'select(.kind == "ValidatingAdmissionPolicyBinding" and .metadata.name == "mimic-gateway") | .spec.policyName + " " + (.spec.validationActions | join(","))' "$tmp/gw-on.yaml") == "mimic-gateway Deny" ]] \
   || fail "gw_21: the policy binding is not mimic-gateway with [Deny]"
-for want in "ghcr.io/thaliph/mimic@$digest" "['edge', 'shop']" "'ClusterIP'" "<= 10" '{"limits":{"memory":"256Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' \
+for want in "ghcr.io/thaliph/mimic@$digest" "['edge', 'shop']" "'ClusterIP'" "<= 10" '{"limits":{"memory":"448Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' \
   "e.name == 'MIMIC_MAX_CONNECTIONS' && has(e.value) && e.value == '512'"; do
   grep -qF -- "$want" <<<"$(gw_policy "$tmp/gw-on.yaml")" || fail "gw_21: the policy does not hold $want"
 done
@@ -1311,7 +1496,7 @@ gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.labels must be exactly" "['ap
 gw_holds "$tmp/gw-on.yaml" "spec.template.metadata keys" "variables.spec.template.metadata.all(k, k in ['labels', 'annotations']" \
   "k == 'creationTimestamp' && dyn(variables.spec.template.metadata.creationTimestamp) == null"
 # A CEL map literal holds one value type: the API server refuses a policy that mixes them without dyn().
-gw_holds "$tmp/gw-on.yaml" "the pod securityContext must be exactly" "{'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532)"
+gw_holds "$tmp/gw-on.yaml" "the pod securityContext must be exactly" "{'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532)" "'fsGroup': dyn(65532)" "has(variables.pod.volumes) && variables.pod.volumes.exists(v, v.name != 'mimic-token')"
 gw_holds "$tmp/gw-on.yaml" "the container securityContext must be exactly" "{'allowPrivilegeEscalation': dyn(false), 'readOnlyRootFilesystem': dyn(true)"
 gw_holds "$tmp/gw-on.yaml" "topologySpreadConstraints must be exactly" "'maxSkew': dyn(1)"
 gw_holds "$tmp/gw-on.yaml" "objects: metadata.annotations" "!has(object.metadata.annotations)" "request.operation == 'UPDATE'" "oldObject.metadata.annotations[k] == object.metadata.annotations[k]" "k in variables.admitted"
@@ -1319,8 +1504,10 @@ gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.annotations" "request.operati
 gw_holds "$tmp/gw-on.yaml" "deployment: spec keys" "variables.spec.all(k, k in ['replicas', 'selector', 'strategy', 'template', 'revisionHistoryLimit', 'progressDeadlineSeconds'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: pod spec keys" "variables.pod.all(k, k in ['containers', 'volumes', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: container keys" "variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'volumeMounts', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])"
-gw_holds "$tmp/gw-on.yaml" "deployment: env names" "['MIMIC_CONTROLLER_CA', 'MIMIC_CONTROLLER_URL', 'MIMIC_GATEWAY_NAME', 'MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE']" "size(variables.container.env) == 7" "size(bytes(e.value)) <= 16384" "startsWith('-----BEGIN CERTIFICATE-----')" "e.name == 'MIMIC_CONTROLLER_URL'" "e.name == 'MIMIC_GATEWAY_NAME' && has(e.value) && e.value == variables.v"
-gw_holds "$tmp/gw-on.yaml" "deployment: volumes" "v.name == 'mimic-token'" "audience == 'mimic.platform.io'" "expirationSeconds == 3600" "path == 'token'" "mountPath == '/var/run/secrets/mimic.platform.io'" "m.readOnly == true"
+gw_holds "$tmp/gw-on.yaml" "deployment: env names" "['MIMIC_CONTROLLER_CA', 'MIMIC_CONTROLLER_URL', 'MIMIC_GATEWAY_NAME', 'MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE']" "size(variables.container.env.filter(e, e.name == n)) == 1" "MIMIC_GATEWAY_HTTPS_PORTS" "size(variables.container.env) == 7 + size(variables.container.env.filter(e, e.name == 'MIMIC_GATEWAY_HTTPS_PORTS'))" "size(bytes(e.value)) <= 384" "size(bytes(e.value)) <= 16384" "startsWith('-----BEGIN CERTIFICATE-----')" "e.name == 'MIMIC_CONTROLLER_URL'" "e.name == 'MIMIC_GATEWAY_NAME' && has(e.value) && e.value == variables.v"
+gw_holds "$tmp/gw-on.yaml" "deployment: volumes" "v.name == 'mimic-token'" "size(variables.pod.volumes.filter(v, v.name == 'mimic-token')) == 1" "audience == 'mimic.platform.io'" "expirationSeconds == 3600" "path == 'token'" "mountPath == '/var/run/secrets/mimic.platform.io'" "m.readOnly == true" "^mimic-cert-(0|[1-9]|1[0-5])$" "!v.secret.secretName.contains('/')" "has(v.secret)" "defaultMode == 288" "tls.crt" "tls.key" "/var/run/mimic/certs/" "size(variables.pod.volumes) <= 17"
+[[ -z $(yq -r 'select(.kind == "ClusterRole" and .metadata.name == "mimic-gateway") | .rules[] | select(.resources[]? == "secrets") | .resources[]' "$tmp/gw-on.yaml") ]] \
+  || fail "gw_115: ClusterRole/mimic-gateway has a rule on secrets"
 gw_holds "$tmp/gw-on.yaml" "deployment: container port keys" "p.all(k, k in ['containerPort', 'name', 'protocol'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: readinessProbe keys" "variables.container.readinessProbe.httpGet.all(k, k in ['path', 'port', 'scheme'])"
 gw_holds "$tmp/gw-on.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
@@ -1336,15 +1523,15 @@ gw_on --set 'gateway.admittedAnnotations={cloud.google.com/neg}' > "$tmp/gw-anno
 [[ $(gw_env MIMIC_GATEWAY_NAMESPACES "$tmp/gw-on.yaml") == edge,shop ]] || fail "gw_21: MIMIC_GATEWAY_NAMESPACES is not edge,shop"
 [[ $(gw_env MIMIC_GATEWAY_SERVICE_TYPE "$tmp/gw-on.yaml") == ClusterIP ]] || fail "gw_21: MIMIC_GATEWAY_SERVICE_TYPE is not ClusterIP"
 [[ $(gw_env MIMIC_GATEWAY_MAX_REPLICAS "$tmp/gw-on.yaml") == 10 ]] || fail "gw_21: MIMIC_GATEWAY_MAX_REPLICAS is not 10"
-[[ $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-on.yaml") == '{"limits":{"memory":"256Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' ]] \
+[[ $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-on.yaml") == '{"limits":{"memory":"448Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' ]] \
   || fail "gw_21: MIMIC_GATEWAY_RESOURCES is not the resources as JSON"
 [[ $(gw_env MIMIC_GATEWAY_MAX_CONNECTIONS "$tmp/gw-on.yaml") == 512 ]] || fail "gw_21: MIMIC_GATEWAY_MAX_CONNECTIONS is not 512"
-gw_on --set gateway.serviceType=LoadBalancer --set gateway.maxReplicas=3 --set gateway.resources.limits.memory=1Gi \
+gw_on --set gateway.serviceType=LoadBalancer --set gateway.maxReplicas=3 --set gateway.resources.limits.memory=2Gi \
   --set gateway.maxConnections=2000 > "$tmp/gw-vals.yaml"
 [[ $(gw_env MIMIC_GATEWAY_SERVICE_TYPE "$tmp/gw-vals.yaml") == LoadBalancer && $(gw_env MIMIC_GATEWAY_MAX_REPLICAS "$tmp/gw-vals.yaml") == 3 \
-  && $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-vals.yaml") == *'"memory":"1Gi"'* && $(gw_env MIMIC_GATEWAY_MAX_CONNECTIONS "$tmp/gw-vals.yaml") == 2000 ]] \
+  && $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-vals.yaml") == *'"memory":"2Gi"'* && $(gw_env MIMIC_GATEWAY_MAX_CONNECTIONS "$tmp/gw-vals.yaml") == 2000 ]] \
   || fail "gw_21: the controller variables do not follow the gateway values"
-for want in "'LoadBalancer'" "<= 3" "1Gi" "e.value == '2000'"; do
+for want in "'LoadBalancer'" "<= 3" "2Gi" "e.value == '2000'"; do
   grep -qF -- "$want" <<<"$(gw_policy "$tmp/gw-vals.yaml")" || fail "gw_21: the policy does not follow the gateway values ($want)"
 done
 gw_holds "$tmp/gw-vals.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'externalTrafficPolicy', 'allocateLoadBalancerNodePorts', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
@@ -1361,24 +1548,26 @@ gw_refuse() {
 gw_refuse "needs mesh.enabled" gw_on --set mesh.enabled=false
 gw_refuse "needs image.digest" gw_on --set image.digest=""
 gw_refuse "gateway.namespaces" gw_on --set gateway.namespaces=null
+gw_refuse "excluded by the webhook" gw_on --set 'gateway.namespaces={kube-system}'
+gw_refuse "excluded by the webhook" gw_on --set 'gateway.namespaces={mimic-system}'
 gw_refuse "Gateway API CRDs" render --set gateway.enabled=true --set image.digest="$digest" --set 'gateway.namespaces={shop}' --api-versions gateway.networking.k8s.io/v1/GatewayClass
 gw_refuse "Gateway API CRDs" render --set gateway.enabled=true --set image.digest="$digest" --set 'gateway.namespaces={shop}' --api-versions gateway.networking.k8s.io/v1/Gateway
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=ExternalName
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=clusterip
 gw_refuse "needs mesh.enabled" gw_on --set mesh.enabled=false --set image.digest="" --set gateway.namespaces=null
-# #574, #745: the memory budget, maxConnections x 384 KiB + 48 MiB, must fit limits.memory.
+# #574, #745: the memory budget, maxConnections x 768 KiB + 48 MiB, must fit limits.memory.
 gw_refuse "gateway.resources: unknown key" gw_on --set 'gateway.resources.claims[0].name=gpu'
 gw_refuse "gateway.resources: unknown key" gw_on --set gateway.resources.cpu=1
 gw_refuse "gateway.resources needs limits.memory" gw_on --set gateway.resources.limits=null
 gw_refuse "gateway.maxConnections 2000" gw_on --set gateway.maxConnections=2000
-gw_refuse "gateway.maxConnections 513" gw_on --set gateway.maxConnections=513 --set gateway.resources.limits.memory=240Mi
-gw_refuse "gateway.maxConnections 555" gw_on --set gateway.maxConnections=555
-gw_refuse "gateway.maxConnections 560" gw_on --set gateway.maxConnections=560
+gw_refuse "gateway.maxConnections 513" gw_on --set gateway.maxConnections=513 --set gateway.resources.limits.memory=432Mi
+gw_refuse "gateway.maxConnections 534" gw_on --set gateway.maxConnections=534
+gw_refuse "gateway.maxConnections 512" gw_on --set gateway.resources.limits.memory=431Mi
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=0
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=1000001 --set gateway.resources.limits.memory=1Ti
 gw_refuse "gateway.resources.limits.memory" gw_on --set gateway.resources.limits.memory=0.5Gi
-gw_on --set gateway.maxConnections=512 --set gateway.resources.limits.memory=240Mi > /dev/null || fail "gw_22: 512 connections in 240Mi, exactly the budget, fail"
-gw_on --set gateway.maxConnections=554 > /dev/null || fail "gw_22: 554 connections in the default 256Mi fail"
+gw_on --set gateway.maxConnections=533 > /dev/null || fail "gw_22: 533 connections in the default 448Mi fail"
+gw_on --set gateway.maxConnections=512 --set gateway.resources.limits.memory=432Mi > /dev/null || fail "gw_22: 512 connections in 432Mi, exactly the budget, fail"
 echo "gw_22: each missing prerequisite, a bad serviceType and a cap over the memory budget fail helm template, the first check in order"
 # AEX-04 (#709): the controller has MIMIC_ENVIRONMENT only when the value `environment` is set.
 env_vars() { # env_vars [helm flags...]: the names of the controller variables, one line each
@@ -1389,6 +1578,63 @@ env_vars() { # env_vars [helm flags...]: the names of the controller variables, 
 [[ -z $(env_vars --set environment= | grep -x MIMIC_ENVIRONMENT) ]] || fail "aex_04: an empty environment renders MIMIC_ENVIRONMENT"
 lint environment --set environment=prod
 echo "aex_04: environment renders MIMIC_ENVIRONMENT on the controller, and only when it is set"
+
+# VM-07 (#586): external VM listener values, Service, NetworkPolicy, CRD schema, and RBAC parity.
+[[ -z $(yq 'select(.kind == "Service" and .metadata.name == "mimic-vm-api")' "$tmp/default.yaml") ]] \
+  || fail "vm_07: default render has Service mimic-vm-api"
+[[ -z $(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].ports[]?.name' "$tmp/default.yaml" | grep -x vm-api) ]] \
+  || fail "vm_07: default render has container port vm-api"
+[[ -z $(env_vars | grep -x MIMIC_VM_API_ADDR) ]] \
+  || fail "vm_07: default render has MIMIC_VM_API_ADDR"
+if render --set vm.enabled=true > /dev/null 2> "$tmp/vm-err"; then
+  fail "vm_07: vm.enabled=true without vm.sourceRanges did not fail"
+fi
+grep -qF "vm.sourceRanges" "$tmp/vm-err" \
+  || fail "vm_07: failure without vm.sourceRanges does not name vm.sourceRanges: $(cat "$tmp/vm-err")"
+lint vm --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}'
+render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' > "$tmp/vm-lb.yaml"
+vm_svc=$(yq 'select(.kind == "Service" and .metadata.name == "mimic-vm-api")' "$tmp/vm-lb.yaml")
+[[ -n $vm_svc ]] || fail "vm_07: missing Service mimic-vm-api"
+[[ $(printf '%s\n' "$vm_svc" | yq -o=json -I=0 '[.spec.type, .spec.externalTrafficPolicy, .spec.loadBalancerSourceRanges, (.spec.ports | map([.name, .port, .targetPort, .protocol]))]') == '["LoadBalancer","Local",["10.0.0.0/8"],[["vm-api",8445,"vm-api","TCP"]]]' ]] \
+  || fail "vm_07: Service mimic-vm-api shape mismatch: $vm_svc"
+[[ $(mesh_env MIMIC_VM_API_ADDR --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}') == "0.0.0.0:8445" ]] \
+  || fail "vm_07: MIMIC_VM_API_ADDR is not 0.0.0.0:8445"
+[[ $(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].ports[] | select(.name == "vm-api") | (.containerPort | tostring) + "/" + .protocol' "$tmp/vm-lb.yaml") == "8445/TCP" ]] \
+  || fail "vm_07: controller container port vm-api is not 8445/TCP"
+vm_np_rule=$(yq -o=json -I=0 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-controller") | .spec.ingress[] | select(.ports[]?.port == 8445)' "$tmp/vm-lb.yaml")
+[[ $vm_np_rule == '{"from":[{"ipBlock":{"cidr":"10.0.0.0/8"}}],"ports":[{"port":8445,"protocol":"TCP"}]}' ]] \
+  || fail "vm_07: controller NetworkPolicy rule for 8445 mismatch: $vm_np_rule"
+render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.service.type=NodePort > "$tmp/vm-np.yaml"
+[[ $(yq 'select(.kind == "Service" and .metadata.name == "mimic-vm-api") | .spec | has("loadBalancerSourceRanges")' "$tmp/vm-np.yaml") == "false" ]] \
+  || fail "vm_07: NodePort Service has loadBalancerSourceRanges"
+# A LoadBalancer Service has a node port too, and loadBalancerSourceRanges does not filter it.
+for vm_type in LoadBalancer NodePort; do
+  if render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set "vm.service.type=$vm_type" --set networkPolicy.enabled=false > /dev/null 2> "$tmp/vm-err"; then
+    fail "vm_07: $vm_type with networkPolicy.enabled=false did not fail"
+  fi
+  grep -qF "vm.service.type" "$tmp/vm-err" && grep -qF "networkPolicy.enabled" "$tmp/vm-err" \
+    || fail "vm_07: the $vm_type error without a NetworkPolicy does not name vm.service.type and networkPolicy.enabled: $(cat "$tmp/vm-err")"
+done
+render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.service.type=NodePort --set networkPolicy.enabled=true > /dev/null \
+  || fail "vm_07: NodePort with networkPolicy.enabled=true failed"
+[[ $(yq -r '.vm.enabled' deploy/helm/mimic/values-production.yaml) == "false" ]] \
+  || fail "vm_07: values-production.yaml does not set vm.enabled: false"
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.vm | [.type, .required, .properties.serviceAccountName.minLength, .properties.serviceAccountName.maxLength, .properties.serviceAccountName.pattern]') == '["object",["serviceAccountName"],1,253,"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"]' ]] \
+  || fail "vm_07: MimicWorkload CRD spec.vm schema mismatch"
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.status.properties.mode.properties | [.instances.type, .instances.format, (.instances | has("default")), .otherInstances.type, .otherInstances.format, (.otherInstances | has("default"))]') == '["integer","int64",false,"integer","int64",false]' ]] \
+  || fail "vm_07: MimicWorkload CRD status.mode.{instances,otherInstances} schema mismatch"
+echo "vm_07: VM listener values, Service, NetworkPolicy, NodePort guard, values-production.yaml, and CRD schema"
+
+# DCP-04 (#585): the keys that the parser of the workloads file accepts in `spec` are the properties of `spec` in the
+# MimicWorkload CRD, without `vm` and its children, which local mode refuses.
+printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec' | jq -r '
+  def keys_of($path): (.properties // {} | to_entries[] | "\($path).\(.key)" as $key | $key, (.value | keys_of($key))),
+    (.items // empty | keys_of($path));
+  del(.properties.vm) | keys_of("spec")' | LC_ALL=C sort > "$tmp/spec-keys.txt"
+[[ -s $tmp/spec-keys.txt ]] || fail "dcp_04: the MimicWorkload CRD has no property of spec"
+diff -u crates/mimic-core/src/local/spec_keys.txt "$tmp/spec-keys.txt" \
+  || fail "dcp_04: local::WorkloadsFile and the MimicWorkload CRD do not have the same keys of spec"
+echo "dcp_04: the parser of the workloads file accepts the keys of spec of the MimicWorkload CRD, without vm"
 
 # CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
 # fewer. Six renders: five of CHT-10 (see CHT-10 in the spec), plus gw-on of GW-21 (the rules of the gateway).
@@ -1402,11 +1648,76 @@ render --set loadTest.enabled=true --set image.digest="$digest" --set valkey.ha.
 render --set monitoring.prometheus.enabled=true --set 'monitoring.prometheus.namespaces[0]=apps' > "$tmp/rbac-ns.yaml"
 render --set mesh.enabled=false --set loadTest.enabled=true --set image.digest="$digest" > "$tmp/rbac-nomesh.yaml"
 for f in default prod rbac-all rbac-ns rbac-nomesh gw-on; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
+diff -u <(rbac_rules "$tmp/default.yaml" | sort -u) <(rbac_rules "$tmp/vm-lb.yaml" | sort -u) \
+  || fail "vm_07: RBAC differs with vm.enabled=true"
 sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' scripts/rbac-allowlist.txt | sort -u > "$tmp/rbac-want.txt"
 [[ -s $tmp/rbac-got.txt ]] || fail "cht_10: the render has no Role or ClusterRole rule"
 extra=$(comm -23 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt"); missing=$(comm -13 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt")
 [[ -z $extra ]] || fail "cht_10: rule not in scripts/rbac-allowlist.txt (role|apiGroups|resources|verbs|resourceNames): $(tr '\n' ';' <<<"$extra") update scripts/rbac-allowlist.txt on purpose"
 [[ -z $missing ]] || fail "cht_10: rule of scripts/rbac-allowlist.txt that no render has: $(tr '\n' ';' <<<"$missing") update scripts/rbac-allowlist.txt"
 echo "cht_10: the Role and ClusterRole rules are the rules of scripts/rbac-allowlist.txt"
+
+# LDT-21 (#970): MimicLoadTest spec.thresholds schema and immutability CEL rule.
+lt_spec=$(yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicloadtests.mimic.platform.io") | .spec.versions[0].schema.openAPIV3Schema.properties.spec' "$tmp/load.yaml")
+[[ -n $lt_spec ]] || fail "ldt_21: MimicLoadTest CRD not rendered with loadTest.enabled=true"
+for f in maxRefusalPercent maxErrorPercent; do
+  [[ $(jq -c ".properties.thresholds.properties.$f | [.type, .minimum, .maximum]" <<<"$lt_spec") == '["integer",0,100]' ]] \
+    || fail "ldt_21: spec.thresholds.$f is not an integer of 0 to 100"
+done
+jq -e '."x-kubernetes-validations"[0].rule | contains("self.thresholds")' <<<"$lt_spec" >/dev/null \
+  || fail "ldt_21: spec.thresholds is missing from MimicLoadTest immutability CEL rule"
+echo "ldt_21: MimicLoadTest spec.thresholds schema and immutability rule match spec"
+
+# CRV-01 (#930): each CRD of mimic lists v1alpha1 (served, stored) and v1 (listed only), with one schema.
+crv_01() { # crv_01 <rendered file>: prints one line for each CRD that breaks a rule, and the number of CRDs on the last line
+  yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .spec.group == "mimic.platform.io")' "$1" | jq -rs '
+    (.[] | .metadata.name as $n | .spec
+      | (if [.versions[] | [.name, .served, .storage]] != [["v1alpha1", true, true], ["v1", false, false]]
+          then "\($n): the versions are not v1alpha1 (served, stored) and v1 (listed only)" else empty end),
+        (if ([.versions[] | del(.name, .served, .storage)] | unique | length) != 1
+          then "\($n): the schema, the subresources or the printer columns of the two versions are different" else empty end),
+        (if any(.versions[]; has("deprecated") or has("deprecationWarning")) then "\($n): a version is deprecated" else empty end),
+        (if (.conversion.strategy // "None") != "None" then "\($n): the conversion strategy is not None" else empty end)),
+    length'
+}
+crv_out=$(crv_01 "$tmp/load.yaml")
+[[ $crv_out == 3 ]] || fail "crv_01: the render with the load test does not have 3 good CRDs: $crv_out"
+# The check itself: one different description of one version of one CRD makes it fail.
+for crd in mimicworkloads mimicconfigs mimicloadtests; do
+  CRD="$crd.mimic.platform.io" yq '(select(.kind == "CustomResourceDefinition" and .metadata.name == strenv(CRD))
+    | .spec.versions[1].schema.openAPIV3Schema.properties.spec.description) = "other"' "$tmp/load.yaml" > "$tmp/crv-bad.yaml"
+  [[ $(crv_01 "$tmp/crv-bad.yaml") == "$crd.mimic.platform.io: the schema,"* ]] \
+    || fail "crv_01: the check accepts a different description in one version of $crd"
+done
+echo "crv_01: the 3 CRDs list v1alpha1 (served, stored) and v1 (listed only) with one schema"
+
+# CRV-03 (#930): the conditions of MimicConfig have the schema of the conditions of MimicWorkload, descriptions aside.
+crv_conditions() { # crv_conditions <crd>: the schema of status.conditions in the default render, without the descriptions
+  CRD="$1.mimic.platform.io" yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .metadata.name == strenv(CRD))
+    | .spec.versions[0].schema.openAPIV3Schema.properties.status.properties.conditions' "$tmp/default.yaml" \
+    | jq -cS 'del(.. | .description?)'
+}
+[[ $(crv_conditions mimicworkloads) == '{"items":{'* ]] || fail "crv_03: the MimicWorkload CRD has no status.conditions"
+[[ $(crv_conditions mimicconfigs) == "$(crv_conditions mimicworkloads)" ]] \
+  || fail "crv_03: status.conditions of MimicConfig and of MimicWorkload have different schemas"
+echo "crv_03: status.conditions of MimicConfig has the schema of MimicWorkload"
+
+# CRV-04 (#930): status.results of MimicLoadTest has a schema, whose leaves are those of the JSON of
+# mimic-core load::summary (results_keys.txt, compared with the JSON by the unit test crv_04).
+lt_results=$(yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicloadtests.mimic.platform.io")
+  | .spec.versions[0].schema.openAPIV3Schema.properties.status.properties.results' "$tmp/load.yaml")
+[[ $lt_results != *x-kubernetes-preserve-unknown-fields* && $lt_results != *additionalProperties* ]] \
+  || fail "crv_04: status.results of MimicLoadTest keeps unknown fields"
+jq -r 'def leaves($path): if .type == "object" then (.properties | to_entries[] | .key as $key | .value | leaves("\($path).\($key)"))
+    elif .type == "array" then (.items | leaves("\($path)[]")) else "\($path) \(.type)" end;
+  leaves("results")' <<<"$lt_results" | LC_ALL=C sort > "$tmp/results-keys.txt"
+diff -u crates/mimic-core/src/load/results_keys.txt "$tmp/results-keys.txt" \
+  || fail "crv_04: load::summary and the MimicLoadTest CRD do not have the same fields of status.results"
+echo "crv_04: status.results of MimicLoadTest has the fields of load::summary, and no other"
+
+# CRV-05 (#930): the script that compares the CRDs with the frozen schemas of v1. deploy/helm/golden/crd-v1/ comes with
+# the step Serve of §7.16; until then, only its unit tests run.
+python3 -I scripts/test_check_crd_compat.py >/dev/null 2>&1 || fail "crv_05: scripts/test_check_crd_compat.py"
+echo "crv_05: the unit tests of scripts/check-crd-compat.py pass"
 
 echo "chart checks passed"

@@ -25,8 +25,12 @@ fn input(
         mode: Mode::Mock,
         pods,
         other_pods,
+        instances: 0,
+        other_instances: 0,
+        vm: false,
         ready_replicas,
         discovery_pods,
+        coverage: None,
         generation: 4,
         cached: None,
         now_ms: NOW_MS,
@@ -281,5 +285,210 @@ fn mwc_02_a_list_without_a_readable_condition_gives_none() {
         Condition::from_conditions(&json!([{"type": "ModeApplied", "status": "True",
             "reason": "R", "message": "m"}])),
         None
+    );
+}
+
+const INSTANCES_NOT_FOLLOWING: &str =
+    "Some instances pulled a mode that is not the effective mode.";
+const NO_INSTANCE_PULLS: &str = "No instance pulled the mode.";
+
+fn vm_input(
+    mode: Mode,
+    pods: u64,
+    other_pods: u64,
+    instances: u64,
+    other_instances: u64,
+    ready_replicas: u64,
+    discovery_pods: u64,
+) -> ModeAppliedInput<'static> {
+    ModeAppliedInput {
+        mode,
+        pods,
+        other_pods,
+        instances,
+        other_instances,
+        vm: true,
+        ready_replicas,
+        discovery_pods,
+        coverage: None,
+        generation: 4,
+        cached: None,
+        now_ms: NOW_MS,
+    }
+}
+
+#[test]
+fn vm_16_external_workload_mode_applied_rows_and_messages() {
+    // No instance pulls and no ready replicas -> False NoInstancePulls in every mode.
+    for mode in [Mode::None, Mode::Discovery, Mode::Mock] {
+        assert!(
+            is(
+                &vm_input(mode, 0, 0, 0, 0, 0, 0),
+                "False",
+                "NoInstancePulls",
+                NO_INSTANCE_PULLS
+            ),
+            "mode {mode:?}"
+        );
+    }
+    // otherInstances 1 -> False InstancesNotFollowing.
+    assert!(is(
+        &vm_input(Mode::Mock, 0, 0, 1, 1, 0, 0),
+        "False",
+        "InstancesNotFollowing",
+        INSTANCES_NOT_FOLLOWING
+    ));
+    // instances 1 and no pod -> True PodsFollowing.
+    assert!(is(
+        &vm_input(Mode::Mock, 0, 0, 1, 0, 0, 0),
+        "True",
+        "PodsFollowing",
+        FOLLOWING
+    ));
+    // Instances do not hide pods without a sidecar.
+    assert!(is(
+        &vm_input(Mode::Mock, 0, 0, 2, 0, 2, 0),
+        "False",
+        "PodsWithoutSidecar",
+        WITHOUT_SIDECAR
+    ));
+    // Pods following with no instance pulls -> False NoInstancePulls.
+    assert!(is(
+        &vm_input(Mode::Mock, 2, 0, 0, 0, 2, 0),
+        "False",
+        "NoInstancePulls",
+        NO_INSTANCE_PULLS
+    ));
+    // Row 2 (NoPulls) does not apply with spec.vm: discovery_pods from an instance still gives
+    // PodsWithoutSidecar when ready_replicas > pods.
+    assert!(is(
+        &vm_input(Mode::Mock, 0, 0, 1, 0, 2, 1),
+        "False",
+        "PodsWithoutSidecar",
+        WITHOUT_SIDECAR
+    ));
+    // Without spec.vm, instances and other_instances have no effect on MWC-02 rows.
+    for (instances, other_instances) in [(0, 0), (0, 2), (3, 1)] {
+        let out = ModeAppliedInput {
+            instances,
+            other_instances,
+            vm: false,
+            ..input(2, 0, 2, 0)
+        };
+        assert!(is(&out, "True", "PodsFollowing", FOLLOWING));
+    }
+}
+
+#[test]
+fn mwc_05_coverage_detects_uninjected_same_name_replacement_and_stale_pulls() {
+    use std::collections::BTreeMap;
+
+    let expected = vec![
+        ExpectedPod {
+            name: "app-0".into(),
+            uid: "uid-a1".into(),
+            injected: true,
+        },
+        ExpectedPod {
+            name: "app-1".into(),
+            uid: "uid-b2-new".into(),
+            injected: false,
+        },
+    ];
+    let pulls: BTreeMap<String, String> = [
+        ("app-0".into(), format!("mock {NOW_MS} uid-a1")),
+        ("app-1".into(), format!("mock {NOW_MS} uid-b1-old")),
+        ("vm:ext-1".into(), format!("mock {NOW_MS}")),
+    ]
+    .into_iter()
+    .collect();
+
+    let cov = evaluate_coverage(Mode::Mock, &expected, true, &pulls, 300_000, NOW_MS);
+    assert_eq!(
+        cov.state,
+        CoverageState::Partial,
+        "coverage state should be partial"
+    );
+    assert_eq!(cov.expected, 2, "expected should count both running pods");
+    assert_eq!(cov.injected, 1, "injected should count only app-0");
+    assert_eq!(
+        cov.active, 1,
+        "active should credit only matching UID app-0"
+    );
+    assert_eq!(cov.uninjected, 1, "uninjected should count fail-open app-1");
+    assert_eq!(cov.other_mode, 0, "other_mode should be zero");
+    assert_eq!(
+        cov.stale, 1,
+        "stale should count old UID pull and ignore vm: prefix"
+    );
+
+    let out = mode_applied(&ModeAppliedInput {
+        coverage: Some(cov),
+        ..input(2, 0, 2, 0)
+    });
+    assert_eq!(
+        (out.condition.status, out.condition.reason.as_str()),
+        (ConditionStatus::False, "PodsWithoutSidecar"),
+        "coverage with uninjected pod must override legacy count of 2 pulls"
+    );
+
+    // Legacy 2-token pull credits injected pod only, never uninjected pod.
+    let legacy: BTreeMap<String, String> = [
+        ("app-0".into(), format!("mock {NOW_MS}")),
+        ("app-1".into(), format!("mock {NOW_MS}")),
+    ]
+    .into_iter()
+    .collect();
+    let cov_legacy = evaluate_coverage(Mode::Mock, &expected, true, &legacy, 300_000, NOW_MS);
+    assert_eq!(cov_legacy.active, 1, "legacy pull credits injected app-0");
+    assert_eq!(
+        cov_legacy.uninjected, 1,
+        "uninjected app-1 stays uninjected"
+    );
+    assert_eq!(
+        cov_legacy.stale, 1,
+        "legacy pull on uninjected app-1 counts as stale"
+    );
+
+    // Unsynced pod cache returns unknown and leaves legacy counts in charge.
+    let cov_unknown = evaluate_coverage(Mode::Mock, &expected, false, &pulls, 300_000, NOW_MS);
+    assert_eq!(
+        cov_unknown.state,
+        CoverageState::Unknown,
+        "unsynced cache must be unknown"
+    );
+    let out_unknown = mode_applied(&ModeAppliedInput {
+        coverage: Some(cov_unknown),
+        ..input(2, 0, 2, 0)
+    });
+    assert_eq!(
+        (
+            out_unknown.condition.status,
+            out_unknown.condition.reason.as_str()
+        ),
+        (ConditionStatus::True, "PodsFollowing"),
+        "unknown coverage must fall back to legacy mode_applied counts"
+    );
+
+    // Invalid UID token is rejected as unreadable by parse_pull.
+    assert_eq!(
+        parse_pull(&format!("mock {NOW_MS} uid-a1")),
+        Some((Mode::Mock, NOW_MS, Some("uid-a1"))),
+        "valid 3-token pull should parse"
+    );
+    assert_eq!(
+        parse_pull(&format!("mock {NOW_MS}")),
+        Some((Mode::Mock, NOW_MS, None)),
+        "valid 2-token pull should parse"
+    );
+    assert_eq!(
+        parse_pull(&format!("mock {NOW_MS} {}", "x".repeat(129))),
+        None,
+        "UID longer than 128 bytes must be rejected"
+    );
+    assert_eq!(
+        parse_pull(&format!("mock {NOW_MS} bad uid")),
+        None,
+        "whitespace in UID must be rejected"
     );
 }

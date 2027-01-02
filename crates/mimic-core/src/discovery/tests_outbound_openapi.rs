@@ -291,7 +291,7 @@ fn shr_08_index_entries() {
 #[test]
 fn shr_08_endpoint_list_inbound_first_then_outbound() {
     let r = mixed();
-    let list = endpoint_list(&r);
+    let list = endpoint_list(&r, 32);
     let rows = list["endpoints"].as_array().expect("endpoints");
     let documents: Vec<&str> = rows
         .iter()
@@ -324,7 +324,7 @@ fn shr_08_endpoint_list_inbound_first_then_outbound() {
     assert!(api.get("hosts").is_none());
     assert_eq!(api["statuses"], json!({"200": 2}));
     // The inbound rows are those of the inbound-only report.
-    let plain = endpoint_list(&inbound_only());
+    let plain = endpoint_list(&inbound_only(), 32);
     assert_eq!(rows[..2], plain["endpoints"].as_array().expect("rows")[..]);
 }
 
@@ -442,7 +442,7 @@ fn arb_out() -> impl Strategy<Value = Out> {
 }
 
 fn render(r: &Report) -> Vec<String> {
-    let mut all = vec![index(r).to_string(), endpoint_list(r).to_string()];
+    let mut all = vec![index(r).to_string(), endpoint_list(r, 32).to_string()];
     for d in index(r)["documents"].as_array().expect("documents") {
         all.push(doc(r, d["id"].as_str().expect("id")).to_string());
     }

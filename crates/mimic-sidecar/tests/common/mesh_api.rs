@@ -129,13 +129,8 @@ pub async fn mesh_api_live(
     (api, tx)
 }
 
-async fn spawn_tls_api<F>(handler: F) -> MeshApi
-where
-    F: Fn(Option<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Reply> + Send>>
-        + Send
-        + Sync
-        + 'static,
-{
+/// The TLS side of a fake sidecar API at 127.0.0.1, and the PEM of its CA.
+pub fn acceptor() -> (TlsAcceptor, String) {
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -143,25 +138,33 @@ where
     ca_params
         .distinguished_name
         .push(DnType::CommonName, "controller ca".to_string());
-    let ca_key = KeyPair::generate().unwrap();
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
     let ca = Issuer::new(ca_params, ca_key);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
     let cert = params.signed_by(&key, &ca).unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from(cert.der().to_vec())],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-    )
-    .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let config = ServerConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+    (TlsAcceptor::from(Arc::new(config)), ca_pem)
+}
+
+async fn spawn_tls_api<F>(handler: F) -> MeshApi
+where
+    F: Fn(Option<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Reply> + Send>>
+        + Send
+        + Sync
+        + 'static,
+{
+    let (acceptor, ca_pem) = acceptor();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handler = Arc::new(handler);

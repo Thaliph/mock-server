@@ -53,6 +53,19 @@ const CASES: [Case; 5] = [
     },
 ];
 
+/// The endpoint list without `parameters`, `merges` and `merges_truncated`, which #986 added after the files were
+/// written (tested by PTH-05 and PTH-08): all the rest keeps its bytes.
+fn endpoints(report: &Report) -> Value {
+    let mut list = openapi::endpoint_list(report, 32);
+    for added in ["merges", "merges_truncated"] {
+        list.as_object_mut().unwrap().remove(added).unwrap();
+    }
+    for endpoint in list["endpoints"].as_array_mut().unwrap() {
+        endpoint.as_object_mut().unwrap().remove("parameters");
+    }
+    list
+}
+
 fn dir(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
@@ -99,7 +112,7 @@ fn outputs(report: &Report, counts: Value) -> BTreeMap<&'static str, String> {
     }
     out.insert("documents.json", json!(documents).to_string());
     out.insert("index.json", index.to_string());
-    out.insert("endpoints.json", openapi::endpoint_list(report).to_string());
+    out.insert("endpoints.json", endpoints(report).to_string());
     out.insert(
         "egress.json",
         EgressSet::project(report).to_json().expect("serialises"),

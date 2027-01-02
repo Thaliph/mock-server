@@ -1,4 +1,4 @@
-# Helpers shared by scripts/e2e.sh, scripts/e2e-load.sh, scripts/e2e-autoscaling.sh and scripts/e2e-gateway.sh, sourced from the repository root.
+# Helpers shared by scripts/e2e.sh, scripts/e2e-load.sh, scripts/e2e-autoscaling.sh, scripts/e2e-gateway.sh and scripts/e2e-vm.sh, sourced from the repository root.
 # The cluster and image helpers read CLUSTER, NODE_IMAGE, SKIP_BUILD, IMAGE and INIT_IMAGE and set BUILT; the caller defines log().
 # shellcheck shell=bash disable=SC2329,SC2034 # the helpers are called by the scripts that source this file
 
@@ -152,7 +152,15 @@ e2e_helm_install() {
   helm upgrade --install "$release" deploy/helm/mimic -n "$ns" \
     --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
     --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
-    "$@" --wait --timeout 4m
+    "$@" --wait --timeout 4m && wait_for 60 controller_settled "$ns"
+}
+
+# controller_settled <ns>: no controller pod is stopping. A stopping pod lives for its preStop sleep (HA-15) after
+# `--wait` and `rollout status` return: it can still answer the webhook, and a port-forward can take it.
+controller_settled() {
+  local pods
+  pods=$(kubectl -n "$1" get pods -l app.kubernetes.io/name=mimic-controller -o json) \
+    && [[ -z $(jq -r '.items[] | select(.metadata.deletionTimestamp) | .metadata.name' <<<"$pods") ]]
 }
 
 # e2e_ui_forward <ns> <release> <local_port> [pid_var]: port-forwards controller :8080 and waits for /v1/workloads.

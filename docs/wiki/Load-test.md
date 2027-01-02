@@ -2,8 +2,14 @@
 
 Step 4 of [Get started](Home#get-started). A `MimicLoadTest` replays the
 inbound endpoints that mimic discovered on one Deployment against that Deployment's pods, with no scenario to
-write. It runs **only while the Deployment is in [mock mode](Mock-mode)**, so the load does not reach the
-real destinations the application calls.
+write. Mock mode is required. Allowed passthrough, real datastores, mirrors, and requests in flight can
+still reach a live dependency.
+
+> **Warning**
+> `mimic-load` sends generated requests and mapped `credentials` over **cleartext HTTP/1.1** to target pod IPs.
+> In-flight requests during a mode exit, plus calls to real datastores, `spec.mock.passthrough` destinations,
+> and routed backends or mirrors, can reach real backends. Run load tests **only in isolated test environments**
+> with **disposable test credentials**. Do not use production secrets.
 
 ## Turn it on
 
@@ -13,8 +19,8 @@ at install time with `--set loadTest.enabled=true` ([Install](Install#enable-loa
 release:
 
 ```bash
-helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 0.2.0-alpha.3 -n mimic-system \
-  --reuse-values --set loadTest.enabled=true
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
+  --reset-then-reuse-values --set loadTest.enabled=true
 kubectl wait --for=condition=Established crd/mimicloadtests.mimic.platform.io --timeout=60s
 kubectl -n mimic-system rollout status deploy/mimic-controller
 ```
@@ -38,8 +44,11 @@ wait loop; the load test would also wait, in `WaitingForMock`). Skip this if `fr
 previous page:
 
 ```bash
-kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"mock"}}'
+kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"mock","mock":{"match":"lenient"}}}'
 ```
+
+`lenient` is necessary here: the load test sends new ids, and the default match policy `strict` answers `599` to an id
+that was never recorded ([Match policy](Mock-mode#match-policy)).
 
 To show that `users` is not called, count its access lines now and after the run (each request to `users`
 writes one line; `--tail=-1` because a selector prints 10 lines by default):
@@ -78,7 +87,9 @@ spec:
   deployment: front        # required
   duration: 5m             # required, 10s to MIMIC_LOAD_MAX_DURATION (30m)
   concurrency: 10          # requests in flight at most, default 10, up to 256
-  rate: 200                # optional requests/s, up to 2000; absent: closed model
+  model: open              # open (default) or closed
+  rate: 200                # optional requests/s, up to 2000; open default: min(max, concurrency * 10)
+  # maxConsecutiveRefusals: 10  # optional closed-model stop limit (>= 1)
   rampUp: 30s              # default 0s
   timeout: 10s             # per request
   endpoints:
@@ -88,6 +99,10 @@ spec:
     secretName: front-load
     fields:
       - {field: header/authorization, key: token}
+  isolation:               # optional, immutable isolated load profile
+    mode: strict           # default | strict (default: default)
+    allowedPassthrough: [] # at most 32 exact entries approved in strict mode
+    allowMirrors: false    # allow active mesh HTTPRoute mirrors in strict mode
   stop: false              # set to true to stop the run
 ```
 
@@ -105,9 +120,30 @@ get fresh values that keep their shape. Values that were redacted are sent as th
 (`Authorization: Bearer mimic-token`), unless `credentials.fields` supplies the real value from your Secret,
 which the author of the object must be allowed to `get` (see [Testing with credentials](#testing-with-credentials)).
 A placeholder that is not a value cannot be replayed: a sample with one in a path segment, a header name, a query key, a form key or a JSON object key is unusable, and an endpoint with no usable sample is skipped as `credentials`. Skipped endpoints are counted by reason in `status.skipped` (`grpc`, `upgrade`, `excluded`,
-`no_sample`, `credentials`, `opaque_body`, `limit`, `plan_size`). HTTP/1.1 cleartext only; gRPC is skipped.
+`no_sample`, `credentials`, `opaque_body`, `limit`, `plan_size`). Before the run starts, `status.coverage` reports the
+weighted traffic share covered by the plan (`totalExchanges`, `coveredExchanges`, `skippedExchanges`,
+`coveragePermille`, `coveragePercent`, and `skippedByReason`), so one high-volume skipped route outweighs rare ones.
+HTTP/1.1 cleartext only; gRPC is skipped.
+
+## Isolated runs
+
+Set `spec.isolation.mode: strict` to stop a load test from reaching live dependencies. Before the
+controller creates a Job or NetworkPolicy, it checks that:
+
+- `spec.mock.tcp` is `refuse`.
+- Every `spec.mock.passthrough` entry is in `spec.isolation.allowedPassthrough` (at most 32 exact
+  entries, trimmed and case-insensitive).
+- No active mesh `HTTPRoute` mirror affects the namespace unless `spec.isolation.allowMirrors` is
+  `true`.
+
+Any violation fails the run with `Failed`/`IsolationViolation`. While the run is `Running`, the
+controller checks the same rules on each pass and aborts with `Aborted`/`IsolationViolation` if a
+violation appears.
 
 ## Testing with credentials
+
+> **Note**
+> Mapped credential values travel in **cleartext HTTP/1.1**. Use disposable test values in isolated environments only.
 
 An authenticated endpoint rejects a request that carries a placeholder, unless you choose one of two ways.
 Without either, it answers `4xx`.
@@ -211,12 +247,48 @@ counts in `requests` and `rps`, not in `statuses` nor in the latency, which stay
 `requests` is the sum of `statuses`, `errors` and `mimicErrors`:
 
 ```bash
-kubectl -n demo get mimicloadtest front-1 -o json | jq '.status.results.total | {requests, statuses, mimicErrors}'
+kubectl -n demo get mimicloadtest front-1 -o json | jq '.status.results.total | {offered, requests, missed, useful2xx, usefulRps, refusals, errorCount, timedResponses, statuses, mimicErrors}'
 ```
+
+Each row also separates useful application traffic from refusals, errors, and missed sends:
+- `offered`: `requests + missed`.
+- `useful2xx`: count of `2xx` responses only.
+- `usefulRps`: `useful2xx * 1000 / elapsed_ms`, rounded.
+- `refusals`: sum of `mimicErrors` and `errors.refused`.
+- `errorCount`: sum of non-refused `errors` and `statuses["5xx"]`.
+- `timedResponses`: sum of `statuses`, the exact count behind `latencyMicros`.
+
+To fail a run automatically when refusals or errors exceed a share of sent requests, set the optional immutable
+`spec.thresholds` fields (integer percents `0` to `100`, exact integer comparison `count * 100 > requests * limit`):
+
+```yaml
+spec:
+  thresholds:
+    maxRefusalPercent: 1
+    maxErrorPercent: 1
+    maxApproximatePercent: 20
+    maxFallbackPercent: 5
+```
+
+`maxApproximatePercent` limits the combined `endpoint + fallback` match share and `maxFallbackPercent` limits the
+`fallback` share against the deployment's merged `:match_breakdown`. A completed run that exceeds a configured
+threshold ends `Failed` with reason `ThresholdExceeded` and a message that names the field and counts only.
 
 On the generator's `/metrics`, `mimic_load_requests_total{result}` has the same three reasons as values of
 `result`, and a refusal is not observed in `mimic_load_request_duration_seconds`. No log line is written per
-refusal. They are also in Valkey (the last 20 runs per deployment, shown in the UI and served by the read API), in the
+refusal.
+
+**Each run has its own identity.** The run id is the first 12 hex digits of the uid of the `MimicLoadTest`. The page, the
+read API (`run`), the metrics (label `run`) and the name of the Job (`mimic-load-<run id>`) all use it. Two runs with the
+same name, one after the other, thus stay apart in the dashboard.
+
+**A short run is not lost.** A run of 10 seconds can end before Prometheus reads the generator. The controller gives the
+final results of the last runs for 10 minutes as `mimic_load_run_requests`, `mimic_load_run_rps` and
+`mimic_load_run_latency_seconds`. The dashboard shows them in the panels "Final …". Keep the `MimicLoadTest` for some
+minutes: when you delete it, its series stop. A run that failed before it had results is
+not there. A run that ended up to 10 minutes before the selected time range can also be there.
+
+The results are also in Valkey (the last 20 runs per deployment, shown in the UI and served by the read API), in the
 generator's `/metrics`, and in the [Mock mode and load tests dashboard](Monitoring#dashboards). Latencies are bucket bounds, at most 4.4 %
 high, and measured by the client, so they include the network and the generator.
 
@@ -280,11 +352,14 @@ are those of one pod (`kubectl -n demo scale deploy/front --replicas=1`).
    [Autoscaling](Monitoring#autoscaling-on-the-admission-contract)). A value above 1 means demand over the contract was refused. Then scale back: the capacity is
    `replicas × contract`.
 
-**Why not the closed model.** In the closed model (no `rate`) a worker sends its next request as soon as it has an
+**Why not the closed model.** In the closed model (`spec.model: closed`), a worker sends its next request as soon as it has an
 answer, and an `overloaded` refusal comes at once. Over the contract the workers then spin: the pod receives
 refusals as fast as its sidecar writes them, within the run's concurrency, and the results fill with
-`mimicErrors`. The load stays on the deployment under test and its sidecar, but it says nothing about the
-contract. Use the open model, whose sends do not depend on the answers.
+`mimicErrors`. For that reason, `MimicLoadTest` defaults to `spec.model: open` and derives a capped open-model rate
+`min(MIMIC_LOAD_MAX_RATE, max(pods, concurrency * 10))` when `spec.rate` is omitted, tracking excess demand in `missed`.
+When you set `spec.model: closed` explicitly, `mimic-load` applies exponential backoff (`10 ms`, `20 ms`, ..., up to
+`1000 ms`, reset on any non-refused answer) after each sidecar refusal and stops a worker if consecutive refusals reach
+optional `spec.maxConsecutiveRefusals`. Use the open model for capacity tests so sends do not depend on answers.
 
 ## Limits
 

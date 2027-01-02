@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use super::layout::NOTE_H;
-use super::{Edge, Kind, Map, NODE_H, NODE_W, Node, ellipsize};
+use super::{Edge, Kind, Map, NODE_H, NODE_W, Node, ReportStatus, ellipsize};
 
 /// The longest label the SVG shows (spec §7.5); the JSON has the whole name.
 const LABEL_CHARS: usize = 48;
@@ -52,6 +52,7 @@ pub(super) fn json(map: &Map) -> String {
                 "id": n.id, "kind": n.kind.as_str(), "namespace": n.namespace,
                 "name": n.name, "label": n.label, "layer": n.layer,
                 "x": n.x, "y": n.y, "href": n.href,
+                "report_status": n.report_status.map(ReportStatus::as_str),
             })
         })
         .collect();
@@ -62,6 +63,9 @@ pub(super) fn json(map: &Map) -> String {
             json!({
                 "from": e.from, "to": e.to, "exchanges": e.exchanges, "errors": e.errors,
                 "error_permille": e.error_permille, "declared": e.declared,
+                "resolution": e.resolution.as_str(),
+                "authorities": e.authorities,
+                "origin_dsts": e.origin_dsts,
                 "href": (!e.href.is_empty()).then_some(&e.href),
             })
         })
@@ -70,6 +74,23 @@ pub(super) fn json(map: &Map) -> String {
         "nodes": nodes,
         "edges": edges,
         "dropped": {"nodes": map.dropped.nodes, "edges": map.dropped.edges},
+        "unreadable": map.unreadable,
+        "truncated": map.truncated,
+        "window": map.meta.window,
+        "data_source": map.meta.data_source,
+        "namespace": map.meta.namespace,
+        "freshness": {
+            "generated_at": map.meta.generated_at,
+            "latest_push_at": map.meta.latest_push_at,
+            "age_seconds": map.meta.age_seconds,
+            "mesh_synced": map.meta.mesh_synced,
+        },
+        "retention": {
+            "windowed_hours": map.meta.retention.windowed_hours,
+            "report_retention_seconds": map.meta.retention.report_retention_seconds,
+            "out_of_retention": map.meta.retention.out_of_retention,
+            "boundary_reason": map.meta.retention.boundary_reason,
+        },
         "width": map.width,
         "height": map.height,
     })
@@ -80,7 +101,7 @@ fn edge_label(e: &Edge) -> String {
     let mut label = format!("{} calls", e.exchanges);
     if e.errors > 0 {
         label.push_str(&format!(
-            ", {}.{}% 5xx",
+            ", {}.{}% err",
             e.error_permille / 10,
             e.error_permille % 10
         ));
@@ -138,10 +159,18 @@ fn edge_svg(out: &mut String, e: &Edge, from: &Node, to: &Node) {
 }
 
 fn node_svg(out: &mut String, n: &Node) {
-    let (fill, stroke, dash) = match n.kind {
-        Kind::Deployment => ("#eef4fb", "#0b5cad", ""),
-        Kind::Service => ("#f3f5f7", "#555555", ""),
-        Kind::External => ("#ffffff", "#888888", " stroke-dasharray=\"4 3\""),
+    let (fill, stroke, dash) = match (n.kind, n.report_status) {
+        (Kind::Deployment, Some(ReportStatus::Unreadable)) => {
+            ("#fff4e5", "#9a4e00", " stroke-dasharray=\"4 2\"")
+        }
+        (Kind::Deployment, _) => ("#eef4fb", "#0b5cad", ""),
+        (Kind::Service, _) => ("#f3f5f7", "#555555", ""),
+        (Kind::External, _) => ("#ffffff", "#888888", " stroke-dasharray=\"4 3\""),
+    };
+    let display = if n.report_status == Some(ReportStatus::Unreadable) {
+        format!("{} (unreadable)", n.label)
+    } else {
+        n.label.clone()
     };
     match &n.href {
         Some(href) => out.push_str(&format!("<a href=\"{}\">", escape(href))),
@@ -155,7 +184,7 @@ fn node_svg(out: &mut String, n: &Node) {
         "<text x=\"{}\" y=\"{}\" font-size=\"12\" fill=\"#1b1b1b\">{}</text>",
         n.x + 10,
         n.y + NODE_H / 2 + 4,
-        escape(&ellipsize(&n.label, LABEL_CHARS))
+        escape(&ellipsize(&display, LABEL_CHARS))
     ));
     out.push_str(if n.href.is_some() { "</a>" } else { "</g>" });
 }
@@ -179,12 +208,26 @@ pub(super) fn svg(map: &Map) -> String {
     for n in &map.nodes {
         node_svg(&mut out, n);
     }
+    let mut notes = Vec::new();
     if map.dropped.nodes + map.dropped.edges > 0 {
+        notes.push(format!(
+            "{} nodes and {} edges left out",
+            map.dropped.nodes, map.dropped.edges
+        ));
+    }
+    if map.unreadable > 0 {
+        let noun = if map.unreadable == 1 {
+            "report"
+        } else {
+            "reports"
+        };
+        notes.push(format!("{} unreadable {noun}", map.unreadable));
+    }
+    if !notes.is_empty() {
         out.push_str(&format!(
-            "<text x=\"20\" y=\"{}\" font-size=\"12\" fill=\"#a40000\">{} nodes and {} edges left out</text>",
+            "<text x=\"20\" y=\"{}\" font-size=\"12\" fill=\"#a40000\">{}</text>",
             h - NOTE_H / 2 + 4,
-            map.dropped.nodes,
-            map.dropped.edges
+            escape(&notes.join("; "))
         ));
     }
     out.push_str("</svg>");

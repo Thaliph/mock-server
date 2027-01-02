@@ -11,15 +11,16 @@ use futures::StreamExt;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::admissionregistration::v1::MutatingWebhookConfiguration;
 use k8s_openapi::api::core::v1::Secret;
-use kube::api::{Api, Patch, PatchParams, PostParams};
-use kube::runtime::WatchStreamExt;
-use kube::runtime::watcher::{self, Event};
+use kube::api::{Api, Patch, PatchParams};
+use kube::runtime::watcher::{Config, Event};
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::certs::{self, Decision, Stored};
+use crate::lenient::{self, Lenient};
+use crate::secrets::Secrets;
 use crate::tls::CertSlot;
 
 /// How often the Secret is looked at again once everything is in place.
@@ -64,12 +65,12 @@ pub async fn manage(
     slot: Arc<CertSlot>,
     metrics: CertMetrics,
 ) {
-    let secrets = Api::<Secret>::namespaced(client.clone(), &config.namespace);
-    let configurations = Api::<MutatingWebhookConfiguration>::all(client);
+    let secrets = Secrets::new(client.clone(), &config.namespace);
+    let configurations = Api::<Lenient<MutatingWebhookConfiguration>>::all(client.clone());
     // Any change of the configuration, made by anyone, triggers a pass at once (INJ-20).
     let changed = Arc::new(Notify::new());
     tokio::spawn(watch_configuration(
-        configurations.clone(),
+        client,
         config.configuration.clone(),
         changed.clone(),
     ));
@@ -89,13 +90,13 @@ pub async fn manage(
 }
 
 /// Wakes `changed` each time the configuration `name` is seen, created or modified.
-async fn watch_configuration(
-    configurations: Api<MutatingWebhookConfiguration>,
-    name: String,
-    changed: Arc<Notify>,
-) {
-    let config = watcher::Config::default().fields(&format!("metadata.name={name}"));
-    let mut events = std::pin::pin!(watcher::watcher(configurations, config).default_backoff());
+async fn watch_configuration(client: kube::Client, name: String, changed: Arc<Notify>) {
+    let config = Config::default().fields(&format!("metadata.name={name}"));
+    let mut events = std::pin::pin!(lenient::watch::<MutatingWebhookConfiguration>(
+        client,
+        &(),
+        config
+    ));
     while let Some(event) = events.next().await {
         match event {
             Ok(Event::Apply(_) | Event::InitApply(_)) => changed.notify_one(),
@@ -106,16 +107,15 @@ async fn watch_configuration(
 }
 
 async fn reconcile(
-    secrets: &Api<Secret>,
-    configurations: &Api<MutatingWebhookConfiguration>,
+    secrets: &Secrets,
+    configurations: &Api<Lenient<MutatingWebhookConfiguration>>,
     config: &CertConfig,
     slot: &CertSlot,
     metrics: &CertMetrics,
 ) -> Result<(), String> {
     let mut secret = secrets
-        .get_opt(&config.secret)
-        .await
-        .map_err(|e| format!("read secret: {e}"))?
+        .read(&config.secret)
+        .await?
         .ok_or_else(|| format!("secret {} does not exist", config.secret))?;
     let mut stored = from_secret(&secret);
     let now = SystemTime::now();
@@ -124,10 +124,12 @@ async fn reconcile(
         stored = certs::issue(&stored, decision, &config.dns_name(), now)?;
         secret.data = Some(to_data(&stored));
         // The resourceVersion read above makes a concurrent writer win: we then start over.
-        secrets
-            .replace(&config.secret, &PostParams::default(), &secret)
-            .await
-            .map_err(|e| format!("write secret: {e}"))?;
+        if !secrets.replace(&config.secret, &secret).await? {
+            return Err(format!(
+                "another client changed the secret {}",
+                config.secret
+            ));
+        }
         tracing::info!(?decision, "webhook certificate issued");
     }
     // The CA goes out first: loading the certificate makes the controller ready, and the API
@@ -146,14 +148,16 @@ async fn reconcile(
 
 /// Sets the `caBundle` of every webhook of the configuration to `ca`, when it differs.
 async fn publish_ca(
-    configurations: &Api<MutatingWebhookConfiguration>,
+    configurations: &Api<Lenient<MutatingWebhookConfiguration>>,
     name: &str,
     ca: &[u8],
 ) -> Result<(), String> {
     let current = configurations
         .get(name)
         .await
-        .map_err(|e| format!("read webhook configuration: {e}"))?;
+        .map_err(|e| format!("read webhook configuration: {e}"))?
+        .read()
+        .ok_or("the webhook configuration is not readable")?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(ca);
     let operations: Vec<_> = current
         .webhooks
@@ -215,4 +219,58 @@ fn to_data(stored: &Stored) -> BTreeMap<String, ByteString> {
     .into_iter()
     .map(|(key, value)| (key.to_string(), ByteString(value.clone())))
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::tests::{Cluster, WEBHOOK};
+
+    #[tokio::test]
+    async fn inj_11_the_certificate_of_another_replica_wins() {
+        let config = CertConfig {
+            namespace: "mimic-system".into(),
+            service: "mimic-controller".into(),
+            secret: WEBHOOK.into(),
+            configuration: "mimic-injector".into(),
+        };
+        let now = SystemTime::now();
+        let dns_name = config.dns_name();
+        let other = certs::issue(&Stored::default(), Decision::NewCa, &dns_name, now).unwrap();
+        let cluster = Cluster::new();
+        // Between the read and the write of this replica.
+        let written = Secret {
+            data: Some(to_data(&other)),
+            ..Secret::default()
+        };
+        cluster.before("PUT mimic-webhook-tls", move |server| {
+            server.put(WEBHOOK, written);
+        });
+        let client = cluster.client();
+        let secrets = Secrets::new(client.clone(), &config.namespace);
+        let configurations = Api::all(client);
+        let slot = CertSlot::new();
+        let metrics = CertMetrics::register(&mut Registry::default());
+        let pass = || reconcile(&secrets, &configurations, &config, &slot, &metrics);
+
+        // The pass ends at the conflict: it publishes no CA and serves no certificate of its own.
+        let error = pass().await.unwrap_err();
+        assert_eq!(error, "another client changed the secret mimic-webhook-tls");
+        assert_eq!(cluster.lock().conflicts, 1);
+        assert_eq!(
+            cluster.seen(),
+            ["GET mimic-webhook-tls", "PUT mimic-webhook-tls"]
+        );
+        assert_eq!(slot.ca_pem(), None);
+        // The next pass takes the certificate of the other replica, and publishes its CA.
+        pass().await.unwrap_err();
+        assert_eq!(
+            cluster.seen(),
+            [
+                "GET mimic-webhook-tls",
+                "GET mutatingwebhookconfigurations/mimic-injector"
+            ]
+        );
+        assert_eq!(from_secret(&cluster.lock().secrets[WEBHOOK]), other);
+    }
 }

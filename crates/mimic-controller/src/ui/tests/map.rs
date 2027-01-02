@@ -114,9 +114,10 @@ async fn exp_23_the_map_route_answers_the_graph() {
     assert_eq!(answer.headers["content-type"], "application/json");
     assert_eq!(answer.headers["x-content-type-options"], "nosniff");
     let body = json_of(&answer);
-    let (front, users) = (format!("dep:{ns}/front"), format!("dep:{ns}/users"));
+    let (front, users) = (format!("dep:{ns}/front"), format!("svc:{ns}/users"));
     assert!(node(&body, &front).is_some(), "no node for front");
     assert!(node(&body, &users).is_some());
+    assert!(node(&body, &format!("dep:{ns}/users")).is_some());
     assert_eq!(
         node(&body, &front).unwrap()["href"],
         format!("/ui/workloads/{ns}/front")
@@ -132,9 +133,10 @@ async fn exp_23_the_map_route_answers_the_graph() {
     assert_eq!(edge["errors"], HEAVY);
     assert_eq!(edge["error_permille"], 250);
     assert_eq!(edge["declared"], true);
+    assert_eq!(edge["resolution"], "confirmed");
     assert_eq!(
         edge["href"],
-        format!("/ui/endpoints?deployment={ns}%2Ffront")
+        format!("/ui/endpoints?deployment={ns}%2Ffront&authority=users.{ns}.svc%3A8080")
     );
     assert!(body["dropped"].is_object() && body["width"].is_number());
 
@@ -457,6 +459,10 @@ async fn exp_23_map_route_passes_max_deployments_and_counts_unread_in_dropped_no
         body["dropped"],
         serde_json::json!({ "nodes": 2, "edges": 0 })
     );
+    assert_eq!(
+        body["truncated"], true,
+        "map marks truncation when deployments are dropped"
+    );
 
     let svg_resp = fetch(&app, "/v1/map?format=svg").await;
     assert_eq!(svg_resp.status, 200);
@@ -514,6 +520,24 @@ async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
     assert!(node(&body, &format!("dep:{ns}/inbound")).is_some());
     assert!(node(&body, &format!("dep:{ns}/corrupt")).is_some());
     assert_eq!(body["edges"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        body["unreadable"], 1,
+        "unreadable count reflects corrupt report"
+    );
+    assert_eq!(
+        body["truncated"], false,
+        "untruncated map reports truncated=false"
+    );
+    assert_eq!(
+        node(&body, &format!("dep:{ns}/inbound")).unwrap()["report_status"],
+        "empty",
+        "inbound-only deployment reports empty status"
+    );
+    assert_eq!(
+        node(&body, &format!("dep:{ns}/corrupt")).unwrap()["report_status"],
+        "unreadable",
+        "corrupt deployment reports unreadable status"
+    );
 
     let mut metrics = Metrics::new("controller", "test");
     let down_ui = Ui {
@@ -564,5 +588,292 @@ async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
             ("corrupt".to_string(), "Unreadable".to_string()),
             ("inbound".to_string(), "NotFound".to_string()),
         ]
+    );
+}
+
+#[tokio::test]
+async fn exp_23_grpc_trailer_error_on_http_200_counts_as_map_error() {
+    let store = store(&valkey_url());
+    let ns = first("exp23grpc");
+    let authority = format!("orders.{ns}.svc:50051");
+    let mut push = push_of("front-1", 1, &[("/a", 200)]);
+    let mut report = Report::from_json(&push.json).expect("reads");
+    let trailers = [("grpc-status", "13")];
+    report.record_at(
+        ScopeKey::Authority(authority.clone()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 50051,
+            method: "POST",
+            path: "/orders.Service/Create",
+            status: 200,
+            head_ms: 5,
+            host: Some(&authority),
+            grpc: true,
+            grpc_schema: None,
+            observation: Observation {
+                resp_trailers: &trailers,
+                ..Observation::default()
+            },
+        },
+    );
+    let ep = report
+        .endpoints()
+        .into_iter()
+        .find(|e| e.direction == Direction::Outbound && e.grpc)
+        .expect("grpc endpoint");
+    assert_eq!(
+        ep.stats.grpc_statuses.get(&13).copied(),
+        Some(1),
+        "gRPC trailer status 13 must be recorded on the outbound endpoint stats"
+    );
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / DAY);
+    report.stamp(today);
+    push.json = report.to_json().expect("serialises");
+    store.push(&ns, "front", push).await.expect("push applied");
+    let hub = hub_with(vec![mesh::svc(&ns, "orders", "10.96.0.9")], vec![]);
+    let (app, _) = app_with(&store, Some(hub));
+    let body = json_of(&fetch(&app, "/v1/map").await);
+    let edge = body["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["from"] == format!("dep:{ns}/front").as_str()
+                && e["to"] == format!("svc:{ns}/orders").as_str()
+        })
+        .expect("grpc edge");
+    assert_eq!(edge["exchanges"], 1, "gRPC edge must record 1 exchange");
+    assert_eq!(
+        edge["errors"], 1,
+        "gRPC trailer error on HTTP 200 must count as 1 map error"
+    );
+    assert_eq!(
+        edge["error_permille"], 1000,
+        "gRPC edge with 1 error of 1 exchange must have 1000 error_permille"
+    );
+}
+
+#[tokio::test]
+async fn exp_27_map_query_validation_rejects_bad_params() {
+    let (app, _) = app_with(&store("redis://127.0.0.1:1"), None);
+    for path in [
+        "/v1/map?window=10m",
+        "/v1/map?window=",
+        "/v1/map?namespace=INVALID",
+        "/v1/map?namespace=",
+        "/v1/map?namespace=a&namespace=b",
+        "/v1/map?window=5m&window=1h",
+        "/v1/map?format=svg&unknown=1",
+    ] {
+        assert_eq!(fetch(&app, path).await.status, 400, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn exp_27_map_namespace_filter_and_window_exclude_old_calls() {
+    let store = store(&valkey_url());
+    let ns_a = first("exp27a");
+    let ns_b = first("exp27b");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let twenty_min_ago = now_ms.saturating_sub(20 * 60 * 1000);
+    let one_min_ago = now_ms.saturating_sub(60 * 1000);
+
+    // Build 10 old outbound calls in ns_a (20m ago) and 2 recent calls (1m ago).
+    let make_push = |pod: &str, seq: u64, auth: &str, count: usize| {
+        let mut push = push_of(pod, seq, &[("/in", 200)]);
+        let mut report = Report::from_json(&push.json).expect("reads");
+        for _ in 0..count {
+            report.record_at(
+                ScopeKey::Authority(auth.to_string()),
+                &Via {
+                    tls: false,
+                    sni: None,
+                    dst: None,
+                },
+                &LIMITS,
+                &Redactor::default(),
+                &Exchange {
+                    direction: Direction::Outbound,
+                    port: 8080,
+                    method: "GET",
+                    path: "/items",
+                    status: 200,
+                    head_ms: 4,
+                    host: None,
+                    grpc: false,
+                    grpc_schema: None,
+                    observation: Observation::default(),
+                },
+            );
+        }
+        report.stamp(now_ms / 1000 / DAY);
+        push.json = report.to_json().expect("serialises");
+        push
+    };
+
+    let old_auth = format!("oldsvc.{ns_a}.svc:8080");
+    let new_auth = format!("newsvc.{ns_a}.svc:8080");
+    store
+        .push_at(
+            &ns_a,
+            "front",
+            make_push("front-1", 1, &old_auth, 10),
+            twenty_min_ago,
+        )
+        .await
+        .expect("old push applied");
+    store
+        .push_at(
+            &ns_a,
+            "front",
+            make_push("front-1", 2, &new_auth, 2),
+            one_min_ago,
+        )
+        .await
+        .expect("new push applied");
+    seed_calls(&store, &ns_b, "other", &[("ext-b.example.com:443", 200, 5)]).await;
+
+    let (app, _) = app_with(&store, None);
+
+    // Cumulative mode returns all 12 calls with valkey_reports data source.
+    let cum = json_of(&fetch(&app, &format!("/v1/map?namespace={ns_a}")).await);
+    assert_eq!(cum["window"], "cumulative");
+    assert_eq!(cum["data_source"], "valkey_reports");
+    assert_eq!(cum["namespace"], ns_a.as_str());
+    assert!(cum["freshness"]["generated_at"].is_string());
+    assert!(cum["freshness"]["latest_push_at"].is_string());
+    assert!(cum["freshness"]["age_seconds"].is_number());
+    assert_eq!(cum["freshness"]["mesh_synced"], false);
+    assert!(
+        cum["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["id"] != format!("dep:{ns_b}/other").as_str()),
+        "namespace filter must exclude deployments from other namespaces"
+    );
+    assert!(
+        cum["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["to"] == format!("svc:{ns_a}/oldsvc").as_str() && e["exchanges"] == 10),
+        "cumulative view must include the 10 old calls"
+    );
+
+    // 5m window excludes the 10 old calls (20m ago) and keeps only the 2 recent calls.
+    let win5 = json_of(&fetch(&app, &format!("/v1/map?namespace={ns_a}&window=5m")).await);
+    assert_eq!(win5["window"], "5m");
+    assert_eq!(win5["data_source"], "valkey_windowed_buckets");
+    assert_eq!(win5["namespace"], ns_a.as_str());
+    assert!(
+        win5["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["to"] != format!("svc:{ns_a}/oldsvc").as_str()),
+        "5m window must exclude calls recorded 20 minutes ago"
+    );
+    assert!(
+        win5["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["to"] == format!("svc:{ns_a}/newsvc").as_str() && e["exchanges"] == 2),
+        "5m window must include the 2 recent calls"
+    );
+
+    // 1h window includes both old and recent calls.
+    let win1h = json_of(&fetch(&app, &format!("/v1/map?namespace={ns_a}&window=1h")).await);
+    assert_eq!(win1h["window"], "1h");
+    assert_eq!(win1h["data_source"], "valkey_windowed_buckets");
+    assert!(
+        win1h["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["to"] == format!("svc:{ns_a}/oldsvc").as_str() && e["exchanges"] == 10),
+        "1h window must include the 10 calls from 20 minutes ago"
+    );
+}
+
+#[tokio::test]
+async fn exp_28_ui_saved_filters_retention_keyboard_and_non_color_cues() {
+    let s = store(&valkey_url());
+    let (app, _) = app_with(&s, None);
+    let body = json_of(&fetch(&app, "/v1/map?window=5m").await);
+    assert_eq!(body["retention"]["windowed_hours"], 24);
+    assert!(body["retention"]["report_retention_seconds"].is_number());
+    assert!(body["retention"]["out_of_retention"].is_boolean());
+    assert!(
+        body["retention"]["boundary_reason"].is_null()
+            || body["retention"]["boundary_reason"].is_string()
+    );
+
+    let js = mimic_js();
+    let css =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/mimic.css")).unwrap();
+    let html = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/pages/page.html"))
+        .unwrap();
+
+    for needle in [
+        "mimic.ui.filters.v1",
+        "mimic.ui.reducedMotion",
+        "map-retention",
+        "reset-filters",
+        "copy-filter-link",
+        "toggle-reduced-motion",
+        "aria-pressed",
+        "role",
+        "aria-live",
+        "keydown",
+        "kbd-help",
+        "tabindex",
+        "statusBadge",
+        "[ERR]",
+        "[WARN]",
+        "[MOCK]",
+        "[OK]",
+        "[RUN]",
+        "not declared",
+    ] {
+        assert!(js.contains(needle), "mimic.js lacks {needle}");
+    }
+    for needle in [
+        ".skip-link",
+        ":focus-visible",
+        ".controls-bar",
+        ".kbd-help",
+        ".badge",
+        ".badge-err",
+        ".badge-warn",
+        ".badge-ok",
+        ".badge-mock",
+        ".badge-info",
+        "prefers-reduced-motion: reduce",
+        "body.reduced-motion",
+    ] {
+        assert!(css.contains(needle), "mimic.css lacks {needle}");
+    }
+    assert!(html.contains("skip-link"), "page.html lacks skip-link");
+    assert!(
+        html.contains("href=\"#app\""),
+        "page.html skip link must target #app"
+    );
+    assert!(
+        html.contains("id=\"app\" tabindex=\"-1\""),
+        "page.html main must have tabindex=\"-1\""
     );
 }

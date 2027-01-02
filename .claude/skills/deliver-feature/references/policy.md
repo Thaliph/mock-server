@@ -61,7 +61,7 @@ its own branch or worktree, and the main session integrates them.
 ## Report contract (agent → main session)
 
 Every final report gives:
-- agent name, provider (`claude-code` or `antigravity`), actual model or tier, selection reason,
+- agent name, provider (`claude-code`, `antigravity` or `codex`), actual model or tier, selection reason,
   whether escalation occurred, and whether a quota limit was hit;
 - the branch and commit SHA (or PR URL);
 - the criteria covered and files changed;
@@ -74,6 +74,11 @@ Every final report gives:
   spec, a missing helper or script, a sandbox limit, a stale Graphify index);
 - `To improve confidence`: one specific change to docs, skills, scripts, hooks or tooling that
   would raise confidence on a similar task. `retrospective` and `agent-maintainer` read it.
+
+For enrolled IMP-016 pilot tasks, the [single run report](../../agent-execution-contract/SKILL.md#report-schema)
+maps these requirements into YAML. Do not repeat the same policy fields in prose.
+The [mechanical short path](../../../../.agents/workflow.md#short-path-for-mechanical-changes) uses one compact prose
+report with the same information. Until adoption, non-pilot reports keep the existing format.
 
 "All tests pass" is allowed only when the full command ran.
 
@@ -89,8 +94,8 @@ release workflow. The architect names the risk in the issue.
 
 End each commit message with a `Co-Authored-By` trailer that names the actual model you run on, for
 example:
-- `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`
-- `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
+- `Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>`
+- `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`
 - `Co-Authored-By: Gemini 4 Neon <noreply@google.com>`
 - `Co-Authored-By: Gemini 4 Hydrogen <noreply@google.com>`
 

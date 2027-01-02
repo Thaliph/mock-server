@@ -7,7 +7,7 @@ use axum::http::HeaderMap;
 use axum::http::header::IF_NONE_MATCH;
 use axum::response::IntoResponse;
 
-use super::mesh::{Answered, answer_outcome, finish_response, format_ok};
+use super::mesh::{Answered, answer_outcome, finish_response, parse_format};
 use super::*;
 use crate::mesh::Hub;
 use crate::tls::Hold;
@@ -46,9 +46,7 @@ impl SidecarApi {
         caller: &mut Caller,
     ) -> Result<Answered, Refusal> {
         self.admit(peer)?;
-        if !format_ok(query) {
-            return Err(invalid("format"));
-        }
+        let format = parse_format(query).ok_or_else(|| invalid("format"))?;
         let identity = self.authenticate(headers, peer, caller).await?;
         if !valid_name(gateway) {
             return Err(invalid("gateway"));
@@ -72,7 +70,7 @@ impl SidecarApi {
             }
         };
         let answer = hub
-            .answer_gateway(&identity.namespace, pod, gateway, &held, &start)
+            .answer_gateway_format(&identity.namespace, pod, gateway, format, &held, &start)
             .await;
         answer_outcome(answer, headers, hub, caller)
     }

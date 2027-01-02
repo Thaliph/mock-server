@@ -419,9 +419,10 @@ async fn rty_52_exhausting_a_service_leaves_another_whole_and_ports_share_one_bu
     let fa81 = fixture_mesh("127.0.0.2:81".parse().unwrap(), &state, None).await;
     let fb = fixture_mesh("127.0.0.3:80".parse().unwrap(), &state, None).await;
     let mut c80 = H1Client::connect(fa80.addr).await;
-    let mut c81 = H1Client::connect(fa81.addr).await;
     assert_eq!(send(&mut c80, fa80.addr, false, "GET", 1, b"").await, 503);
     assert_eq!(seen(&a), 3, "2 retries on port 80 used the budget");
+    // Connected only now: a client silent for 50 ms is relayed as bytes (spec §7.9).
+    let mut c81 = H1Client::connect(fa81.addr).await;
     assert_eq!(send(&mut c81, fa81.addr, false, "GET", 2, b"").await, 503);
     assert_eq!(seen(&a), 4, "port 81 shares it: none left");
     let scrape = fa80.metrics.encode();

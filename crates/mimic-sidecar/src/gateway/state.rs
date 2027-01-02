@@ -2,6 +2,7 @@
 //! selection table, generation regression protection, view age/staleness, and pull metrics.
 //! Never written to disk.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Unit;
 
+use super::certs::CertStore;
 use super::config::GatewayConfig;
 use crate::exchange::Refusals;
 use crate::listener::{Direction, DirectionLabel, TunnelMetrics};
@@ -39,6 +41,7 @@ struct Contact {
 
 struct Inner {
     controller: bool,
+    https_ports: BTreeSet<u16>,
     stale_after: Duration,
     env: MeshEnv,
     proxy: ProxyMetrics,
@@ -47,6 +50,9 @@ struct Inner {
     errors_fam: Family<DirectionLabel, Counter>,
     active_gauge: Gauge,
     accept_errors: Counter,
+    connections: Family<ResultLabel, Counter>,
+    tls_handshakes: Family<ResultLabel, Counter>,
+    certs: CertStore,
     installed: RwLock<Option<Arc<Installed>>>,
     held: Mutex<Option<Held>>,
     contact: Mutex<Contact>,
@@ -73,6 +79,7 @@ impl GatewayState {
             TunnelMetrics::gateway_handles(&active_fam, &errors_fam);
         GatewayState(Arc::new(Inner {
             controller: config.controller.is_some(),
+            https_ports: config.https_ports.clone(),
             stale_after: config.stale_after,
             env,
             proxy: ProxyMetrics::new(DEFAULT_MAX_AUTHORITIES),
@@ -81,6 +88,9 @@ impl GatewayState {
             errors_fam,
             active_gauge,
             accept_errors,
+            connections: Family::default(),
+            tls_handshakes: Family::default(),
+            certs: CertStore::new(config),
             installed: RwLock::new(None),
             held: Mutex::new(None),
             contact: Mutex::new(Contact {
@@ -129,6 +139,41 @@ impl GatewayState {
             &self.0.active_fam,
             &[Direction::Gateway],
         );
+        self.0.certs.register(metrics);
+        for result in ["accepted", "refused"] {
+            let _ = self.0.connections.get_or_create(&ResultLabel { result });
+        }
+        metrics.registry_mut().register(
+            "gateway_connections",
+            "TCP connections of gateway listeners, by result",
+            self.0.connections.clone(),
+        );
+        for result in ["ok", "no_certificate", "failed"] {
+            let _ = self.0.tls_handshakes.get_or_create(&ResultLabel { result });
+        }
+        metrics.registry_mut().register(
+            "gateway_tls_handshakes",
+            "TLS handshakes of gateway HTTPS listeners, by result",
+            self.0.tls_handshakes.clone(),
+        );
+    }
+
+    pub(crate) fn connection(&self, result: &'static str) {
+        self.0
+            .connections
+            .get_or_create(&ResultLabel { result })
+            .inc();
+    }
+
+    pub(crate) fn tls_handshake(&self, result: &'static str) {
+        self.0
+            .tls_handshakes
+            .get_or_create(&ResultLabel { result })
+            .inc();
+    }
+
+    pub fn certs(&self) -> &CertStore {
+        &self.0.certs
     }
 
     pub(crate) fn proxy(&self) -> &ProxyMetrics {
@@ -188,7 +233,18 @@ impl GatewayState {
         if self.regresses(&view) {
             return false;
         }
-        let table = Arc::new(GatewayTable::new(&view));
+        let table = Arc::new(GatewayTable::with_https_ports(&view, &self.0.https_ports));
+        if !self.0.https_ports.is_empty() {
+            let cert_names: BTreeSet<String> = view
+                .listeners
+                .values()
+                .flatten()
+                .filter_map(|l| l.certificates.as_ref())
+                .flatten()
+                .cloned()
+                .collect();
+            self.0.certs.set_names(cert_names);
+        }
         let route_names = view
             .listeners
             .values()

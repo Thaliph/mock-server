@@ -16,10 +16,14 @@
 - [Mesh](Mesh)
 - [Gateway](Gateway)
 - [Multi-environment](Multi-environment)
+- [Docker Compose](Docker-Compose)
+- [Virtual machines](VM)
 
 **Run**
+- [Production checks](Production-checks)
 - [Configuration](Configuration)
 - [Operations](Operations)
+- [Build provenance](Build-provenance)
 - [Access logs](Access-logs)
 - [Monitoring](Monitoring)
 - [Security](Security)

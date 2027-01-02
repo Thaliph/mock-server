@@ -120,6 +120,8 @@ async fn mck_12_a_unary_grpc_call_gets_the_default_message_and_status_zero() {
             factor: None,
             tcp: None,
             matching: Some(Ok(mimic_core::mock::MatchPolicy::Lenient)),
+            match_headers: None,
+            discovery_until: None,
         })
         .await;
     let mut sender = h2c(rig.addr).await;

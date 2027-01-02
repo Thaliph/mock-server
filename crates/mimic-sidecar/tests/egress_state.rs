@@ -85,24 +85,22 @@ async fn fake_api(script: Vec<Reply>, fallback: Reply) -> FakeApi {
     params
         .distinguished_name
         .push(DnType::CommonName, "controller ca".to_string());
-    let ca_key = KeyPair::generate().unwrap();
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let ca_pem = params.self_signed(&ca_key).unwrap().pem();
     let ca = Issuer::new(params, ca_key);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
     let cert = params.signed_by(&key, &ca).unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from(cert.der().to_vec())],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-    )
-    .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -127,6 +125,11 @@ async fn fake_api(script: Vec<Reply>, fallback: Reply) -> FakeApi {
                 let service = service_fn(move |req: Request<Incoming>| {
                     let (script, seen, fallback) = (script.clone(), seen.clone(), fallback.clone());
                     async move {
+                        // The list of the missing calls (spec §7.2) is not a pull.
+                        if req.uri().path().ends_with("/missing") {
+                            let none = Full::new(Bytes::new()).map_err(|e| match e {}).boxed();
+                            return Ok(Response::builder().status(404).body(none).unwrap());
+                        }
                         let inm = req
                             .headers()
                             .get(hyper::header::IF_NONE_MATCH)

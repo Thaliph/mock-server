@@ -1,4 +1,4 @@
-//! GW-58 (stream idle timeout, in-flight cap, H2 64 KiB heads cap), GW-60 (drain delay) and
+//! GW-58 (stream idle timeout, in-flight cap, H2 heads cap), GW-60 (drain delay) and
 //! GW-76/GW-77 (routing share of a connection, #765): gateway request-level bounds and graceful
 //! drain (spec §7.10).
 
@@ -81,6 +81,7 @@ fn gw_view(
 struct Rig {
     addr: SocketAddr,
     gw: Arc<Gateway>,
+    metrics: Arc<Metrics>,
     _dir: tempfile::TempDir,
     _api_tx: tokio::sync::watch::Sender<(String, String)>,
 }
@@ -102,6 +103,7 @@ impl Rig {
             controller: Some(GatewayController {
                 url: format!("https://{}", api.addr),
                 ca: api.ca_pem.clone(),
+                server_name: None,
                 token_file: auth_file,
                 gateway_name: "bounds-gw".into(),
             }),
@@ -121,7 +123,8 @@ impl Rig {
         gw.spawn(listeners);
         let mut metrics = Metrics::new("gateway", "test");
         gw.state().register(&mut metrics);
-        let router = admin::router(Arc::new(metrics), gw.readiness());
+        let metrics = Arc::new(metrics);
+        let router = admin::router(metrics.clone(), gw.readiness());
         tokio::spawn(follower.run(std::future::pending()));
         tokio::spawn(gw.state().clone().run_age(std::future::pending()));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -139,6 +142,7 @@ impl Rig {
         Rig {
             addr,
             gw,
+            metrics,
             _dir: dir,
             _api_tx: api_tx,
         }
@@ -275,6 +279,7 @@ async fn gw_58_stream_idle_timeout_covers_wait_for_head_slow_post_and_stalled_do
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -424,7 +429,7 @@ async fn gw_58_stream_idle_timeout_covers_wait_for_head_slow_post_and_stalled_do
 }
 
 #[tokio::test]
-async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_431() {
+async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_heads_cap_returns_431() {
     let _logs = capture_logs();
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -491,6 +496,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -566,7 +572,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
     }
     drop(clients);
 
-    // Part B: On ONE H2 connection, 3 streams with 20 KiB heads in progress (60 KiB); 4th gets 431!
+    // Part B: On ONE H2 connection, 2 streams with 20 KiB heads in progress; the 3rd gets 431!
     let tcp = TcpStream::connect(rig.addr).await.unwrap();
     let (mut h2_client, conn) = h2::client::handshake(tcp).await.unwrap();
     tokio::spawn(async move {
@@ -574,7 +580,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
     });
     let val_20k = "h".repeat(20 * 1024);
     let mut held = Vec::new();
-    for i in 0..3 {
+    for i in 0..2 {
         let req = Request::builder()
             .method("GET")
             .uri(format!("http://app.example/h/{i}"))
@@ -584,14 +590,33 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
         let (fut, _) = h2_client.send_request(req, true).unwrap();
         held.push(fut);
     }
-    // Wait until the 3 streams are active at backend.
+    // Wait until the 2 streams are active at backend.
     let deadline = Instant::now() + Duration::from_secs(2);
-    while active.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+    while active.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(active.load(Ordering::SeqCst), 3);
+    assert_eq!(active.load(Ordering::SeqCst), 2);
 
-    // 4th stream pushes total heads-in-progress over 64 KiB -> immediate 431!
+    // The 3rd stream passes the memory of the heads in progress -> immediate 431!
+    let req3 = Request::builder()
+        .method("GET")
+        .uri("http://app.example/h/2")
+        .header("x-big", val_20k.as_str())
+        .body(())
+        .unwrap();
+    let (fut3, _) = h2_client.send_request(req3, true).unwrap();
+    let resp3 = tokio::time::timeout(Duration::from_secs(2), fut3)
+        .await
+        .expect("431 timeout")
+        .expect("431 resp");
+    assert_eq!(resp3.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+
+    // Release the 2 held streams; once they complete, drain response bodies so streams finish cleanly,
+    // then send a new 20 KiB stream and release it too!
+    release.add_permits(2);
+    for fut in held {
+        assert_eq!(fut.await.unwrap().status(), 200);
+    }
     let req4 = Request::builder()
         .method("GET")
         .uri("http://app.example/h/3")
@@ -599,27 +624,8 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
         .body(())
         .unwrap();
     let (fut4, _) = h2_client.send_request(req4, true).unwrap();
-    let resp4 = tokio::time::timeout(Duration::from_secs(2), fut4)
-        .await
-        .expect("431 timeout")
-        .expect("431 resp");
-    assert_eq!(resp4.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
-
-    // Release the 3 held streams; once they complete, drain response bodies so streams finish cleanly,
-    // then send a new 20 KiB stream and release it too!
-    release.add_permits(3);
-    for fut in held {
-        assert_eq!(fut.await.unwrap().status(), 200);
-    }
-    let req5 = Request::builder()
-        .method("GET")
-        .uri("http://app.example/h/4")
-        .header("x-big", val_20k.as_str())
-        .body(())
-        .unwrap();
-    let (fut5, _) = h2_client.send_request(req5, true).unwrap();
     release.add_permits(1);
-    assert_eq!(fut5.await.unwrap().status(), 200);
+    assert_eq!(fut4.await.unwrap().status(), 200);
 
     rig.shutdown().await;
 }
@@ -768,6 +774,7 @@ async fn share_rig(pod_addr: SocketAddr, stream_idle: Duration, max_connections:
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -1102,5 +1109,235 @@ async fn gw_77_sixteen_slow_connections_hold_only_their_share_of_the_cap() {
         opener.abort();
     }
     drop(kept);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn gw_152_the_heads_in_progress_of_one_connection_have_a_memory_limit() {
+    let _logs = capture_logs();
+    let held = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (held_in, release_in) = (held.clone(), release.clone());
+    let pod_addr = backend(move |_| {
+        let (held, release) = (held_in.clone(), release_in.clone());
+        async move {
+            held.fetch_add(1, Ordering::SeqCst);
+            release.acquire().await.unwrap().forget();
+            Response::new(Full::new(Bytes::from_static(b"ok")))
+        }
+    })
+    .await;
+    let rig = share_rig(pod_addr, Duration::from_secs(30), 64).await;
+    let with_fields = |n: usize, value: usize| {
+        let mut req = Request::get("http://app.example/hold");
+        for i in 0..n {
+            req = req.header(format!("x{i}"), "a".repeat(value));
+        }
+        req.body(()).unwrap()
+    };
+
+    let mut client = h2_client(rig.addr).await;
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        answers.push(open(&mut client, with_fields(128, 0), true).await.0);
+    }
+    assert!(reaches(&held, 3, TIMEOUT).await, "3 heads of 128 fields");
+    let (refused, _) = open(&mut client, with_fields(128, 0), true).await;
+    let refused = tokio::time::timeout(Duration::from_secs(2), refused)
+        .await
+        .expect("the head over the limit is held")
+        .expect("an answer");
+    assert_eq!(
+        refused.status(),
+        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+    );
+    assert_eq!(refused.headers()["x-mimic-error"], "invalid-request");
+    assert_eq!(held.load(Ordering::SeqCst), 3);
+    // The refusal counts as the other refusals do (GW-156).
+    let scrape = rig.metrics.encode();
+    let counted: Vec<&str> = scrape
+        .lines()
+        .filter(|l| l.starts_with("mimic_mesh_requests_total{"))
+        .collect();
+    assert_eq!(counted.len(), 1);
+    assert!(counted[0].contains("reason=\"invalid-request\"") && counted[0].ends_with(" 1"));
+
+    // Another connection has its own share, and the share comes back with the answers.
+    let mut other = h2_client(rig.addr).await;
+    answers.push(open(&mut other, with_fields(128, 0), true).await.0);
+    assert!(reaches(&held, 4, TIMEOUT).await, "another connection");
+    release.add_permits(4);
+    for answer in answers {
+        let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
+        assert_eq!(res.expect("an answer").status(), StatusCode::OK);
+    }
+    // Eight heads of 48 short field lines fit together, and eight of 40 lines and 2 KiB.
+    let mut held_before = 4;
+    for (lines, value) in [(48, 0), (40, 47)] {
+        let mut answers = Vec::new();
+        for _ in 0..8 {
+            answers.push(open(&mut client, with_fields(lines, value), true).await.0);
+        }
+        assert!(reaches(&held, held_before + 8, TIMEOUT).await, "8 heads");
+        held_before += 8;
+        release.add_permits(8);
+        for answer in answers {
+            let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
+            assert_eq!(res.expect("an answer").status(), StatusCode::OK);
+        }
+    }
+    rig.shutdown().await;
+}
+
+fn trailers(lines: usize, value: usize) -> hyper::HeaderMap {
+    (0..lines)
+        .map(|i| {
+            let name = hyper::header::HeaderName::try_from(format!("x{i}")).unwrap();
+            (name, "a".repeat(value).try_into().unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn gw_155_request_trailers_over_the_limit_reset_the_stream() {
+    let _logs = capture_logs();
+    let pod_addr = backend(|req: Request<hyper::body::Incoming>| async move {
+        let sent = req.into_body().collect().await.ok();
+        let lines = sent.and_then(|b| b.trailers().map(|t| t.len()));
+        Response::new(Full::new(Bytes::from(format!("{lines:?}"))))
+    })
+    .await;
+    let rig = share_rig(pod_addr, Duration::from_secs(30), 64).await;
+    let mut client = h2_client(rig.addr).await;
+    for (lines, value, fits) in [(8, 90, true), (9, 0, false), (1, 1024, false)] {
+        let req = Request::post("http://app.example/t").body(()).unwrap();
+        let (answer, mut body) = open(&mut client, req, false).await;
+        body.send_trailers(trailers(lines, value)).unwrap();
+        let answer = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
+        if fits {
+            let mut answer = answer.expect("an answer").into_body();
+            let seen = answer.data().await.expect("a body").expect("a body");
+            assert_eq!(seen, format!("Some({lines})"));
+        } else {
+            let error = answer.expect_err("the trailers pass the limit");
+            assert_eq!(error.reason(), Some(h2::Reason::PROTOCOL_ERROR));
+        }
+    }
+    // The connection stays open.
+    assert_eq!(h2_get(&mut client, "/t").await, StatusCode::OK);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn gw_155_response_trailers_over_the_limit_are_never_cut() {
+    let _logs = capture_logs();
+    let pod_addr = trailers_backend().await;
+    let rig = share_rig(pod_addr, Duration::from_secs(30), 64).await;
+    let mut client = h2_client(rig.addr).await;
+    for (lines, fits) in [(128, true), (129, false)] {
+        let req = Request::get(format!("http://app.example/{lines}"))
+            .body(())
+            .unwrap();
+        let (answer, _) = open(&mut client, req, true).await;
+        let answer = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
+        let seen = async {
+            let mut body = answer?.into_body();
+            while let Some(part) = body.data().await {
+                let _ = body.flow_control().release_capacity(part?.len());
+            }
+            body.trailers().await
+        };
+        let seen = tokio::time::timeout(TIMEOUT, seen).await.expect("ends");
+        if fits {
+            assert_eq!(
+                seen.expect("a whole response").expect("trailers").len(),
+                lines
+            );
+        } else {
+            assert!(seen.is_err(), "a cut response looks whole");
+        }
+    }
+    rig.shutdown().await;
+}
+
+/// An HTTP/2 pod that answers `GET /<n>` with `n` trailers.
+async fn trailers_backend() -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let lines = req.uri().path()[1..].parse().unwrap();
+                    let frames = [
+                        Frame::data(Bytes::from_static(b"ok")),
+                        Frame::trailers(trailers(lines, 0)),
+                    ];
+                    let frames = frames.map(Ok::<_, std::io::Error>);
+                    Ok::<_, std::io::Error>(Response::new(StreamBody::new(futures::stream::iter(
+                        frames,
+                    ))))
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tcp), service)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+/// A head that is over the size limit fails alone: the other requests on the same connection, of
+/// the client and to the pod, get their answers.
+#[tokio::test]
+async fn gw_151_a_head_over_the_size_does_not_end_the_other_requests() {
+    let _logs = capture_logs();
+    let held = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (held_in, release_in) = (held.clone(), release.clone());
+    let pod = backend(move |req| {
+        let (held, release) = (held_in.clone(), release_in.clone());
+        async move {
+            let mut res = Response::new(Full::new(Bytes::from_static(b"ok")));
+            if let Some(n) = req.uri().path().strip_prefix("/big/") {
+                let value = "a".repeat(n.parse().unwrap());
+                res.headers_mut().insert("x-big", value.try_into().unwrap());
+            } else {
+                held.fetch_add(1, Ordering::SeqCst);
+                release.acquire().await.unwrap().forget();
+            }
+            res
+        }
+    })
+    .await;
+    let rig = share_rig(pod, Duration::from_secs(30), 64).await;
+    let hold = || Request::get("http://app.example/hold").body(()).unwrap();
+
+    // Of a pod: both clients share the connection of the gateway to it.
+    for n in [20_000, 40_000] {
+        let mut other = h2_client(rig.addr).await;
+        let (waits, _) = open(&mut other, hold(), true).await;
+        assert!(reaches(&held, 1, TIMEOUT).await);
+        let mut client = h2_client(rig.addr).await;
+        let big = h2_get(&mut client, &format!("/big/{n}")).await;
+        assert_eq!(big, StatusCode::BAD_GATEWAY, "a response field of {n}");
+        release.add_permits(1);
+        let waited = waits.await.expect("the other answer").status();
+        assert_eq!(waited, StatusCode::OK, "beside a response field of {n}");
+        held.store(0, Ordering::SeqCst);
+    }
+
+    // Of a client: both requests are on its connection.
+    let mut client = h2_client(rig.addr).await;
+    let (waits, _) = open(&mut client, hold(), true).await;
+    assert!(reaches(&held, 1, TIMEOUT).await);
+    let mut big = hold();
+    let value = "a".repeat(60_000).try_into().unwrap();
+    big.headers_mut().insert("x-big", value);
+    let (refused, _) = open(&mut client, big, true).await;
+    let refused = refused.await.expect("431").status();
+    assert_eq!(refused, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    release.add_permits(1);
+    assert_eq!(waits.await.expect("an answer").status(), StatusCode::OK);
     rig.shutdown().await;
 }

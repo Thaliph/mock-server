@@ -15,7 +15,7 @@ Agent models, Antigravity tiers, Orchestrator, Swarm, and escalation rules live 
 
 Why (2026-11-28, maintainer review): the full chain on every step stalled delivery on the usage
 limits. Keep Opus/`pro` for design, review and security; use Sonnet/`flash` for the mechanical
-work. At most two agents run at the same time.
+work. At most three agents that write code run at the same time.
 
 Every feature must serve the goal in `docs/PRODUCT.md`: see the APIs of a workload, see its
 external services, mock them, safely in production. Check this before step 1.
@@ -27,16 +27,32 @@ one-line fix asked by a review): a spawn costs more than the fix.
 
 ## 1. Issue
 
-If the feature has no issue yet: `gh issue create --title "F<n>: <name>" --label feature
---milestone v1 --body …` with the goal from §12, the user plan points, the criterion prefix
-(e.g. `INJ`) and the out-of-scope list. Create branch `f<n>/<slug>` from `main` and push it.
+For a new pilot candidate, first open a refinement draft using the form/CLI body below, then obtain enrollment
+for its real issue URL. No pilot implementation can start before enrollment and step 2 readiness.
+For an existing issue, first check [IMP-016 enrollment](../../../.agents/workflow.md#applicability-and-pilot-enrollment).
+Until adoption, non-pilot work keeps the existing procedure: if the feature has no issue, create it with
+`gh issue create --title "F<n>: <name>" --label feature --milestone v1 --body-file <prepared-file>`.
+Include the goal from §12, user plan points, criterion prefix and exclusions. Create `f<n>/<slug>` from updated
+`main` in an isolated worktree and push the branch. Existing or environment-assigned branches retain their names.
+
+For an enrolled pilot feature, use the [form](../../../.github/ISSUE_TEMPLATE/agent-task.yml) or its
+[CLI body and instructions](../../../.agents/workflow.md#create-or-update-an-issue-from-the-cli).
+Create/update the issue in refinement with pending design fields; readiness is not required yet.
+Keep the `feature` label and `v1` milestone. Use `agent/<issue-number>-<short-slug>` when free to choose;
+retain existing/environment-assigned branch names. Create the isolated branch from updated `main` and push it
+before the architect's work in step 2. At this stage the branch is for design, not implementation.
+The [short path](../../../.agents/workflow.md#short-path-for-mechanical-changes) needs no new issue or YAML report.
 
 ## 2. Design gate
 
 Brief `architect`: issue, branch. When it returns, read its issue comment.
 - Product questions → ask the user, record answers on the issue, re-brief
   only if the answers change the criteria.
-- Otherwise check the criteria are testable and the steps are PR-sized, then go on.
+- Otherwise check the criteria are testable and the steps are PR-sized.
+- For a pilot task, this same design pass completes the execution contract with the Doc and risk-triggered security
+  decisions. The PO checks the DoR and marks `ready` only at the end of this step. Do not run a second design pass
+  just because the issue uses a new form. Pending decisions keep the task in refinement and block implementation.
+- For non-pilot work, continue under the existing design gate without the new form or report obligations.
 
 ## 3. Steps
 

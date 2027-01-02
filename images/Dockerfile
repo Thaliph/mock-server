@@ -3,22 +3,23 @@
 # file is never built. Each stage name is the key that scripts read:
 #   scripts/pinned-image.sh <stage>   prints the pinned reference (scripts/e2e.sh uses it)
 #   scripts/check-pins.sh             checks that values.yaml and ci.yml carry the same references
-# Changing a digest here is the only way to change these images.
+# Changing a digest here is the only way to change these images. The CI job `chart-images` scans the images that the chart
+# installs (redis-exporter, prometheus, grafana, k8s-sidecar), with the exceptions of images/trivyignore.yaml (#1022).
 
-# Valkey exporter (#378): the chart's valkey.metrics image (deploy/helm/mimic/values.yaml), v1.95.0 published 2026-10-21.
-FROM docker.io/oliver006/redis_exporter:v1.99.0@sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad AS redis-exporter
+# Valkey exporter (#378): the chart's valkey.metrics image (deploy/helm/mimic/values.yaml), v1.100.0 published 2026-12-13.
+FROM docker.io/oliver006/redis_exporter:v1.100.0@sha256:726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9 AS redis-exporter
 
-# Bundled Prometheus (#379, spec §10.7): the chart's monitoring.prometheus.image, v3.15.1 published 2026-10-21
+# Bundled Prometheus (#379, spec §10.7): the chart's monitoring.prometheus.image, v3.17.0 published 2026-12-11
 # (GitHub release), outside the 14-day cooldown.
-FROM quay.io/prometheus/prometheus:v3.16.0@sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd AS prometheus
+FROM quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438 AS prometheus
 
-# Bundled Grafana (#379, spec §10.7): the chart's monitoring.grafana.image, v13.3.2 published 2026-11-24 (GitHub
-# release), outside the 14-day cooldown.
-FROM docker.io/grafana/grafana:13.3.2-distroless@sha256:d9425e704fa9dff189966b827fbc9b63befc5b443999c7b82193f1b1a73c74f7 AS grafana
+# Bundled Grafana (#379, spec §10.7): the chart's monitoring.grafana.image, v13.3.3 built 2026-12-07 (image
+# config), outside the 14-day cooldown.
+FROM docker.io/grafana/grafana:13.3.3-distroless@sha256:e4466e781be0f09ba040cf51b5d0c40e7eda18ba3680f3f296e76ff3fd8ca41d AS grafana
 
-# Dashboard sidecar of the bundled Grafana (#379): the chart's monitoring.grafana.sidecarImage, 2.14.3 published
-# 2026-11-02 (GitHub release), outside the 14-day cooldown.
-FROM quay.io/kiwigrid/k8s-sidecar:2.14.3@sha256:52d311dcedd587421a236c4d6c621f05614c40a51386e955e0699dca97ec0880 AS k8s-sidecar
+# Dashboard sidecar of the bundled Grafana (#379): the chart's monitoring.grafana.sidecarImage, 2.20.1 (published
+# 2026-12-28; fixes the 14 prior k8s-sidecar 2.14.3 CVEs; supersedes #1064).
+FROM quay.io/kiwigrid/k8s-sidecar:2.20.1@sha256:3260acaa04490c2dcab11f08040cf4267ee7212a4320d8e86f608ee51078ca42 AS k8s-sidecar
 
 # Valkey: the stage `valkey` is in images/valkey/Dockerfile (#570), which CI builds, scans and publishes.
 
@@ -32,11 +33,11 @@ FROM docker.io/library/python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e
 FROM curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93 AS e2e-curl
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS e2e-python
 FROM node:22-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da AS e2e-node
-FROM eclipse-temurin:21-jdk@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdfdc68fa1a1516c05976a AS e2e-jdk
+FROM eclipse-temurin:21-jdk@sha256:a23dfdaf46f0fed2a5332565fe504fc02cfe0149ca68f6a58722ab96020cf68d AS e2e-jdk
 
 # e2e: headless Chromium of the UI check (UI-12, scripts/e2e/ui_browser.py). The digest is the multi-arch index
 # of the pinned tag. Dependabot proposes later releases after its cooldown.
-FROM docker.io/chromedp/headless-shell:160.0.8157.0@sha256:1459842ec97ea88a20645fffae40769c0c8dc70f51cf43e7df812fbaef9909cc AS e2e-chromium
+FROM docker.io/chromedp/headless-shell:160.0.8171.0@sha256:e2d2e25553d187f044dae3828e0b85c6049599b8bbb432b7516540454514865c AS e2e-chromium
 
 # Benchmarks (#436, scripts/bench.sh): fortio v1.76.0, the load generator and the echo server of the baseline, published
 # 2026-10-11 (GitHub release), outside the 14-day cooldown.

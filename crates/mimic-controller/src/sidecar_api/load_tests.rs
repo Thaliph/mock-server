@@ -54,12 +54,14 @@ impl Reviewer for Fake {
                     authenticated: false,
                     username: String::new(),
                     pod: None,
+                    pod_uid: None,
                 });
             }
             Ok(Review {
                 authenticated: true,
                 username: format!("system:serviceaccount:{}:default", parts[0]),
                 pod: Some(parts[1].to_string()),
+                pod_uid: None,
             })
         })
     }
@@ -92,6 +94,7 @@ fn run_info(ns: &str, uid: &str) -> RunInfo {
         timeout_ms: 10_000,
         start_timeout_ms: 300_000,
         pod_concurrency: 128,
+        max_consecutive_refusals: None,
         stop: false,
     }
 }
@@ -138,10 +141,10 @@ async fn setup(rate: u32) -> Setup {
         (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let api = Arc::new(SidecarApi {
         seed: Arc::new(SeedSlot::new()),
-        reviewer: Arc::new(Fake {
+        listener: Listener::Pod(Arc::new(Fake {
             audience: AUDIENCE,
             calls: sidecar_calls.clone(),
-        }),
+        })),
         metrics: api_metrics.clone(),
         limiter: ReviewLimiter::default(),
         rate: RateLimiter::new(rate),
@@ -165,6 +168,7 @@ async fn setup(rate: u32) -> Setup {
         }),
         mesh: None,
         gateway_enabled: false,
+        certificates: None,
     });
     Setup {
         router: router(api.clone()),
@@ -948,4 +952,17 @@ async fn ldt_08_a_post_may_carry_the_indexed_job_hostname_of_the_token_pod() {
             .status,
         200
     );
+}
+
+#[tokio::test]
+async fn ldt_24_plan_forwards_max_consecutive_refusals_when_set() {
+    let s = setup(10_000).await;
+    s.admit(PLAN).await;
+    let mut info = run_info(&s.ns, &s.uid);
+    info.rate = None;
+    info.max_consecutive_refusals = Some(5);
+    s.runs.apply(info);
+    let body = get(&s, "plan", &s.load_token(0)).await.json();
+    assert_eq!(body["params"]["rate"], Value::Null);
+    assert_eq!(body["params"]["maxConsecutiveRefusals"], 5);
 }

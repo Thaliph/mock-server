@@ -1,0 +1,64 @@
+# CVEs that the CI job `chart-images` accepts in the images of other projects that the chart installs (#1022): Prometheus,
+# Grafana, the dashboard sidecar and the Redis exporter. The exceptions for the images of mimic are in .trivyignore.yaml.
+# Each entry gives the package (`purls`), the reason, and the end date (`expired_at`), after which the scan fails again.
+#
+# "Only the monitoring" means: an attacker who opens port 9090 or 3000 of the monitoring can stop these pods, inside the memory
+# limits of the chart. No sidecar, controller, mock or recorded data depends on them. The NetworkPolicies of the chart limit
+# who opens these ports (spec §10.7).
+vulnerabilities:
+  # Prometheus v3.17.0 and Grafana 13.3.3: the Go standard library and golang.org/x/net.
+  - id: CVE-2026-97044
+    purls:
+      - pkg:golang/stdlib
+      - pkg:golang/golang.org/x/net
+    expired_at: 2027-01-31
+    statement: "A long hostname costs CPU when the program converts it. The hostnames come from the chart, from the API server and from a redirect of a scraped pod, not from a client. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  - id: CVE-2026-97048
+    purls:
+      - pkg:golang/stdlib
+    expired_at: 2027-01-31
+    statement: "A crafted Content-Type header costs memory. Only the monitoring can stop. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  - id: CVE-2026-97049
+    purls:
+      - pkg:golang/stdlib
+    expired_at: 2027-01-31
+    statement: "A crafted multipart header costs memory. Only the monitoring can stop. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  - id: CVE-2026-97050
+    purls:
+      - pkg:golang/stdlib
+    expired_at: 2027-01-31
+    statement: "A crafted JSON text costs CPU and memory. Only the monitoring can stop. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  - id: CVE-2026-97053
+    purls:
+      - pkg:golang/stdlib
+    expired_at: 2027-01-31
+    statement: "It needs an https:// proxy for the outgoing requests. The chart sets none. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  # Grafana 13.3.3.
+  - id: CVE-2026-137181
+    purls:
+      - pkg:golang/github.com/openfga/openfga
+    expired_at: 2027-01-31
+    statement: "A wrong answer of the OpenFGA authorization engine. The grafana.ini of the chart does not enable it, and Grafana has one admin user and no anonymous access. Fixed in Grafana 13.3.4."
+  - id: CVE-2026-21728
+    purls:
+      - pkg:golang/github.com/grafana/tempo
+    expired_at: 2027-01-31
+    statement: "A flaw of the Tempo server. Grafana has only the plugin that queries Tempo, and the chart disables it (disable_plugins)."
+  - id: CVE-2026-28377
+    purls:
+      - pkg:golang/github.com/grafana/tempo
+    expired_at: 2027-01-31
+    statement: "A flaw of the Tempo server. Grafana has only the plugin that queries Tempo, and the chart disables it (disable_plugins)."
+  # k8s-sidecar 2.20.1 (Alpine 3.25.1, sqlite-libs 3.54.1-r1). The 14 prior 2.14.3 CVEs are fixed.
+  # The container runs one Python program that reads ConfigMaps from the API server and opens no SQLite database.
+  # Remove once a k8s-sidecar release rebuilds with sqlite-libs 3.54.1-r2.
+  - id: CVE-2026-154739
+    purls:
+      - pkg:apk/alpine/sqlite-libs
+    expired_at: 2027-01-20
+    statement: "The program opens no SQLite database. Waiting for a k8s-sidecar release rebuilt on sqlite-libs 3.54.1-r2."
+  - id: CVE-2026-154740
+    purls:
+      - pkg:apk/alpine/sqlite-libs
+    expired_at: 2027-01-20
+    statement: "The program opens no SQLite database. Waiting for a k8s-sidecar release rebuilt on sqlite-libs 3.54.1-r2."

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use mimic_core::mesh::identity::TrustDomain;
 use mimic_core::mesh::view::Limits;
 use mimic_runtime::config::{ConfigError, Env};
 
@@ -14,6 +15,10 @@ pub const MIN_VIEW_INTERVAL: Duration = Duration::from_secs(1);
 pub struct MeshConfig {
     /// `MIMIC_MESH`: `off` serves no view and starts no watch.
     pub enabled: bool,
+    /// `MIMIC_MESH_TLS`: the cluster mesh TLS mode (§7.13).
+    pub tls_mode: mimic_core::mesh::tls::TlsMode,
+    /// `MIMIC_MESH_TRUST_DOMAIN`: the trust domain of the identities (spec §7.13).
+    pub trust_domain: TrustDomain,
     /// `MIMIC_CLUSTER_NAME`.
     pub cluster: String,
     /// `MIMIC_MESH_WATCH_TIMEOUT`.
@@ -42,6 +47,8 @@ impl Default for MeshConfig {
     fn default() -> MeshConfig {
         MeshConfig {
             enabled: true,
+            tls_mode: mimic_core::mesh::tls::TlsMode::Off,
+            trust_domain: TrustDomain::default(),
             cluster: "local".to_string(),
             watch_timeout: Duration::from_secs(30),
             debounce: Duration::from_millis(100),
@@ -71,6 +78,17 @@ impl MeshConfig {
                 ));
             }
         };
+        let tls_mode = tls_mode(env)?;
+        let trust_domain = match env.optional("MIMIC_MESH_TRUST_DOMAIN") {
+            None => defaults.trust_domain,
+            Some(name) => TrustDomain::new(name).ok_or_else(|| {
+                ConfigError::invalid(
+                    "MIMIC_MESH_TRUST_DOMAIN",
+                    name,
+                    "expected 1 to 253 characters of a-z, 0-9, ., - and _",
+                )
+            })?,
+        };
         let cluster = match env.optional("MIMIC_CLUSTER_NAME") {
             None => defaults.cluster,
             Some(name) if cluster_name(name) => name.to_string(),
@@ -91,6 +109,8 @@ impl MeshConfig {
         )?;
         Ok(MeshConfig {
             enabled,
+            tls_mode,
+            trust_domain,
             cluster,
             watch_timeout: millis(
                 env,
@@ -168,6 +188,17 @@ impl MeshConfig {
             )?,
         })
     }
+}
+
+/// Checks `MIMIC_MESH_TLS` (spec §7.13 "Values that are not delivered").
+fn tls_mode(env: &Env) -> Result<mimic_core::mesh::tls::TlsMode, ConfigError> {
+    let value = env.optional("MIMIC_MESH_TLS").unwrap_or("off");
+    let reason = match value {
+        "off" => return Ok(mimic_core::mesh::tls::TlsMode::Off),
+        "permissive" | "strict" => "not delivered yet, expected off",
+        _ => "expected off",
+    };
+    Err(ConfigError::invalid("MIMIC_MESH_TLS", value, reason))
 }
 
 /// A DNS-1123 label: also the form of `MIMIC_ENVIRONMENT` (#709).

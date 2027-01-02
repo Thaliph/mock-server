@@ -3,11 +3,31 @@
 Audience: ops and developers reading the traffic of a pod.
 
 Each sidecar writes one JSON line per HTTP exchange and one per opaque or TLS connection, when it ends,
-on its stdout (`target` `access`, level `INFO`). Read them with `kubectl logs`:
+on its stdout (`target` `access`, level `INFO`). **Access logs are on by default** with `MIMIC_LOG=info`.
+You need no extra flag to confirm that traffic goes through the sidecar proxy.
 
-```bash
-kubectl -n demo logs deploy/front -c mimic-sidecar | jq -c 'select(.target == "access")'
-```
+Read the access logs on each platform:
+
+- **Kubernetes:**
+
+  ```bash
+  kubectl -n demo logs -f deploy/front -c mimic-sidecar | jq -c 'select(.target == "access")'
+  ```
+
+- **Virtual machine:**
+
+  ```bash
+  journalctl -u mimic-sidecar -f -o cat | jq -c 'select(.target == "access")'
+  ```
+
+- **Docker Compose:**
+
+  ```bash
+  docker compose logs -f --no-log-prefix front-mimic | jq -c 'select(.target == "access")'
+  ```
+
+To keep only access logs and warnings, set `MIMIC_LOG=warn,access=info`. To turn access logs off, set
+`MIMIC_LOG=info,access=off`.
 
 A pod with several replicas has one stream per pod: use `kubectl logs <pod>` for each, or `-l app=front`
 (one stream per matching pod, each line still JSON). Lines are dropped, not blocked, when stdout cannot keep
@@ -172,7 +192,7 @@ $LOGS | jq -c 'select(.message == "connection") | {direction, dst, sni, intercep
 - Requests that the codec or the HTTP/2 stack refused before a stream existed: no line (see the accepted limits in
   the spec, §4.1).
 - HTTPS passed through without interception: only a `connection` line (SNI, bytes, duration).
-- Refusals (`reason` `no-route`, `invalid-request` or `unsupported`) write at most 10 lines per second for each pair
+- Refusals (`reason` `no-route`, `invalid-request`, `unsupported` or `misdirected`) and the redirects of a gateway write at most 10 lines per second for each pair
   of `direction` and `reason`: the next refusal of the pair after a full second writes one WARN
   `refusal log limit reached` with the count `suppressed` of the lines not written, and the metrics count every refusal.
 

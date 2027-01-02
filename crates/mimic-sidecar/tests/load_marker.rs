@@ -57,7 +57,7 @@ fn root(name: &str) -> Root {
     params
         .distinguished_name
         .push(DnType::CommonName, name.to_string());
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     Root {
         der: cert.der().to_vec(),
@@ -385,6 +385,8 @@ impl Rig {
                 factor: None,
                 tcp: None,
                 matching: None,
+                match_headers: None,
+                discovery_until: None,
             })
             .await;
     }
@@ -1559,4 +1561,198 @@ async fn ldt_11_a_load_refusal_comes_after_the_whole_earlier_response() {
     assert!(tail.starts_with("HTTP/1.1 599 "), "missing 599 refusal");
     assert!(tail.contains("x-mimic-load: refused; reason=mode\r\n"));
     assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn ldt_22_isolated_mock_run_sends_zero_requests_to_canary_db_and_mirror_including_mode_switch()
+ {
+    use mimic_core::discovery::redact::Redactor;
+    use mimic_core::mock::TcpPolicy;
+    use mimic_sidecar::egress::Snapshot;
+    use mimic_sidecar::listener::Direction;
+    use mimic_sidecar::mock::Mock;
+
+    let _logs = capture_logs();
+    let root = root("isolated root");
+
+    // Canary raw TCP database listener: must see 0 accepted connections.
+    let db_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let db_addr = db_listener.local_addr().unwrap();
+    let db_hits = Arc::new(AtomicUsize::new(0));
+    let db_hits_srv = db_hits.clone();
+    let db_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = db_listener.accept().await {
+            db_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s.shutdown().await;
+        }
+    });
+
+    // Canary HTTP mirror/backend listener: must see 0 accepted connections.
+    let mirror_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror_addr = mirror_listener.local_addr().unwrap();
+    let mirror_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_hits_srv = mirror_hits.clone();
+    let mirror_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = mirror_listener.accept().await {
+            mirror_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    // Isolated sidecar in mock mode with TcpPolicy::Refuse and empty passthrough.
+    let mut metrics = Metrics::new("sidecar", "test");
+    let mode = ModeState::start(
+        &ModeConfig {
+            mode: Mode::Mock,
+            tcp: TcpPolicy::Refuse,
+            ..ModeConfig::default()
+        },
+        &mut metrics,
+    )
+    .await;
+    let snapshot = Snapshot::new(mode.clone());
+    let mock = Mock::new(snapshot, 100, Redactor::default());
+    mock.register(&mut metrics);
+    let marker = Marker::new(
+        LoadConfig {
+            namespace: NAMESPACE.into(),
+            deployment: DEPLOYMENT.into(),
+            pod: POD.into(),
+            root_der: Some(root.der.clone()),
+        },
+        mode.clone(),
+        &mut metrics,
+    );
+    let tunnel = TunnelMetrics::register(&mut metrics);
+    let proxy = ProxyMetrics::register(&mut metrics, 50);
+
+    // Outbound listener pointing at canary DB (raw TCP) and canary mirror (HTTP).
+    let out_db_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let out_db_addr = out_db_listener.local_addr().unwrap();
+    let db_shared = Arc::new(
+        Shared::new(
+            vec![out_db_addr],
+            tunnel.clone(),
+            Arc::new(move |_| Ok(db_addr)),
+        )
+        .with_proxy_metrics(proxy.clone())
+        .with_mock(mock.clone())
+        .with_load(marker.clone()),
+    );
+    spawn_listener(out_db_listener, Direction::Outbound, db_shared.clone());
+
+    let out_http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let out_http_addr = out_http_listener.local_addr().unwrap();
+    let http_shared = Arc::new(
+        Shared::new(
+            vec![out_http_addr],
+            tunnel.clone(),
+            Arc::new(move |_| Ok(mirror_addr)),
+        )
+        .with_proxy_metrics(proxy.clone())
+        .with_mock(mock)
+        .with_load(marker.clone()),
+    );
+    spawn_listener(out_http_listener, Direction::Outbound, http_shared.clone());
+
+    // Separate inbound app listener so inbound TCP pre-connects are never confused with the canary mirror.
+    let inbound_app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inbound_app_addr = inbound_app_listener.local_addr().unwrap();
+    let inbound_app_bytes = Arc::new(AtomicUsize::new(0));
+    let inbound_app_bytes_srv = inbound_app_bytes.clone();
+    let inbound_app_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = inbound_app_listener.accept().await {
+            let bytes = inbound_app_bytes_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                if let Ok(n) = s.read(&mut buf).await {
+                    bytes.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    let in_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let in_addr = in_listener.local_addr().unwrap();
+    let in_shared = Arc::new(
+        Shared::new(
+            vec![in_addr],
+            tunnel,
+            Arc::new(move |_| Ok(inbound_app_addr)),
+        )
+        .with_proxy_metrics(proxy)
+        .with_load(marker),
+    );
+    spawn_listener(in_listener, Direction::Inbound, in_shared.clone());
+
+    // 1. Outbound raw TCP call to canary DB while in strict mock -> refused (0 bytes to DB).
+    let mut tcp = TcpStream::connect(out_db_addr).await.unwrap();
+    tcp.write_all(b"\x00\x00\x00\x08\x04\xd2\x16\x2f")
+        .await
+        .unwrap();
+    let mut tcp_buf = Vec::new();
+    let _ = tokio::time::timeout(TIMEOUT, tcp.read_to_end(&mut tcp_buf))
+        .await
+        .expect("raw tcp closed under refuse policy");
+
+    // 2. Outbound HTTP call to canary mirror while in mock -> answered by mock (0 hits to mirror).
+    let mut http = TcpStream::connect(out_http_addr).await.unwrap();
+    http.write_all(b"GET /mirror HTTP/1.1\r\nHost: canary\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut http_buf = Vec::new();
+    let _ = tokio::time::timeout(TIMEOUT, http.read_to_end(&mut http_buf))
+        .await
+        .expect("mock answered outbound HTTP");
+
+    // 3. Switch mock -> discovery; load-marked inbound request must be refused 599 before reaching app or mirror.
+    mode.observe(Announced {
+        mode: Ok(Mode::Discovery),
+        factor: None,
+        tcp: None,
+        matching: None,
+        match_headers: None,
+        discovery_until: None,
+    })
+    .await;
+    let mut marked = TcpStream::connect(in_addr).await.unwrap();
+    marked.write_all(&get(Some(&valid(&root)))).await.unwrap();
+    let mut marked_buf = Vec::new();
+    tokio::time::timeout(TIMEOUT, marked.read_to_end(&mut marked_buf))
+        .await
+        .expect("refused load request closed")
+        .unwrap();
+    let reply = String::from_utf8(marked_buf).expect("utf8 refusal");
+    assert!(
+        reply.starts_with("HTTP/1.1 599 ")
+            && reply.contains("x-mimic-load: refused; reason=mode\r\n"),
+        "expected load mode refusal after mock->discovery switch, got: {reply}"
+    );
+
+    // Give listeners a brief moment to settle, then verify zero canary hits and zero app bytes.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        db_hits.load(Ordering::SeqCst),
+        0,
+        "canary DB must receive zero connections during isolated run"
+    );
+    assert_eq!(
+        mirror_hits.load(Ordering::SeqCst),
+        0,
+        "canary mirror must receive zero requests during isolated run and mode switch"
+    );
+    assert_eq!(
+        inbound_app_bytes.load(Ordering::SeqCst),
+        0,
+        "inbound app must receive zero bytes for refused load request after mode switch"
+    );
+
+    db_task.abort();
+    mirror_task.abort();
+    inbound_app_task.abort();
+    db_shared.shutdown();
+    http_shared.shutdown();
+    in_shared.shutdown();
 }

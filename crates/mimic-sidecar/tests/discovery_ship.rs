@@ -153,28 +153,26 @@ fn root() -> (Issuer<'static, KeyPair>, String) {
     params
         .distinguished_name
         .push(DnType::CommonName, "controller ca".to_string());
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.self_signed(&key).unwrap();
     (Issuer::new(params, key), cert.pem())
 }
 
 async fn fake_api(script: Vec<Reply>) -> FakeApi {
     let (ca, ca_pem) = root();
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::default();
     params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
     let cert = params.signed_by(&key, &ca).unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from(cert.der().to_vec())],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-    )
-    .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(mimic_mesh_tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -341,6 +339,7 @@ impl Rig {
             target: Some(Target {
                 url: format!("https://{}", api.addr),
                 ca: api.ca_pem.clone(),
+                server_name: None,
                 token_file: token.clone(),
                 workload: "pay".into(),
             }),
@@ -664,6 +663,56 @@ async fn ctl_16_a_413_resends_the_same_sequence_without_samples() {
     assert_eq!(seen[1].report().sample_bytes(), 0);
     assert_eq!(seen[1].report().exchanges(), 1);
     assert_eq!(seen[1].status, 200);
+}
+
+#[tokio::test]
+async fn dsc_25_413_resend_counts_stripped_samples_per_direction() {
+    let _logs = capture_logs();
+    let rig = Rig::new(
+        vec![Reply::Status(413)],
+        INTERVAL,
+        DiscoveryConfig::default(),
+    )
+    .await;
+    let (_stop, _task) = rig.start();
+    rig.call("users", 1).await;
+    rig.outbound_call(1).await;
+    wait(|| rig.api.count() >= 2).await;
+    let (inbound_samples, outbound_samples) = {
+        let seen = rig.api.seen.lock().unwrap();
+        assert_eq!(seen[1].report().sample_bytes(), 0);
+        assert_eq!(seen[1].status, 200);
+        let first = seen[0].report();
+        let inbound = first
+            .endpoints()
+            .into_iter()
+            .filter(|e| e.direction == mimic_core::discovery::report::Direction::Inbound)
+            .map(|e| e.stats.samples().len() as i64)
+            .sum::<i64>();
+        let outbound = first
+            .endpoints()
+            .into_iter()
+            .filter(|e| e.direction == mimic_core::discovery::report::Direction::Outbound)
+            .map(|e| e.stats.samples().len() as i64)
+            .sum::<i64>();
+        (inbound, outbound)
+    };
+    assert!(inbound_samples > 0);
+    assert!(outbound_samples > 0);
+    assert_eq!(
+        metric(
+            &rig,
+            "mimic_discovery_samples_total{direction=\"inbound\",result=\"stripped\"}"
+        ),
+        inbound_samples
+    );
+    assert_eq!(
+        metric(
+            &rig,
+            "mimic_discovery_samples_total{direction=\"outbound\",result=\"stripped\"}"
+        ),
+        outbound_samples
+    );
 }
 
 #[tokio::test]

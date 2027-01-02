@@ -11,9 +11,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
@@ -24,7 +24,11 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::Mode;
 use mimic_core::discovery::redact::{self, Redactor};
-use mimic_core::mock::{self, Miss, Random, SharedBody, TcpPolicy};
+use mimic_core::discovery::scope::authority_key;
+use mimic_core::mock::{
+    self, MatchBreakdownTable, Miss, MissingCall, MissingCalls, MissingTable, PodMatchBreakdown,
+    Random, SharedBody, TcpPolicy, Tier, breakdown_key,
+};
 use mimic_core::proxy::authority::{normalise_authority, target_authority};
 use mimic_core::proxy::http1::CAPTURE_BODY_LIMIT;
 use mimic_core::proxy::tls::Exclusions;
@@ -41,6 +45,7 @@ use crate::discovery::CaptureBudget;
 use crate::discovery::decode::decode;
 use crate::egress::Snapshot;
 use crate::exchange::Ctx;
+use crate::listener::Direction;
 use crate::transport::Stream;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -109,10 +114,14 @@ struct Inner {
     misses: Family<ReasonLabel, Counter>,
     connections: Family<DecisionLabel, Counter>,
     miss_log: Mutex<MissLog>,
+    /// The calls that the recording does not have, for the controller (spec §8 "Missing calls").
+    missing: Mutex<MissingTable>,
+    /// Per-endpoint match tier breakdown for the controller (`MCK-27`, #988).
+    breakdown: Mutex<MatchBreakdownTable>,
     /// Milliseconds a mocked connection may stay silent in the middle of a request.
     stall_ms: AtomicU64,
     /// `MIMIC_MOCK_PASSTHROUGH`.
-    passthrough: OnceLock<Exclusions>,
+    passthrough: OnceLock<Arc<Exclusions>>,
 }
 
 /// The mock of a sidecar: answers outbound requests from the snapshot while the mode is
@@ -147,6 +156,8 @@ impl Mock {
             misses: Family::default(),
             connections: Family::default(),
             miss_log: Mutex::default(),
+            missing: Mutex::default(),
+            breakdown: Mutex::default(),
             stall_ms: AtomicU64::new(30_000),
             passthrough: OnceLock::new(),
         }))
@@ -162,11 +173,13 @@ impl Mock {
     /// The destinations handled as in discovery while in mock (`MIMIC_MOCK_PASSTHROUGH`);
     /// set once, at start.
     pub fn set_passthrough(&self, passthrough: Exclusions) {
-        let _ = self.0.passthrough.set(passthrough);
+        let _ = self.0.passthrough.set(Arc::new(passthrough));
     }
 
-    pub(crate) fn passthrough(&self) -> &Exclusions {
-        self.0.passthrough.get_or_init(Exclusions::default)
+    /// The list of the variable, or the one that the controller made longer (#887).
+    pub(crate) fn passthrough(&self) -> Arc<Exclusions> {
+        let pulled = self.0.snapshot.mode().lists().passthrough;
+        pulled.unwrap_or_else(|| self.0.passthrough.get_or_init(Arc::default).clone())
     }
 
     /// Exposes the `mimic_mock_*` metrics in `metrics`.
@@ -274,6 +287,48 @@ impl Mock {
         Some(Pending(self.clone()))
     }
 
+    /// The missing calls of the last period in `mock`. The list stays after the mode left `mock`,
+    /// because it says what to record; a request in flight at the switch still adds its call.
+    fn missing(&self) -> MutexGuard<'_, MissingTable> {
+        let mut table = self
+            .0
+            .missing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mode = self.0.snapshot.mode();
+        // The epoch first: with a switch between the two reads, the table keeps its calls.
+        let epoch = mode.epoch();
+        if mode.mode() == Mode::Mock {
+            table.enter(epoch);
+        }
+        table
+    }
+
+    /// The missing calls, and the revision of the list.
+    pub(crate) fn missing_calls(&self) -> (u64, MissingCalls) {
+        self.missing().snapshot()
+    }
+
+    /// Epoch-scoped match tier breakdown table (`MCK-27`, #988).
+    fn breakdown(&self) -> MutexGuard<'_, MatchBreakdownTable> {
+        let mut table = self
+            .0
+            .breakdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mode = self.0.snapshot.mode();
+        let epoch = mode.epoch();
+        if mode.mode() == Mode::Mock {
+            table.enter(epoch);
+        }
+        table
+    }
+
+    /// The match tier breakdown snapshot and its revision (`MCK-27`, #988).
+    pub(crate) fn match_breakdown(&self) -> (u64, PodMatchBreakdown) {
+        self.breakdown().snapshot()
+    }
+
     /// One miss: counted, and logged once per signature and mode period.
     fn miss(&self, reason: Miss, authority: &str, method: &str, path: &str) {
         self.0
@@ -323,6 +378,16 @@ impl Mock {
         );
         log.seen.insert(signature);
     }
+}
+
+fn default_port(tls: bool) -> u16 {
+    if tls { HTTPS_PORT } else { HTTP_PORT }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// A pending slot, given back when dropped.
@@ -538,6 +603,51 @@ impl Flight {
             .miss(reason, &self.authority, &self.method, &path);
     }
 
+    /// Notes the call for the list of the missing calls, with the scope key and the path that a
+    /// recording of it would have. `target` is the authority as received: the detectors need it.
+    fn missing(&self, reason: Miss, target: Option<&str>, headers: &HeaderMap) {
+        let ctx = &self.conn.ctx;
+        let content_types = headers
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .filter_map(|value| value.to_str().ok());
+        let call = MissingCall::new(
+            reason,
+            authority_key(target, default_port(ctx.tls), ctx.sni.as_deref(), ctx.dst),
+            &self.method,
+            &self.path,
+            mock::is_grpc(self.conn.clock.is_none(), content_types),
+        );
+        if let Some(call) = call {
+            self.conn.mock.missing().record(call, unix_now());
+        }
+    }
+
+    fn record_breakdown(
+        &self,
+        target: Option<&str>,
+        headers: &HeaderMap,
+        outcome: Result<Tier, ()>,
+    ) {
+        let ctx = &self.conn.ctx;
+        let content_types = headers
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .filter_map(|value| value.to_str().ok());
+        let auth = authority_key(target, default_port(ctx.tls), ctx.sni.as_deref(), ctx.dst);
+        let key = breakdown_key(
+            &auth,
+            &self.method,
+            &self.path,
+            mock::is_grpc(self.conn.clock.is_none(), content_types),
+        );
+        let mut table = self.conn.mock.breakdown();
+        match outcome {
+            Ok(tier) => table.record_tier(&key, tier),
+            Err(()) => table.record_miss(&key),
+        }
+    }
+
     fn answer(
         mut self,
         response: &mock::Response,
@@ -585,6 +695,9 @@ impl Flight {
             grpc_status,
             upgrade: false,
             tls: ctx.tls,
+            mesh_tls: false,
+            peer: None,
+            sni: None,
             outcome: Outcome::Ok,
             duration: Some(head),
             head: Some(head),
@@ -605,6 +718,12 @@ impl Flight {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: (ctx.direction == Direction::Outbound).then_some(access::RouteDecision {
+                path_kind: Some("mock"),
+                decision_reason: Some("mock_mode"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
         });
         if let Some(clock) = &self.conn.clock {
             clock.owed.store(true, Ordering::Release);
@@ -635,6 +754,9 @@ impl Drop for Flight {
             grpc_status: None,
             upgrade: false,
             tls: ctx.tls,
+            mesh_tls: false,
+            peer: None,
+            sni: None,
             outcome: Outcome::ClientAbort,
             duration: Some(self.started.elapsed()),
             head: None,
@@ -655,6 +777,12 @@ impl Drop for Flight {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: (ctx.direction == Direction::Outbound).then_some(access::RouteDecision {
+                path_kind: Some("mock"),
+                decision_reason: Some("mock_mode"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
         });
         if let Some(clock) = &self.conn.clock {
             clock.release();
@@ -936,6 +1064,9 @@ impl Mock {
             grpc_status: None,
             upgrade: false,
             tls: ctx.tls,
+            mesh_tls: false,
+            peer: None,
+            sni: None,
             outcome: Outcome::Unframed,
             duration: None,
             head: None,
@@ -956,6 +1087,12 @@ impl Mock {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: (ctx.direction == Direction::Outbound).then_some(access::RouteDecision {
+                path_kind: Some("mock"),
+                decision_reason: Some("mock_mode"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
         });
     }
 }
@@ -1008,10 +1145,9 @@ impl Conn {
                 .and_then(|h| h.to_str().ok()),
         );
         let ctx = &self.ctx;
-        let default_port = if ctx.tls { HTTPS_PORT } else { HTTP_PORT };
         let authority = target.map_or_else(
             || ctx.dst.to_string(),
-            |raw| normalise_authority(raw, default_port),
+            |raw| normalise_authority(raw, default_port(ctx.tls)),
         );
         let mut flight = Flight {
             conn: self.clone(),
@@ -1028,6 +1164,7 @@ impl Conn {
         // The cap comes first: an overloaded sidecar reads nothing more of the request.
         let Some(slot) = self.mock.admit() else {
             flight.miss(Miss::Overload);
+            flight.record_breakdown(target, &parts.headers, Err(()));
             let response = Miss::Overload.response();
             // An HTTP/1 connection is closed (the unread body cannot be skipped); an h2
             // stream is reset by `h2` with `NO_ERROR` once this answer ends, its body being
@@ -1047,6 +1184,8 @@ impl Conn {
         };
         if let Some(reason) = refused {
             flight.miss(reason);
+            flight.missing(reason, target, &parts.headers);
+            flight.record_breakdown(target, &parts.headers, Err(()));
             let response = reason.response();
             let out = http_response(&response, false);
             flight.answer(&response, "miss", Some(reason), 0);
@@ -1057,18 +1196,23 @@ impl Conn {
         let Decision {
             response,
             label,
+            tier,
             miss,
             delay,
             offsets,
             mock_set,
         } = self.decide(&parts, target, matched.as_deref());
         flight.mock_set = mock_set;
+        if let Some(reason) = miss {
+            flight.miss(reason);
+            flight.missing(reason, target, &parts.headers);
+            flight.record_breakdown(target, &parts.headers, Err(()));
+        } else if let Some(tier) = tier {
+            flight.record_breakdown(target, &parts.headers, Ok(tier));
+        }
         // From here the answer is all that is held: the body and the index are let go before
         // the wait (spec §8 "Bounds").
         drop((matched, reservation, parts));
-        if let Some(reason) = miss {
-            flight.miss(reason);
-        }
         if delay > 0 {
             let due = tokio::time::Instant::from_std(started) + Duration::from_millis(delay);
             let sleeping = Instant::now();
@@ -1100,6 +1244,7 @@ impl Conn {
 struct Decision {
     response: mock::Response,
     label: &'static str,
+    tier: Option<Tier>,
     miss: Option<Miss>,
     delay: u64,
     offsets: Vec<u64>,
@@ -1141,18 +1286,29 @@ impl Conn {
             body: decoded.as_deref(),
         };
         let inner = &self.mock.0;
-        let Some((index, mock_set)) = inner.snapshot.current() else {
-            return Decision {
-                response: Miss::Authority.response(),
-                label: "miss",
-                miss: Some(Miss::Authority),
-                delay: 0,
-                offsets: Vec::new(),
-                mock_set: None,
-            };
+        let without_a_set = |reason: Miss| Decision {
+            response: reason.response(),
+            label: "miss",
+            tier: None,
+            miss: Some(reason),
+            delay: 0,
+            offsets: Vec::new(),
+            mock_set: None,
         };
-        let policy = inner.snapshot.mode().matching();
-        match index.lookup(&inner.redactor, &request, policy) {
+        if !inner.snapshot.mode().known() {
+            return without_a_set(Miss::ModeUnknown);
+        }
+        let Some((index, mock_set)) = inner.snapshot.current() else {
+            return without_a_set(Miss::Authority);
+        };
+        let mode = inner.snapshot.mode();
+        let policy = mode.matching();
+        let match_headers = mode.match_headers();
+        let redactor = mode
+            .lists()
+            .redactor
+            .unwrap_or_else(|| inner.redactor.clone());
+        match index.lookup_with_headers(&redactor, &request, policy, &match_headers) {
             Ok(hit) => {
                 let factor = inner.snapshot.mode().factor();
                 let delay = mock::draw(hit.latency, factor, &mut ThreadRandom);
@@ -1161,6 +1317,7 @@ impl Conn {
                 Decision {
                     response,
                     label: hit.tier.as_str(),
+                    tier: Some(hit.tier),
                     miss: None,
                     delay,
                     offsets: mock::offsets(&delays, factor),
@@ -1170,6 +1327,7 @@ impl Conn {
             Err(reason) => Decision {
                 response: reason.response(),
                 label: "miss",
+                tier: None,
                 miss: Some(reason),
                 delay: 0,
                 offsets: Vec::new(),

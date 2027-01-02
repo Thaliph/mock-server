@@ -81,6 +81,45 @@ fn dsc_01_params() {
 }
 
 #[test]
+fn dsc_01_short_alnum_ids_are_parameterized_without_false_positives() {
+    let params = [
+        "1YMWWN1N4O",
+        "OLJCESPC7Z",
+        "66VCHSJNUP",
+        "L9ECAV7KIM",
+        "0PUK6V6EV0",
+        "aB3dE5fG9k",
+        "x9Kp2LmN",
+    ];
+    for p in params {
+        assert!(is_param(p), "{p} should be a parameter");
+    }
+    assert_eq!(
+        template_of("/api/products/1YMWWN1N4O"),
+        "/api/products/{products_id}"
+    );
+    let literals = [
+        "v1",
+        "v2",
+        "v10",
+        "oauth2",
+        "http2",
+        "s3",
+        "k8s",
+        "sha256",
+        "base64",
+        "OpenAPI3",
+        "OAuth2Token",
+        "Http2Proxy",
+        "ProductDetail",
+        "AB12345",
+    ];
+    for l in literals {
+        assert!(!is_param(l), "{l:?} should be a literal");
+    }
+}
+
+#[test]
 fn dsc_01_names() {
     assert_eq!(
         template_of("/users/42/orders/7"),

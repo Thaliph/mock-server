@@ -24,6 +24,7 @@ fn cluster(services: usize, endpoints_each: usize) -> Snapshot {
                 port: 80,
                 name: Some("http".into()),
                 target_port: TargetPort::Name("http".into()),
+                app_protocol: None,
             }],
         });
         s.slices.push(EndpointSlice {
@@ -43,6 +44,7 @@ fn cluster(services: usize, endpoints_each: usize) -> Snapshot {
                     serving: true,
                     terminating: false,
                     zone: Some(["a", "b", "c"][e % 3].into()),
+                    pod: None,
                 })
                 .collect(),
         });
@@ -59,6 +61,7 @@ fn cluster(services: usize, endpoints_each: usize) -> Snapshot {
         }],
         destinations: None,
         mesh_enabled: None,
+        mesh_tls: None,
         slow_start: Some(10),
         retries: None,
         retry_budget: None,

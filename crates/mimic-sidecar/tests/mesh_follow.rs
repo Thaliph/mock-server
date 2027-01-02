@@ -42,6 +42,7 @@ fn config(api: &MeshApi, dir: &std::path::Path, vars: &[(&str, &str)]) -> MeshCo
     config.target = Some(Target {
         url: format!("https://{}", api.addr),
         ca: api.ca_pem.clone(),
+        server_name: None,
         token_file: token,
         workload: "pay".into(),
     });
@@ -151,7 +152,11 @@ async fn msh_33_the_first_request_and_the_view_applied() {
     let logs = capture_logs();
     let rig = Rig::start(vec![Reply::View(two(), "\"1-aaa\"")], Reply::Hold).await;
     wait("two requests", || rig.api.count() >= 2).await;
-    assert_eq!(rig.api.target(0), "/v1/workloads/pay/mesh?format=1");
+    assert_eq!(
+        rig.api.target(0),
+        "/v1/workloads/pay/mesh?format=2",
+        "from step 12 the first mesh view request must ask format=2"
+    );
     assert_eq!(rig.api.authorization(0), format!("Bearer {TOKEN}"));
     assert_eq!(rig.api.accept_encoding(0).as_deref(), Some("gzip"));
     assert_eq!(rig.api.if_none_match(0), None);
@@ -747,4 +752,151 @@ async fn msh_36_a_file_that_does_not_parse_is_ignored_with_one_warning() {
     let _ = restored(dir.path(), &[]).await;
     logs.settled().await;
     assert!(!logs.text().contains("mesh state ignored"));
+}
+
+fn two_v2(tls_mode: &str) -> String {
+    serde_json::json!({
+        "cluster": "local",
+        "format": 2,
+        "generations": {"mimicconfig/shop/cart@u1": 3},
+        "identities": {"shop": {"10.1.0.7": "cart"}},
+        "mesh": true,
+        "mode": "discovery",
+        "pending": {"shop": ["10.1.0.8"]},
+        "services": {
+            "shop/cart": {
+                "endpoints": {"80": [{"ip": "10.1.0.7", "port": 8080, "ready": true}]},
+                "generations": {"endpointslice/shop/cart-x@u1": 1},
+                "ips": ["10.96.0.10"],
+                "policy": {
+                    "circuitBreaker": {"maxConnections": 1024, "maxRequests": 1024},
+                    "faults": [],
+                    "loadBalancer": {"slowStartSeconds": 30},
+                    "outlierDetection": {"baseEjectionSeconds": 30, "consecutive5xx": 0, "consecutiveFailures": 5, "maxEjectionPercent": 50},
+                    "retries": 3,
+                    "retryBudget": {"minPerSecond": 10, "percent": 20, "windowSeconds": 10}
+                },
+                "ports": {"80": {"targetPort": 8080}},
+                "strict": true
+            }
+        },
+        "tls": {"mode": tls_mode, "plainPorts": [9090]}
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn msh_33_the_endpoints_metric_leaves_out_the_identities_of_format_2() {
+    let _logs = capture_logs();
+    let rig = Rig::start(
+        vec![Reply::View(two_v2("permissive"), "\"2-v2\"")],
+        Reply::Hold,
+    )
+    .await;
+    wait("the view of format 2", || {
+        rig.metric("mimic_mesh_view_services") == Some(1.0)
+    })
+    .await;
+    // The view also has one identity and one pending address.
+    assert_eq!(rig.metric("mimic_mesh_view_endpoints"), Some(1.0));
+}
+
+#[tokio::test]
+async fn mtl_40_format2_negotiation_fallback_60s_probe_and_state_persistence() {
+    let logs = capture_logs();
+    // 1. 400 to format=2 -> immediate fallback to format=1 in same pull, WARN #1 (streak 1).
+    // 2. Held format=1 is cut at format2_retry (200 ms) to re-probe format=2.
+    // 3. Repeated 400 stays in streak 1 (no extra WARN); held immediate fallback also cuts at 200 ms.
+    // 4. Re-probe gets format=2 (strict), ending streak 1.
+    // 5. Next 400 starts streak 2 (WARN #2), then format=1 keeps v2 identities/pending/strict/mode.
+    let rig = Rig::with(
+        vec![
+            Reply::Status(400),
+            Reply::View(one(), "\"1-old\""),
+            Reply::Hold,
+            Reply::Status(400),
+            Reply::Hold,
+            Reply::View(two_v2("strict"), "\"2-v2\""),
+            Reply::Status(400),
+            Reply::View(one(), "\"1-after\""),
+        ],
+        Reply::Hold,
+        |cfg| {
+            cfg.format2_retry = Duration::from_millis(200);
+        },
+    )
+    .await;
+
+    wait("format-2 re-probe and subsequent format-1 merge", || {
+        rig.api.count() >= 8
+    })
+    .await;
+    assert_eq!(
+        rig.api.target(0),
+        "/v1/workloads/pay/mesh?format=2",
+        "first request asks format=2"
+    );
+    assert_eq!(
+        rig.api.target(1),
+        "/v1/workloads/pay/mesh?format=1",
+        "400 on format=2 falls back to format=1 immediately"
+    );
+    assert_eq!(
+        rig.api.if_none_match(1),
+        None,
+        "fallback to format=1 must clear If-None-Match"
+    );
+    assert_eq!(
+        rig.api.target(3),
+        "/v1/workloads/pay/mesh?format=2",
+        "held format=1 must abort at format2_retry to re-probe format=2"
+    );
+    assert_eq!(
+        rig.api.target(5),
+        "/v1/workloads/pay/mesh?format=2",
+        "held immediate format=1 fallback must abort at format2_retry to re-probe format=2"
+    );
+    assert_eq!(
+        rig.pulls("error"),
+        0,
+        "format=2 400 fallback and re-probe timeout must not count as errors"
+    );
+    logs.settled().await;
+    let warns = logs
+        .text()
+        .lines()
+        .filter(|l| l.contains("mesh view format 2 refused, using format 1"))
+        .count();
+    assert_eq!(
+        warns, 2,
+        "format=2 refusal warning must be logged once per fallback streak (2 streaks across 3 refusals)"
+    );
+
+    // Wait for saved mesh.json to contain merged format-2 fields from the final format-1 view.
+    wait("merged format-2 state persisted", || {
+        std::fs::read_to_string(rig.state_file())
+            .ok()
+            .is_some_and(|s| s.contains("\"format\":2") && s.contains("\"strict\":true"))
+    })
+    .await;
+    let (restored_state, _) = restored(rig.dir.path(), &[]).await;
+    assert_eq!(
+        restored_state.current_tls_mode(),
+        mimic_core::mesh::tls::TlsMode::Strict,
+        "restored merged format-2 state must keep tls mode strict"
+    );
+    rig.stop().await;
+
+    // Legacy format-1 state/mesh.json still restores cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        &format!(r#"{{"fetchedAt":1,"view":{}}}"#, one()),
+    );
+    let (_legacy, metrics) = restored(dir.path(), &[]).await;
+    assert_eq!(
+        value(&metrics, "mimic_mesh_view_services"),
+        1.0,
+        "legacy format-1 state/mesh.json must restore cleanly"
+    );
 }

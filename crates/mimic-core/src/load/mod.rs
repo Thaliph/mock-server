@@ -6,6 +6,7 @@
 pub mod answer;
 pub mod gate;
 pub mod histogram;
+pub mod isolation;
 pub mod job;
 pub mod plan;
 pub mod request;

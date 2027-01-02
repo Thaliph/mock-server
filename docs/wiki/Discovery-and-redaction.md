@@ -39,6 +39,42 @@ the node **absorbing**: its literals merge into one parameter. gRPC paths are ne
 result does not depend on the order in which paths were seen. The controller re-applies templating on
 the union of all pods (`MIMIC_STORE_MAX_LITERALS`, 32).
 
+### Paths that you declare
+
+The rules above do not know your API. Two cases go wrong: short identifiers (`/products/ab`) stay one endpoint for each
+value, and a fixed route that looks like an identifier (`/products/product-search-1`) becomes a parameter. If you have an
+OpenAPI document, copy these paths from it:
+
+```yaml
+spec:
+  deployment: shop
+  discovery:
+    paths:
+      - /products/{sku}
+      - /products/product-search-1
+      - catalog.shop.svc:8080/items/{id}
+```
+
+- An entry without a host is for the calls that the service gets. With `<host>:<port>` before the path, it is for the
+  calls that the service makes to this destination. Use the authority that the endpoint list shows.
+- A fixed segment comes before a parameter. A fixed segment that you declare never merges with the others.
+- With `/products/{sku}`, each other value at this place is the parameter. Declare each fixed route that you want to keep
+  there. The list `/products/` with a slash at the end stays apart.
+- The name in `{…}` has no effect: the endpoint list shows `{products_id}`.
+- At most 64 entries for each deployment. gRPC paths need none.
+- In Kubernetes, the entries apply to pods created afterwards (`kubectl rollout restart`). The controller applies them
+  to the stored data at the next push: old values go into the declared parameter. The reverse is not possible: calls that
+  are in a parameter already stay there. To separate them, [reset the data](Operations) and record again.
+
+To see why a segment is a parameter, and which places are near the limit of 32 values:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/workloads/<ns>/<deployment>/endpoints | jq '.merges, (.endpoints[] | {template, parameters})'
+```
+
+`parameters` is `declared`, `limit` (too many values) or `value` (the values look like identifiers). The page of the
+deployment shows the same list under **Merged paths**.
+
 ## Schemas and volatile fields
 
 Bodies of `application/json`, `*/*+json` and `application/x-www-form-urlencoded` get a schema: types
@@ -69,12 +105,22 @@ always marked `redacted`.
 | Endpoints per direction in one push / in the store | 256 / 512 (`MIMIC_STORE_MAX_PUSH_ENDPOINTS`, `MIMIC_STORE_MAX_ENDPOINTS`) |
 | Sample bytes per deployment in the store | `MIMIC_STORE_SAMPLE_BUDGET` (4Mi) |
 | Deployments with data per namespace | `MIMIC_STORE_MAX_DEPLOYMENTS` (50) |
+| Deployments with missing calls per namespace | `MIMIC_STORE_MAX_DEPLOYMENTS` (50), 64 pods and 64 calls for each pod |
 
 Discovery is **best effort under load**: a full queue, capture budget, sample budget or the endpoint
 limit make counters and samples partial (counted in `mimic_discovery_*` metrics, see
 [Operations](Operations)), and never slow or refuse traffic. At a store limit the controller keeps the
 endpoints with the most traffic and refuses new samples unless their endpoint has none of that status
 class.
+
+To check completeness before you promote mock assets, compare sample counts at each stage:
+
+- **Sidecar (`mimic_discovery_samples_total{direction,result}`):** `kept`, `replaced`, `rejected`,
+  `budget`, and `stripped` (samples removed when a `413` resend sends counters and schemas only).
+- **Controller store (`mimic_store_samples_total{direction,result}`):** `observed`, `retained`,
+  `dropped_budget`, `dropped_endpoint_limit`, `dropped_authority_limit`, and `evicted` (already-stored
+  samples displaced to make room). For each direction, `observed == retained + dropped_budget +
+  dropped_endpoint_limit + dropped_authority_limit`.
 
 ## Redaction
 
@@ -134,11 +180,16 @@ spec:
     redact: [x-tenant-key, badge, pin]
 ```
 
-Up to 64 names of `A-Za-z0-9_-`, compared like the built-in ones (case-insensitive, whole tokens,
+Up to 64 names of `A-Za-z0-9_-` in one `MimicWorkload`, compared like the built-in ones (case-insensitive, whole tokens,
 `-` and `_` ignored). The webhook gives the sidecar the sorted union over every `MimicWorkload`
 naming the deployment (`MIMIC_DISCOVERY_REDACT_NAMES`); it applies to pods created afterwards
 (`kubectl rollout restart`), but the controller re-redacts every push with the current list, so a name
-added later applies to stored data from the next push.
+added later applies to stored data from the next push. On a virtual machine or with Docker Compose, the
+sidecar follows the list [without a restart](VM#keys-that-add-to-a-variable).
+
+Non-secret business headers explicitly listed in `spec.mock.matchHeaders` are kept in outbound request samples
+for [mock matching](Mock-mode#match-headers). Built-in secret names and `spec.discovery.redact` names are always
+rejected, and all value detectors and URL redaction still apply.
 
 ### What is never stored
 

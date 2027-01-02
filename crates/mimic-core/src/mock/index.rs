@@ -18,7 +18,10 @@ use crate::grpc::frame::encode_frame;
 use crate::grpc::wire::Message;
 
 use super::Step;
-use super::signature::{Fields, Hashed, Signature, compared_media, compared_name, signature};
+use super::matching::sanitize_match_headers;
+use super::signature::{
+    Fields, Hashed, Signature, compared_media, compared_name, signature_with_headers,
+};
 use super::{Answer, Hit, MatchPolicy, Miss, Request, Response, Tier};
 
 /// Headers of a sample that an answer never carries: framing, and hop-by-hop ones. The answer
@@ -44,6 +47,8 @@ struct IndexSample {
     media: Option<Box<str>>,
     fields: Vec<(u64, u64)>,
     marked: Vec<u64>,
+    /// Recorded request headers (lower-case names, redacted) for opt-in header matching (#989).
+    request_headers: Vec<(Box<str>, Box<str>)>,
     answer: Arc<Answer>,
 }
 
@@ -306,10 +311,16 @@ fn index_sample(
         .map(str::to_string)
         .collect();
     let Hashed { fields, marked } = fields.hashed(excluded, (&segments, parameters));
+    let request_headers = sample
+        .request_headers()
+        .iter()
+        .map(|(n, v)| (n.to_ascii_lowercase().into_boxed_str(), v.as_str().into()))
+        .collect();
     IndexSample {
         media,
         fields,
         marked,
+        request_headers,
         answer: Arc::new(answer_of(sample, e.grpc)),
     }
 }
@@ -329,6 +340,9 @@ fn index_endpoint(e: Endpoint) -> IndexEndpoint {
         .volatile
         .iter()
         .chain(&e.redacted)
+        // Only the headers of `matchHeaders` are compared, and the user asked for them. A tenant
+        // is volatile after 3 calls, and one old sample puts the header in `redacted` (MCK-31).
+        .filter(|name| !name.starts_with("request.header/"))
         .map(|name| compared_name(name))
         .collect();
     let mut kept: Vec<(u16, IndexSample)> = Vec::new();
@@ -367,14 +381,20 @@ fn index_endpoint(e: Endpoint) -> IndexEndpoint {
 
 /// How a request compares with a sample: `(exact, shared fields)`. A field whose value holds
 /// the marker on either side is left out on both.
-fn compare(request: &Hashed, media: Option<&str>, sample: &IndexSample) -> (bool, usize) {
+fn compare(
+    request: &Hashed,
+    media: Option<&str>,
+    sample_media: Option<&str>,
+    sample_fields: &[(u64, u64)],
+    sample_marked: &[u64],
+) -> (bool, usize) {
     let dropped = |name: u64| {
-        request.marked.binary_search(&name).is_ok() || sample.marked.binary_search(&name).is_ok()
+        request.marked.binary_search(&name).is_ok() || sample_marked.binary_search(&name).is_ok()
     };
     let mine = request.fields.iter().filter(|(name, _)| !dropped(*name));
-    let theirs = sample.fields.iter().filter(|(name, _)| !dropped(*name));
+    let theirs = sample_fields.iter().filter(|(name, _)| !dropped(*name));
     let (mut mine, mut theirs) = (mine.peekable(), theirs.peekable());
-    let (mut exact, mut shared) = (media == sample.media.as_deref(), 0);
+    let (mut exact, mut shared) = (media == sample_media, 0);
     loop {
         match (mine.peek(), theirs.peek()) {
             (None, None) => break,
@@ -436,19 +456,69 @@ impl IndexEndpoint {
     }
 
     /// The tiers of spec §8; `None` when the endpoint has nothing to answer with.
-    fn answer(&self, signature: &Signature) -> Option<(Tier, &Arc<Answer>)> {
+    fn answer(
+        &self,
+        signature: &Signature,
+        allowed_headers: &[String],
+    ) -> Option<(Tier, &Arc<Answer>)> {
         let request = signature
             .request_fields()
             .hashed(&self.excluded, (signature.segments(), &self.parameters));
+        // Of the exact samples, the one with the most compared fields: a placeholder leaves a
+        // field out, so a sample recorded before `matchHeaders` is exact for every value (MCK-30).
+        let mut most_exact: Option<(usize, &IndexSample)> = None;
         let mut best: Option<(usize, &IndexSample)> = None;
         for sample in &self.samples {
-            let (exact, shared) = compare(&request, signature.media(), sample);
+            let (exact, shared) = if allowed_headers.is_empty() {
+                compare(
+                    &request,
+                    signature.media(),
+                    sample.media.as_deref(),
+                    &sample.fields,
+                    &sample.marked,
+                )
+            } else {
+                let mut hfields = Fields::default();
+                for (name, value) in &sample.request_headers {
+                    if allowed_headers
+                        .binary_search_by(|h| h.as_str().cmp(name))
+                        .is_ok()
+                    {
+                        hfields.headers([(name.as_ref(), value.as_ref())]);
+                    }
+                }
+                let hashed = hfields.hashed(&self.excluded, (&[], &[]));
+                let mut fields = Vec::with_capacity(sample.fields.len() + hashed.fields.len());
+                fields.extend_from_slice(&sample.fields);
+                fields.extend_from_slice(&hashed.fields);
+                fields.sort_unstable();
+                let mut marked = Vec::with_capacity(sample.marked.len() + hashed.marked.len());
+                marked.extend_from_slice(&sample.marked);
+                marked.extend_from_slice(&hashed.marked);
+                marked.sort_unstable();
+                marked.dedup();
+                compare(
+                    &request,
+                    signature.media(),
+                    sample.media.as_deref(),
+                    &fields,
+                    &marked,
+                )
+            };
             if exact {
-                return Some((Tier::Exact, &sample.answer));
+                if shared == request.fields.len() {
+                    return Some((Tier::Exact, &sample.answer));
+                }
+                if most_exact.is_none_or(|(n, _)| shared > n) {
+                    most_exact = Some((shared, sample));
+                }
             }
             if shared > best.map_or(0, |(n, _)| n) {
                 best = Some((shared, sample));
             }
+        }
+        if let Some((_, sample)) = most_exact {
+            return Some((Tier::Exact, &sample.answer));
         }
         if let Some((_, sample)) = best {
             return Some((Tier::Endpoint, &sample.answer));
@@ -522,7 +592,20 @@ impl Index {
         req: &Request<'_>,
         policy: MatchPolicy,
     ) -> Result<Hit<'a>, Miss> {
-        let signature = signature(redactor, req);
+        self.lookup_with_headers(redactor, req, policy, &[])
+    }
+
+    /// As [`Index::lookup`], also comparing any allowlisted non-secret business headers from
+    /// `spec.mock.matchHeaders` (#989).
+    pub fn lookup_with_headers<'a>(
+        &'a self,
+        redactor: &Redactor,
+        req: &Request<'_>,
+        policy: MatchPolicy,
+        match_headers: &[String],
+    ) -> Result<Hit<'a>, Miss> {
+        let allowed = sanitize_match_headers(match_headers.iter().map(String::as_str), redactor);
+        let signature = signature_with_headers(redactor, req, &allowed);
         let endpoints = self
             .authorities
             .get(signature.authority())
@@ -538,7 +621,9 @@ impl Index {
             }
         }
         let (_, endpoint) = chosen.ok_or(Miss::Endpoint)?;
-        let (tier, answer) = endpoint.answer(&signature).ok_or(Miss::Endpoint)?;
+        let (tier, answer) = endpoint
+            .answer(&signature, &allowed)
+            .ok_or(Miss::Endpoint)?;
         if policy == MatchPolicy::Strict && tier != Tier::Exact {
             return Err(Miss::NoMatch);
         }

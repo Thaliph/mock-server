@@ -103,7 +103,7 @@ fn now_ms() -> u128 {
 }
 
 #[tokio::test]
-async fn mtc_06_only_200_and_304_in_mock_carry_the_tcp_policy() {
+async fn mtc_06_answers_in_mock_carry_the_tcp_policy_and_4xx_do_not() {
     let s = setup(Options::default());
     push_report(&s, "pay", SESSION, 1, &outbound_report(&[AUTHORITY])).await;
     workload(&s, "mock", TcpPolicy::Refuse);
@@ -138,7 +138,7 @@ async fn mtc_06_only_200_and_304_in_mock_carry_the_tcp_policy() {
         );
     }
 
-    // Refusals carry no policy.
+    // Refusals before the caller is authorized, and of a bad request, carry no policy.
     workload(&s, "mock", TcpPolicy::Refuse);
     let tok = token(&s.ns, "pay", "t");
     for (credential, query, status) in [
@@ -151,6 +151,7 @@ async fn mtc_06_only_200_and_304_in_mock_carry_the_tcp_policy() {
         assert_eq!(answer.status, status);
         assert_eq!(answer.header("mimic-mock-tcp"), None);
     }
+    // Without Valkey: a sidecar that enters mock on this answer must also refuse (#900).
     let down = setup(Options {
         valkey: "redis://127.0.0.1:1".to_string(),
         ..Options::default()
@@ -159,7 +160,7 @@ async fn mtc_06_only_200_and_304_in_mock_carry_the_tcp_policy() {
     let answer = pull(&down, "pay", None).await;
     assert_eq!(
         (answer.status, answer.header("mimic-mock-tcp")),
-        (503, None)
+        (503, Some("refuse"))
     );
 }
 

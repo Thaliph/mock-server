@@ -48,6 +48,8 @@ pub struct PodParams {
     pub ramp_up_ms: u64,
     pub timeout_ms: u64,
     pub start_timeout_ms: u64,
+    #[serde(default)]
+    pub max_consecutive_refusals: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +109,8 @@ pub struct Api {
 impl Api {
     pub fn new(config: &Config) -> Result<Api, String> {
         // Already installed by an earlier call: the existing provider is the same one.
+        // mimic intentionally stays on `ring` to avoid `aws-lc-rs`'s C/assembly build surface.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let anchor =
             reqwest::Certificate::from_pem(config.ca.as_bytes()).map_err(|e| e.to_string())?;

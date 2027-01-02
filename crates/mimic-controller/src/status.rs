@@ -14,7 +14,8 @@ use futures::StreamExt;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
 use mimic_core::discovery::status::discovery;
 use mimic_core::mock::{
-    Applied, Condition, ModeAppliedInput, convergence, mode_applied, relayed_status, sets_status,
+    Applied, Condition, Coverage, CoverageState, ExpectedPod, ModeAppliedInput, convergence,
+    evaluate_coverage, mode_applied, relayed_status, sets_status,
 };
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -25,6 +26,7 @@ use serde_json::{Value, json};
 
 use tokio::sync::OnceCell;
 
+use crate::lenient::Lenient;
 use crate::store::{ReadError, Store, valid_name};
 use crate::workloads::WorkloadCache;
 
@@ -165,7 +167,7 @@ impl KubeSink {
 }
 
 /// The body of the status apply: what the controller owns of the status.
-fn status_body(
+pub fn status_body(
     name: &str,
     discovery: &Value,
     mode: &Value,
@@ -206,7 +208,11 @@ impl StatusSink for KubeSink {
                 "v1alpha1",
                 "MimicWorkload",
             ));
-            let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
+            let api = Api::<Lenient<DynamicObject>>::namespaced_with(
+                client.clone(),
+                namespace,
+                &resource,
+            );
             let body = status_body(name, discovery, mode, mock, applied);
             api.patch_status(name, &apply_params(), &Patch::Apply(&body))
                 .await
@@ -262,6 +268,18 @@ const READ_CONCURRENCY: usize = 8;
 /// A read of `deployments/status` that takes longer is abandoned.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Pod cache source used to compute per-pod UID injection coverage (spec §7.4, #966).
+pub trait PodCoverageSource: Send + Sync {
+    /// Returns `(synced, pods)` for `namespace`/`deployment`.
+    fn expected_pods(&self, namespace: &str, deployment: &str) -> (bool, Vec<ExpectedPod>);
+}
+
+impl PodCoverageSource for crate::mesh::Hub {
+    fn expected_pods(&self, namespace: &str, deployment: &str) -> (bool, Vec<ExpectedPod>) {
+        self.expected_pods(namespace, deployment)
+    }
+}
+
 pub struct Reconciler {
     pub store: Arc<Store>,
     pub cache: Arc<WorkloadCache>,
@@ -280,6 +298,8 @@ pub struct Reconciler {
     pub down: AtomicBool,
     /// Deployments whose last conflict status already logged `mock asset conflict` (#611).
     pub mock_conflicts: Mutex<BTreeSet<(String, String)>>,
+    /// Optional pod cache for per-pod UID injection coverage (spec §7.4, #966).
+    pub pods: Option<Arc<dyn PodCoverageSource>>,
 }
 
 impl Reconciler {
@@ -305,7 +325,14 @@ impl Reconciler {
             unread: Default::default(),
             down: Default::default(),
             mock_conflicts: Default::default(),
+            pods: None,
         }
+    }
+
+    /// Attaches a pod cache source for per-pod UID injection coverage (#966).
+    pub fn with_pods(mut self, pods: Arc<dyn PodCoverageSource>) -> Self {
+        self.pods = Some(pods);
+        self
     }
 }
 
@@ -318,7 +345,11 @@ struct Computed {
     mock: Option<Value>,
     pods: u64,
     other_pods: u64,
+    instances: u64,
+    other_instances: u64,
+    has_vm: bool,
     discovery_pods: u64,
+    coverage: Option<Coverage>,
 }
 
 /// A status to apply to one `MimicWorkload`.
@@ -511,11 +542,16 @@ impl Reconciler {
                         let active_sets = sets_status(&pulls, &sets, window_ms, now_ms);
                         self.store
                             .sets_unreadable(&key.0, &key.1, active_sets.unreadable);
+                        let has_vm = self.cache.has_vm(&key.0, &key.1);
                         let mut mode = json!({
                             "mode": effective.as_str(),
                             "pods": found.pods,
                             "otherPods": found.other_pods,
                         });
+                        if has_vm {
+                            mode["instances"] = json!(found.instances);
+                            mode["otherInstances"] = json!(found.other_instances);
+                        }
                         // Both absent when the union is empty (spec §7.4, #608).
                         if !listed.relayed.is_empty() {
                             mode["relayed"] = json!(listed.relayed);
@@ -526,6 +562,15 @@ impl Reconciler {
                         if !active_sets.sets.is_empty() {
                             mode["sets"] = json!(active_sets.sets);
                         }
+                        let coverage = self.pods.as_ref().map(|source| {
+                            let (synced, expected) = source.expected_pods(&key.0, &key.1);
+                            evaluate_coverage(
+                                effective, &expected, synced, &pulls, window_ms, now_ms,
+                            )
+                        });
+                        if let Some(cov) = coverage {
+                            mode["coverage"] = cov.to_json();
+                        }
                         let discovery_pods = status["pods"].as_u64().unwrap_or(0);
                         computed.insert(
                             key.clone(),
@@ -535,7 +580,11 @@ impl Reconciler {
                                 mock: mock_status,
                                 pods: found.pods,
                                 other_pods: found.other_pods,
+                                instances: found.instances,
+                                other_instances: found.other_instances,
+                                has_vm,
                                 discovery_pods,
+                                coverage,
                             },
                         );
                     }
@@ -566,11 +615,17 @@ impl Reconciler {
             .iter()
             .filter_map(|(key, found)| {
                 let ready = *ready.get(key)?;
-                Some(
-                    ready
+                let missing = match found.coverage.filter(|c| c.state != CoverageState::Unknown) {
+                    Some(cov) => cov.uninjected.max(
+                        ready
+                            .saturating_sub(cov.active)
+                            .saturating_sub(cov.other_mode),
+                    ),
+                    None => ready
                         .saturating_sub(found.pods)
                         .saturating_sub(found.other_pods),
-                )
+                };
+                Some(missing)
             })
             .sum();
         self.metrics
@@ -592,8 +647,12 @@ impl Reconciler {
                 mode: self.cache.effective(&key.0, &key.1).mode(),
                 pods: found.pods,
                 other_pods: found.other_pods,
+                instances: found.instances,
+                other_instances: found.other_instances,
+                vm: found.has_vm,
                 ready_replicas,
                 discovery_pods: found.discovery_pods,
+                coverage: found.coverage,
                 generation: target.generation,
                 cached: cached.as_ref(),
                 now_ms,

@@ -60,6 +60,37 @@ impl Refusal {
     }
 }
 
+/// The outcome of a discovery sample during the bounded merge (spec §7.3, §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SampleResult {
+    /// A new sample present after union with the stored report.
+    Observed,
+    /// A new sample kept after all limits run.
+    Retained,
+    /// A new sample dropped because of the sample byte budget.
+    DroppedBudget,
+    /// A new sample dropped because its endpoint exceeded `max_endpoints`.
+    DroppedEndpointLimit,
+    /// A new sample dropped because its outbound scope exceeded `max_authorities`.
+    DroppedAuthorityLimit,
+    /// An already-stored sample displaced by an authority, endpoint or budget limit.
+    Evicted,
+}
+
+impl SampleResult {
+    /// The `result` label of `mimic_store_samples_total`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Retained => "retained",
+            Self::DroppedBudget => "dropped_budget",
+            Self::DroppedEndpointLimit => "dropped_endpoint_limit",
+            Self::DroppedAuthorityLimit => "dropped_authority_limit",
+            Self::Evicted => "evicted",
+        }
+    }
+}
+
 /// The merged report and what the limits cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bounded {
@@ -68,6 +99,8 @@ pub struct Bounded {
     pub refused: BTreeMap<Refusal, u64>,
     /// Stored endpoints and samples that were dropped to make room.
     pub evicted: BTreeMap<Kind, u64>,
+    /// Per-direction sample accounting across all stages of the bounded merge.
+    pub samples: BTreeMap<(Direction, SampleResult), u64>,
 }
 
 /// A status class (`1xx` … `5xx`) of an endpoint: the unit that eviction never empties.
@@ -139,22 +172,43 @@ fn bounded<E>(
         report: Report::new(None),
         refused: BTreeMap::new(),
         evicted: BTreeMap::new(),
+        samples: BTreeMap::new(),
     };
-    limit_authorities(
-        &mut report,
-        limits.max_authorities,
-        &stored_authorities,
-        &mut out,
-    );
     let mut stored_hashes: BTreeMap<EndpointKey, BTreeSet<u64>> = BTreeMap::new();
     for (key, hashes) in held {
         if let Some(routed) = report.route(&key) {
             stored_hashes.entry(routed).or_default().extend(hashes);
         }
     }
-
+    for key in report.endpoint_keys() {
+        let known = stored_hashes.get(&key);
+        if let Some(stats) = report.stats_at(&key) {
+            for (hash, _) in stats.samples().iter() {
+                if !known.is_some_and(|k| k.contains(&hash)) {
+                    bump(&mut out.samples, (key.0, SampleResult::Observed));
+                }
+            }
+        }
+    }
+    limit_authorities(
+        &mut report,
+        limits.max_authorities,
+        &stored_authorities,
+        &stored_hashes,
+        &mut out,
+    );
     limit_endpoints(&mut report, limits.max_endpoints, &stored_hashes, &mut out);
     limit_samples(&mut report, limits.sample_budget, &stored_hashes, &mut out);
+    for key in report.endpoint_keys() {
+        let known = stored_hashes.get(&key);
+        if let Some(stats) = report.stats_at(&key) {
+            for (hash, _) in stats.samples().iter() {
+                if !known.is_some_and(|k| k.contains(&hash)) {
+                    bump(&mut out.samples, (key.0, SampleResult::Retained));
+                }
+            }
+        }
+    }
     out.report = report;
     Ok(out)
 }
@@ -165,6 +219,7 @@ fn limit_authorities(
     report: &mut Report,
     max: usize,
     stored: &BTreeSet<ScopeKey>,
+    stored_hashes: &BTreeMap<EndpointKey, BTreeSet<u64>>,
     out: &mut Bounded,
 ) {
     let mut ranks: Vec<_> = report
@@ -176,7 +231,29 @@ fn limit_authorities(
         return;
     }
     ranks.sort();
+    let endpoint_keys = report.endpoint_keys();
     for (_, new, key) in ranks.drain(max..) {
+        for ep in endpoint_keys
+            .iter()
+            .filter(|ep| ep.0 == Direction::Outbound && ep.1 == key)
+        {
+            let known = stored_hashes.get(ep);
+            if let Some(stats) = report.stats_at(ep) {
+                for (hash, _) in stats.samples().iter() {
+                    if known.is_some_and(|k| k.contains(&hash)) {
+                        bump(
+                            &mut out.samples,
+                            (Direction::Outbound, SampleResult::Evicted),
+                        );
+                    } else {
+                        bump(
+                            &mut out.samples,
+                            (Direction::Outbound, SampleResult::DroppedAuthorityLimit),
+                        );
+                    }
+                }
+            }
+        }
         report.remove_authority(&key);
         if new {
             bump(&mut out.refused, Refusal::AuthorityLimit);
@@ -210,6 +287,19 @@ fn limit_endpoints(
         }
         ranks.sort();
         for (_, new, _, _, key) in ranks.drain(max..) {
+            let known = stored.get(&key);
+            if let Some(stats) = report.stats_at(&key) {
+                for (hash, _) in stats.samples().iter() {
+                    if known.is_some_and(|k| k.contains(&hash)) {
+                        bump(&mut out.samples, (key.0, SampleResult::Evicted));
+                    } else {
+                        bump(
+                            &mut out.samples,
+                            (key.0, SampleResult::DroppedEndpointLimit),
+                        );
+                    }
+                }
+            }
             report.remove_endpoint(&key);
             if new {
                 bump(&mut out.refused, Refusal::EndpointLimit);
@@ -340,6 +430,7 @@ fn limit_samples(
         }
         if !room {
             bump(&mut out.refused, Refusal::Budget);
+            bump(&mut out.samples, (pair.0.0, SampleResult::DroppedBudget));
             continue;
         }
         dropped.extend(undo.into_iter().map(|(from, evict, _)| (from, evict)));
@@ -350,10 +441,13 @@ fn limit_samples(
 
     for (pair, hash) in dropped {
         bump(&mut out.evicted, Kind::Sample);
-        if admitted.remove(&(pair.clone(), hash)).is_none()
-            && let Some(stats) = report.stats_at_mut(&pair.0)
-        {
-            stats.samples_mut().remove(hash);
+        if admitted.remove(&(pair.clone(), hash)).is_some() {
+            bump(&mut out.samples, (pair.0.0, SampleResult::DroppedBudget));
+        } else {
+            bump(&mut out.samples, (pair.0.0, SampleResult::Evicted));
+            if let Some(stats) = report.stats_at_mut(&pair.0) {
+                stats.samples_mut().remove(hash);
+            }
         }
     }
     for (((key, _), hash), sample) in admitted {

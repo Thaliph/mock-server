@@ -19,8 +19,8 @@ use base64::Engine;
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
 use mimic_core::inject::{
-    Decision, InjectConfig, JsonPatchOp, NamespaceMode, SkipReason, TlsWiring, decide,
-    deployment_of, patch,
+    Decision, InjectConfig, JsonPatchOp, NamespaceMode, SkipReason, TlsWiring, Untouched, decide,
+    deployment_of, has_mark, patch, uninjected_patch,
 };
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -35,9 +35,6 @@ use crate::workloads::WorkloadCache;
 
 /// Largest `AdmissionReview` accepted (the API server's own limit is 3 MiB).
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
-
-/// Annotation recording why a pod was not injected.
-const SKIPPED_ANNOTATION: &str = "mimic.platform.io/skipped";
 
 type Labels = Vec<(String, String)>;
 
@@ -244,17 +241,15 @@ impl Admission {
             }
             Err(failure) => {
                 self.record(namespace, name, "", "fallback", failure.reason);
-                allowed(uid, &[skip_patch(pod, SkipReason::Unavailable)])
+                let skipped = Some(SkipReason::Unavailable);
+                allowed(uid, &uninjected_patch(pod, skipped, self.inject.mesh))
             }
         }
     }
 
     fn admit(&self, mode: NamespaceMode, namespace: &str, pod: &Pod) -> Result<Outcome, Failure> {
-        if mode == NamespaceMode::Selected && !self.cache.is_synced() {
-            return Err(Failure {
-                reason: "cache-not-synced",
-            });
-        }
+        // Read before the decision, which can else use a cache that is not synced yet.
+        let synced = self.cache.is_synced();
         let decision = decide(
             pod,
             namespace,
@@ -262,6 +257,12 @@ impl Admission {
             mode,
             |deployment| self.cache.has(namespace, deployment),
         );
+        let disabled = decision == Decision::Untouched(Untouched::PodDisabled);
+        if mode == NamespaceMode::Selected && !synced && !disabled {
+            return Err(Failure {
+                reason: "cache-not-synced",
+            });
+        }
         Ok(match decision {
             Decision::Inject { deployment } => {
                 let tls = self.wiring(namespace, &deployment)?;
@@ -275,13 +276,19 @@ impl Admission {
                 }
             }
             Decision::Skip { reason, deployment } => Outcome {
-                patch: vec![skip_patch(pod, reason)],
+                patch: uninjected_patch(pod, Some(reason), self.inject.mesh),
                 deployment: deployment.unwrap_or_default(),
                 result: "skipped",
                 reason: reason.as_str(),
             },
             Decision::Untouched(reason) => Outcome {
-                patch: Vec::new(),
+                patch: match reason {
+                    Untouched::ExcludedNamespace | Untouched::PodDisabled => Vec::new(),
+                    Untouched::NotSelected if !has_mark(pod) => Vec::new(),
+                    Untouched::NotSelected | Untouched::AlreadyInjected => {
+                        uninjected_patch(pod, None, self.inject.mesh)
+                    }
+                },
                 deployment: deployment_of(pod).unwrap_or_default(),
                 result: "skipped",
                 reason: reason.as_str(),
@@ -302,16 +309,20 @@ impl Admission {
             .roots
             .get(&seed, namespace, deployment)
             .map_err(|_| Failure { reason: "root" })?;
-        let effective = self.cache.effective(namespace, deployment);
+        let (effective, discovery_until) =
+            self.cache.effective_with_deadline(namespace, deployment);
         Ok(TlsWiring {
             root_pem: root.to_string(),
             exclude: self.cache.exclude(namespace, deployment),
-            redact: self.cache.redact(namespace, deployment),
+            redact: self.cache.redact_of_pod(namespace, deployment),
+            paths: self.cache.paths_of_pod(namespace, deployment),
             controller_ca: controller_ca.to_string(),
             mode: effective.mode().to_string(),
             latency_factor: effective.factor_text(),
             mock_passthrough: effective.passthrough,
             mock_tcp: effective.tcp,
+            mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
+            discovery_until,
         })
     }
 
@@ -379,26 +390,6 @@ fn allowed(uid: &str, patch: &[JsonPatchOp]) -> Option<Value> {
 
 fn review_of(response: Value) -> Value {
     json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response})
-}
-
-/// The `skipped` annotation, the only change made to a skipped pod.
-fn skip_patch(pod: &Pod, reason: SkipReason) -> JsonPatchOp {
-    if pod.metadata.annotations.is_some() {
-        JsonPatchOp {
-            op: "add",
-            path: format!(
-                "/metadata/annotations/{}",
-                SKIPPED_ANNOTATION.replace('/', "~1")
-            ),
-            value: json!(reason.as_str()),
-        }
-    } else {
-        JsonPatchOp {
-            op: "add",
-            path: "/metadata/annotations".into(),
-            value: json!({ SKIPPED_ANNOTATION: reason.as_str() }),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -479,6 +470,16 @@ pub(crate) mod tests {
         seeded: bool,
         with_ca: bool,
     ) -> (Arc<Admission>, Arc<Metrics>, Arc<SeedSlot>) {
+        admission_with(cache, seeded, with_ca, false)
+    }
+
+    /// Like [`admission_of`], with the mesh on or off.
+    fn admission_with(
+        cache: WorkloadCache,
+        seeded: bool,
+        with_ca: bool,
+        mesh: bool,
+    ) -> (Arc<Admission>, Arc<Metrics>, Arc<SeedSlot>) {
         let mut metrics = Metrics::new("controller", "test");
         let seed = Arc::new(SeedSlot::new());
         if seeded {
@@ -502,6 +503,7 @@ pub(crate) mod tests {
                 controller_url: "https://mimic.mimic-system.svc:8444".into(),
                 load_enabled: false,
                 mesh_env: Vec::new(),
+                mesh,
             },
             cache: Arc::new(cache),
             seed: seed.clone(),
@@ -742,6 +744,7 @@ pub(crate) mod tests {
                 max_connections: 256,
                 request_timeout: std::time::Duration::from_secs(5),
                 idle_timeout: crate::tls::IDLE_TIMEOUT,
+                drain_kept_alive: false,
             },
             std::time::Duration::from_secs(2),
             async move {
@@ -751,7 +754,7 @@ pub(crate) mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = Arc::new(mimic_mesh_tls::ring_provider());
         let client = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1156,6 +1159,52 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn pth_06_a_pod_gets_the_declared_paths_of_its_deployment() {
+        let cache = WorkloadCache::synced_with_settings(&[
+            ("shop", "w1", "shop", &[], &[]),
+            ("shop", "w2", "other", &[], &[]),
+        ]);
+        cache.set_paths("shop", "w1", vec!["/search".into(), "/p/{sku}".into()]);
+        cache.set_paths("shop", "w2", vec!["/not-mine".into()]);
+        let (router, _, _) = setup_cache(cache, true);
+        let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+        assert_eq!(
+            sidecar_env(&out)["MIMIC_DISCOVERY_PATHS"],
+            "/p/{sku},/search"
+        );
+    }
+
+    #[tokio::test]
+    async fn dsc_24_a_pod_gets_the_union_of_more_than_64_names() {
+        let names: Vec<String> = (0..64).map(|i| format!("name-{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (router, _, _) = setup_tls_redact(
+            &[
+                ("shop", "w1", "shop", &[], &names),
+                ("shop", "w2", "shop", &[], &["other"]),
+            ],
+            true,
+        );
+        let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+        assert_eq!(
+            sidecar_env(&out)["MIMIC_DISCOVERY_REDACT_NAMES"],
+            format!("{},other", names.join(","))
+        );
+    }
+
+    #[tokio::test]
+    async fn dsc_24_a_pod_gets_at_most_1024_names() {
+        let names: Vec<String> = (0..1025).map(|i| format!("n{i:04}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (router, _, _) = setup_tls_redact(&[("shop", "w1", "shop", &[], &names)], true);
+        let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+        assert_eq!(
+            sidecar_env(&out)["MIMIC_DISCOVERY_REDACT_NAMES"],
+            names[..1024].join(",")
+        );
+    }
+
+    #[tokio::test]
     async fn mck_01_sidecar_gets_the_effective_mode_of_its_own_deployment() {
         use crate::workloads::MockSettings;
         let cache = WorkloadCache::synced_with_settings(&[
@@ -1353,6 +1402,11 @@ pub(crate) mod tests {
                 "value": "unavailable",
             })]
         );
+        // The pod has the annotation: there is nothing to change.
+        annotated["metadata"]["annotations"]["mimic.platform.io/skipped"] = json!("unavailable");
+        let body = review("d", "shop", &annotated);
+        let out = admit(&router, "/inject/namespace", body).await;
+        assert_eq!(out["response"], json!({"uid": "d", "allowed": true}));
     }
 
     /// One admission that cannot be answered with a decision: the answer, the line and the
@@ -1498,6 +1552,298 @@ pub(crate) mod tests {
                     .contains(CANARY)
             );
             assert!(!text.contains(CANARY));
+        }
+    }
+
+    // ---- marks (spec §7.13 "Marks", MTL-56) ----
+
+    const MARK: &str = "mimic.platform.io/mesh-application";
+    const RECEIVER: &str = "mimic.platform.io/mesh-tls";
+    const SKIPPED: &str = "mimic.platform.io/mesh-skipped";
+
+    /// The answer for `object`, with the mesh on or off and the seed loaded or not: the patch
+    /// (empty when there is none) and the pod after it.
+    async fn marks_of(path: &str, object: &Value, mesh: bool, seeded: bool) -> (Value, Value) {
+        let cache = WorkloadCache::synced_with_settings(&[]);
+        marks_with(cache, path, object, mesh, seeded).await
+    }
+
+    async fn marks_with(
+        cache: WorkloadCache,
+        path: &str,
+        object: &Value,
+        mesh: bool,
+        seeded: bool,
+    ) -> (Value, Value) {
+        let (admission, _, _) = admission_with(cache, seeded, true, mesh);
+        let out = admit(&router(admission), path, review("marks", "shop", object)).await;
+        assert_eq!(out["response"]["allowed"], true);
+        let ops = match out["response"].get("patch") {
+            Some(_) => json!(patch_of(&out)),
+            None => json!([]),
+        };
+        let mut patched = object.clone();
+        let patch: json_patch::Patch = serde_json::from_value(ops.clone()).unwrap();
+        json_patch::patch(&mut patched, &patch).unwrap();
+        (ops, patched)
+    }
+
+    /// `object` with the two marks, as a user can write them.
+    fn with_marks(mut object: Value) -> Value {
+        object["metadata"]["labels"][RECEIVER] = json!("1");
+        object["metadata"]["annotations"][MARK] = json!("pay");
+        object
+    }
+
+    #[tokio::test]
+    async fn mtl_56_the_webhook_writes_the_mark_and_a_second_call_changes_nothing() {
+        let path = "/inject/namespace";
+        let (_, first) = marks_of(path, &with_marks(pod()), true, true).await;
+        assert_eq!(
+            first["metadata"]["annotations"][MARK], "shop",
+            "webhook writes application mark"
+        );
+        assert_eq!(
+            first["metadata"]["labels"][RECEIVER], "1",
+            "webhook writes receiver mark"
+        );
+        assert_eq!(
+            marks_of(path, &first, true, true).await.0,
+            json!([]),
+            "second call changes nothing"
+        );
+        // Another webhook changes the label after the first call.
+        let mut changed = first.clone();
+        changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("pay");
+        let (ops, second) = marks_of(path, &changed, true, true).await;
+        assert_eq!(
+            ops.as_array().unwrap().len(),
+            1,
+            "only the application mark changes"
+        );
+        assert_eq!(
+            second["metadata"]["annotations"][MARK], "pay",
+            "updated application mark"
+        );
+        assert_eq!(
+            second["metadata"]["labels"][RECEIVER], "1",
+            "receiver mark stays 1"
+        );
+        changed["metadata"]["annotations"][MARK] = json!("pay");
+        assert_eq!(second, changed, "rest of pod stays identical");
+    }
+
+    #[tokio::test]
+    async fn mtl_56_a_pod_that_gets_no_sidecar_loses_the_marks_of_the_user() {
+        // Skipped, and the fallback while the seed is not loaded.
+        for (seeded, reason) in [(true, "host-network"), (false, "unavailable")] {
+            let mut object = pod();
+            if seeded {
+                object["spec"]["hostNetwork"] = json!(true);
+            }
+            let mut want = object.clone();
+            want["metadata"]["annotations"] = json!({"mimic.platform.io/skipped": reason});
+            let (_, patched) =
+                marks_of("/inject/namespace", &with_marks(object), true, seeded).await;
+            assert_eq!(patched, want, "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mtl_56_ha_03_the_fallback_keeps_its_reason_and_the_mark_of_a_pod_without_annotations()
+    {
+        // Two operations that each add the whole map would lose the reason.
+        let mut object = pod();
+        object["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        let cache = WorkloadCache::new();
+        let (ops, _) = marks_with(cache, "/inject/workload", &object, true, true).await;
+        assert_eq!(
+            ops,
+            json!([
+                {
+                    "op": "add",
+                    "path": "/metadata/annotations",
+                    "value": {
+                        "mimic.platform.io/mesh-application": "shop",
+                        "mimic.platform.io/skipped": "unavailable",
+                    },
+                },
+                {
+                    "op": "add",
+                    "path": "/metadata/labels/mimic.platform.io~1mesh-tls",
+                    "value": "1",
+                },
+            ]),
+            "fallback adds both annotations and receiver mark"
+        );
+    }
+
+    #[tokio::test]
+    async fn mtl_56_a_second_call_keeps_mesh_skipped_and_the_mark_in_agreement() {
+        let path = "/inject/namespace";
+        let (_, valid) = marks_of(path, &pod(), true, true).await;
+        // Another webhook writes a wrong label, then a right one.
+        let mut changed = valid.clone();
+        changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("Pay");
+        let (_, wrong) = marks_of(path, &changed, true, true).await;
+        assert_eq!(
+            wrong["metadata"]["annotations"][SKIPPED], "invalid-application",
+            "invalid label sets mesh-skipped"
+        );
+        assert_eq!(
+            wrong["metadata"]["annotations"].get(MARK),
+            None,
+            "invalid label removes application mark"
+        );
+        assert_eq!(
+            wrong["metadata"]["labels"].get(RECEIVER),
+            None,
+            "invalid label removes receiver mark"
+        );
+        assert_eq!(
+            marks_of(path, &wrong, true, true).await.0,
+            json!([]),
+            "second call on invalid label is empty"
+        );
+        let mut changed = wrong.clone();
+        changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("pay");
+        let (_, right) = marks_of(path, &changed, true, true).await;
+        assert_eq!(
+            right["metadata"]["annotations"][MARK], "pay",
+            "valid label restores application mark"
+        );
+        assert_eq!(
+            right["metadata"]["labels"][RECEIVER], "1",
+            "valid label restores receiver mark"
+        );
+        assert_eq!(
+            right["metadata"]["annotations"].get(SKIPPED),
+            None,
+            "valid label removes mesh-skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn mtl_35_webhook_sets_receiver_mark_env_readiness_probe_and_plain_probes() {
+        let mut object = pod();
+        object["spec"]["containers"][0]["readinessProbe"] = json!({
+            "tcpSocket": {"port": "missing"}
+        });
+        object["spec"]["containers"][0]["lifecycle"] = json!({
+            "postStart": {"httpGet": {"port": 8080, "path": "/ok"}}
+        });
+        let (_, patched) = marks_of("/inject/namespace", &object, true, true).await;
+        assert_eq!(
+            patched["metadata"]["annotations"][MARK], "shop",
+            "application mark present"
+        );
+        assert_eq!(
+            patched["metadata"]["labels"][RECEIVER], "1",
+            "receiver mark present"
+        );
+        assert_eq!(
+            patched["metadata"]["annotations"]["mimic.platform.io/plain-probes"],
+            "app/postStart,app/readiness",
+            "plain-probes lists unresolved probe and hook"
+        );
+        let sidecar = &patched["spec"]["initContainers"][1];
+        assert!(
+            sidecar["env"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"name": "MIMIC_MESH_TLS", "value": "off"})),
+            "sidecar gets MIMIC_MESH_TLS"
+        );
+        assert_eq!(
+            sidecar["readinessProbe"],
+            json!({
+                "httpGet": {"path": "/readyz/mesh", "port": 15100},
+                "periodSeconds": 2,
+            }),
+            "sidecar gets /readyz/mesh readinessProbe"
+        );
+    }
+
+    #[tokio::test]
+    async fn mtl_56_a_pod_that_is_not_selected_keeps_no_false_mark() {
+        // No MimicWorkload names the Deployment. The policy would refuse the pod with its marks.
+        let path = "/inject/workload";
+        assert_eq!(marks_of(path, &pod(), true, true).await.0, json!([]));
+        let mut want = pod();
+        want["metadata"]["annotations"] = json!({});
+        assert_eq!(marks_of(path, &with_marks(pod()), true, true).await.1, want);
+        for (map, key) in [("annotations", MARK), ("labels", RECEIVER)] {
+            let mut one = pod();
+            one["metadata"][map][key] = json!("1");
+            let (_, patched) = marks_of(path, &one, true, true).await;
+            assert_eq!(patched["metadata"][map].get(key), None, "{key}");
+        }
+        // A copy that kept its sidecar gets both marks of its own application.
+        let mut copy = with_marks(pod());
+        copy["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        let (_, patched) = marks_of(path, &copy, true, true).await;
+        assert_eq!(
+            patched["metadata"]["annotations"][MARK], "shop",
+            "copy gets its application mark"
+        );
+        assert_eq!(
+            patched["metadata"]["labels"][RECEIVER], "1",
+            "copy keeps receiver mark 1"
+        );
+        // Without a mark, the webhook does not write one: the pod is out of scope.
+        let mut unmarked = pod();
+        unmarked["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        assert_eq!(marks_of(path, &unmarked, true, true).await.0, json!([]));
+    }
+
+    #[tokio::test]
+    async fn mtl_56_the_webhook_leaves_the_marks_of_a_disabled_pod() {
+        let mut disabled = with_marks(pod());
+        disabled["metadata"]["labels"]["mimic.platform.io/inject"] = json!("disabled");
+        for path in ["/inject/namespace", "/inject/workload"] {
+            let (ops, _) = marks_of(path, &disabled, true, true).await;
+            assert_eq!(ops, json!([]), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mtl_56_ha_04_a_disabled_pod_gets_no_patch_before_the_sync_of_the_cache() {
+        let mut disabled = with_marks(pod());
+        disabled["metadata"]["labels"]["mimic.platform.io/inject"] = json!("disabled");
+        let (router, metrics) = setup(false, &[]);
+        let body = review("d", "shop", &disabled);
+        let out = admit(&router, "/inject/workload", body).await;
+        assert_eq!(
+            out["response"],
+            json!({"uid": "d", "allowed": true}),
+            "the label decides, the cache is not necessary"
+        );
+        let text = metrics.encode();
+        let skipped = r#"{result="skipped",reason="pod-disabled"} 1"#;
+        assert!(text.contains(skipped));
+        assert!(!text.contains(r#"result="fallback""#));
+    }
+
+    #[tokio::test]
+    async fn mtl_56_with_the_mesh_off_the_webhook_changes_no_mark() {
+        let mut host = with_marks(pod());
+        host["spec"]["hostNetwork"] = json!(true);
+        let mut injected = with_marks(pod());
+        injected["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        for (case, object, seeded) in [
+            ("injected now", with_marks(pod()), true),
+            ("skipped", host, true),
+            ("already injected", injected, true),
+            ("fallback", with_marks(pod()), false),
+            ("not selected", with_marks(pod()), true),
+        ] {
+            let path = match case {
+                "not selected" => "/inject/workload",
+                _ => "/inject/namespace",
+            };
+            let (_, patched) = marks_of(path, &object, false, seeded).await;
+            assert_eq!(patched["metadata"]["annotations"][MARK], "pay", "{case}");
+            assert_eq!(patched["metadata"]["labels"][RECEIVER], "1", "{case}");
         }
     }
 }

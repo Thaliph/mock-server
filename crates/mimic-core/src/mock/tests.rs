@@ -678,6 +678,8 @@ fn mck_04_a_miss_is_599_and_nothing_else() {
         Miss::Connect,
         Miss::Upgrade,
         Miss::Overload,
+        Miss::NoMatch,
+        Miss::ModeUnknown,
     ] {
         let r = miss.response();
         assert_eq!(r.status, 599);

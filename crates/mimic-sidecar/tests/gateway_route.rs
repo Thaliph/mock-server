@@ -1,6 +1,6 @@
 //! GW-53, GW-54, GW-55: gateway hostname/path routing, weighted P2C backends, error answers,
 //! mesh retries, ClusterIP fallback, timeouts, mirrors, faults, circuit breaker, trusted refusals,
-//! and stale view fallback (spec §7.10).
+//! and stale view fallback (spec §7.10). TRC-04: the trace fields of the application (§4.2).
 
 mod common;
 #[path = "common/mesh_api.rs"]
@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::gateway_rig::free_port;
-use common::{capture_logs, closed_port, h2_client};
+use common::trace::{
+    Proto, REQUEST, Refusals, TracePod, assert_answered, call, fields, trace_fields,
+};
+use common::{capture_logs, closed_port, h2_client, until};
 use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
@@ -233,6 +236,7 @@ impl Rig {
             controller: Some(GatewayController {
                 url: format!("https://{}", api.addr),
                 ca: api.ca_pem.clone(),
+                server_name: None,
                 token_file: auth_file,
                 gateway_name: "web".into(),
             }),
@@ -283,6 +287,16 @@ impl Drop for Rig {
 }
 
 async fn http1_get(port: u16, host: &str, path: &str) -> (u16, hyper::HeaderMap, Bytes) {
+    http1_get_with(port, host, path, 0).await
+}
+
+/// As `http1_get`, with one more field of `size` bytes.
+async fn http1_get_with(
+    port: u16,
+    host: &str,
+    path: &str,
+    size: usize,
+) -> (u16, hyper::HeaderMap, Bytes) {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -295,6 +309,7 @@ async fn http1_get(port: u16, host: &str, path: &str) -> (u16, hyper::HeaderMap,
     });
     let req = Request::get(path)
         .header(hyper::header::HOST, host)
+        .header("x-pad", "a".repeat(size))
         .body(Full::new(Bytes::new()))
         .unwrap();
     let res = sender.send_request(req).await.unwrap();
@@ -338,6 +353,7 @@ async fn gw_53_hostname_routing_h1_and_h2_preserves_host_and_hot_reloads_view() 
             p,
             vec![
                 ListenerView {
+                    certificates: None,
                     hostname: "api.example.com".into(),
                     name: "api".into(),
                     routes: vec![GatewayRouteView {
@@ -350,6 +366,7 @@ async fn gw_53_hostname_routing_h1_and_h2_preserves_host_and_hot_reloads_view() 
                     }],
                 },
                 ListenerView {
+                    certificates: None,
                     hostname: "*.example.com".into(),
                     name: "wild".into(),
                     routes: vec![GatewayRouteView {
@@ -362,6 +379,7 @@ async fn gw_53_hostname_routing_h1_and_h2_preserves_host_and_hot_reloads_view() 
                     }],
                 },
                 ListenerView {
+                    certificates: None,
                     hostname: "*".into(),
                     name: "any".into(),
                     routes: vec![GatewayRouteView {
@@ -379,8 +397,11 @@ async fn gw_53_hostname_routing_h1_and_h2_preserves_host_and_hot_reloads_view() 
             format: FORMAT,
             gateway: "shop/web".into(),
             generations: BTreeMap::from([("gateway/shop/web@u1".into(), gen_n)]),
+            identities: None,
             listeners,
+            pending: None,
             services,
+            tls: None,
         }
         .to_json()
     };
@@ -468,9 +489,11 @@ async fn gw_54_weights_p2c_distribution_and_error_answers_no_endpoint_no_backend
             format: FORMAT,
             gateway: "shop/web".into(),
             generations: BTreeMap::from([("gateway/shop/web@u1".into(), 2)]),
+            identities: None,
             listeners: BTreeMap::from([(
                 p,
                 vec![ListenerView {
+                    certificates: None,
                     hostname: "*".into(),
                     name: "http".into(),
                     routes: vec![GatewayRouteView {
@@ -494,6 +517,7 @@ async fn gw_54_weights_p2c_distribution_and_error_answers_no_endpoint_no_backend
                     }],
                 }],
             )]),
+            pending: None,
             services: BTreeMap::from([
                 (
                     "shop/a".into(),
@@ -513,6 +537,7 @@ async fn gw_54_weights_p2c_distribution_and_error_answers_no_endpoint_no_backend
                     ),
                 ),
             ]),
+            tls: None,
         }
         .to_json()
     };
@@ -569,6 +594,10 @@ async fn gw_54_weights_p2c_distribution_and_error_answers_no_endpoint_no_backend
             "mimic_mesh_endpoint_requests_total{{backend=\"shop/a:80\",endpoint=\"{pod}\",status_class=\"2xx\"}}"
         );
         assert!(metrics.contains(&needle), "missing {needle}");
+    }
+    for (backend, reason) in [("none", "no-backend"), ("invalid", "invalid-backend")] {
+        let labels = format!("backend=\"{backend}\",status_class=\"5xx\",reason=\"{reason}\"");
+        assert!(metrics.contains(&labels), "missing {labels}");
     }
 }
 
@@ -725,9 +754,11 @@ async fn gw_55_mesh_client_retries_clusterip_fallback_timeout_mirror_fault_break
             format: FORMAT,
             gateway: "shop/web".into(),
             generations: BTreeMap::from([("gateway/shop/web@u1".into(), gen_n)]),
+            identities: None,
             listeners: BTreeMap::from([(
                 p,
                 vec![ListenerView {
+                    certificates: None,
                     hostname: "*".into(),
                     name: "http".into(),
                     routes: vec![GatewayRouteView {
@@ -737,7 +768,9 @@ async fn gw_55_mesh_client_retries_clusterip_fallback_timeout_mirror_fault_break
                     }],
                 }],
             )]),
+            pending: None,
             services: services.clone(),
+            tls: None,
         }
         .to_json()
     };
@@ -783,6 +816,16 @@ async fn gw_55_mesh_client_retries_clusterip_fallback_timeout_mirror_fault_break
         assert!(Instant::now() < wait_m, "mirror did not fire");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
+    // The gateway does not send a copy of a very large head (its memory budget).
+    let copies = mirror.hits.load(Ordering::SeqCst);
+    let (st, _, body) = http1_get_with(rig.port, "a.example.com", "/mirror", 17 * 1024).await;
+    assert_eq!((st, &body[..]), (200, &b"live"[..]));
+    assert!(rig.metrics.encode().contains(
+        "mimic_mesh_mirrored_total{backend=\"shop/mirror:80\",result=\"skipped_limit\"} 1"
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(mirror.hits.load(Ordering::SeqCst), copies);
 
     // 100% abort fault -> 503 fault-injected.
     let (st, hdr, _) = http1_get(rig.port, "a.example.com", "/abort").await;
@@ -834,4 +877,83 @@ async fn gw_55_mesh_client_retries_clusterip_fallback_timeout_mirror_fault_break
         ),
         "{metrics}"
     );
+}
+
+#[tokio::test]
+async fn trc_04_trace_fields_cross_the_gateway_with_a_retry_a_header_change_and_a_mirror() {
+    let _logs = capture_logs();
+    for proto in Proto::ALL {
+        let refusals = Refusals::default();
+        let pods = [
+            TracePod::start_with(proto, refusals.clone(), None).await,
+            TracePod::start_with(proto, refusals.clone(), None).await,
+        ];
+        let copy = TracePod::start(proto).await;
+        let (a, b, c) = (vip(1, 8080), vip(2, 8080), vip(3, 8080));
+        let redirect = BTreeMap::from([(a, pods[0].addr), (b, pods[1].addr), (c, copy.addr)]);
+        let mut traced = rule(
+            vec![prefix_match("/")],
+            vec![backend_ref("shop/cart", 80, 1)],
+        );
+        traced.filters = Some(
+            serde_json::from_value(json!({
+                "mirrors": [{"denominator": 1, "numerator": 1, "port": 80, "service": "shop/copy"}],
+                "requestHeaders": {"remove": ["x-debug"], "set": [{"name": "x-env", "value": "prod"}]}
+            }))
+            .unwrap(),
+        );
+        let port = free_port();
+        let view = GatewayView {
+            format: FORMAT,
+            gateway: "shop/web".into(),
+            generations: BTreeMap::from([("gateway/shop/web@u1".into(), 1)]),
+            identities: None,
+            listeners: BTreeMap::from([(
+                port,
+                vec![ListenerView {
+                    certificates: None,
+                    hostname: "*".into(),
+                    name: "http".into(),
+                    routes: vec![GatewayRouteView {
+                        hostnames: vec!["*".into()],
+                        name: "shop/trace".into(),
+                        rules: vec![traced],
+                    }],
+                }],
+            )]),
+            pending: None,
+            services: BTreeMap::from([
+                (
+                    "shop/cart".into(),
+                    svc_with_port(80, vec![], vec![a, b], defaults()),
+                ),
+                (
+                    "shop/copy".into(),
+                    svc_with_port(80, vec![], vec![c], defaults()),
+                ),
+            ]),
+            tls: None,
+        }
+        .to_json();
+        let (api, _tx) = mesh_api_live((view, "\"v1\"".into()), Duration::from_secs(30)).await;
+        let rig = Rig::start_on(port, &api, redirect, |_| {}).await;
+
+        refusals.refuse_next(&BTreeMap::from([(pods[0].addr, a), (pods[1].addr, b)]));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+            .await
+            .unwrap();
+        let got = call(tcp, proto, ("api.example.com", "/pkg.Cart/Get"), &REQUEST).await;
+        assert_answered(&got, proto, &format!("gateway, {proto:?}"));
+
+        for (n, pod) in pods.iter().enumerate() {
+            let seen = pod.seen();
+            assert_eq!(seen.len(), 1, "{proto:?}: the tries on pod {n}");
+            assert_eq!(trace_fields(&seen[0]), fields(&REQUEST), "{proto:?}: {n}");
+            assert_eq!(seen[0]["x-env"], "prod", "{proto:?}: the route changed it");
+            assert!(!seen[0].contains_key("x-debug"), "{proto:?}: removed");
+        }
+        until("the copy", || copy.seen().len() == 1).await;
+        let copied = trace_fields(&copy.seen()[0]);
+        assert_eq!(copied, fields(&REQUEST), "{proto:?}: the copy");
+    }
 }

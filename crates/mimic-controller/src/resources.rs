@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use futures::StreamExt;
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
-use kube::runtime::WatchStreamExt;
-use kube::runtime::watcher::{self, Event};
+use kube::api::{ApiResource, DynamicObject, GroupVersionKind};
+use kube::runtime::watcher::{Config, Event};
 use serde_json::{Value, json};
+
+use crate::lenient;
 
 /// The kinds the explorer links, in display order.
 pub const KINDS: [&str; 3] = ["MimicWorkload", "MimicLoadTest", "MimicConfig"];
@@ -30,6 +31,8 @@ pub struct Resource {
     pub conditions: Vec<Value>,
     /// `status.phase` of a `MimicLoadTest`.
     pub phase: Option<String>,
+    /// `status`, for `GET /v1/resources`: only in local mode, where no `kubectl` shows it.
+    pub status: Option<Value>,
 }
 
 /// Set by `kubectl apply`: a copy of the whole object, which a user may have put anything in.
@@ -91,6 +94,7 @@ impl Resource {
             spec,
             conditions,
             phase,
+            status: None,
         })
     }
 
@@ -135,8 +139,8 @@ pub struct Overview {
     pub namespace: String,
     pub deployment: String,
     pub mode: &'static str,
-    /// `(kind, name)` sorted by kind then name.
-    pub resources: Vec<(String, String)>,
+    /// `(kind, name, status)` sorted by kind then name.
+    pub resources: Vec<(String, String, Option<Value>)>,
 }
 
 #[derive(Default)]
@@ -223,9 +227,11 @@ impl ResourceCache {
                     _ => {}
                 }
             }
-            entry
-                .resources
-                .push((resource.kind.clone(), resource.name.clone()));
+            entry.resources.push((
+                resource.kind.clone(),
+                resource.name.clone(),
+                resource.status.clone(),
+            ));
         }
         found.into_values().collect()
     }
@@ -243,9 +249,7 @@ pub async fn watch(client: kube::Client, cache: Arc<ResourceCache>, kind: &'stat
         "v1alpha1",
         kind,
     ));
-    let api = Api::<DynamicObject>::all_with(client, &resource);
-    let mut events =
-        std::pin::pin!(watcher::watcher(api, watcher::Config::default()).default_backoff());
+    let mut events = std::pin::pin!(lenient::watch(client, &resource, Config::default()));
     let mut listing = Vec::new();
     while let Some(event) = events.next().await {
         match event {

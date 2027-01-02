@@ -8,7 +8,9 @@ pub mod observed;
 pub mod openapi;
 mod openapi_parts;
 pub mod overlay;
+pub mod paths;
 pub mod placeholder;
+pub mod policy;
 pub mod redact;
 pub mod report;
 pub mod sample;
@@ -42,7 +44,11 @@ mod tests_outbound_openapi;
 #[cfg(test)]
 mod tests_outbound_view;
 #[cfg(test)]
+mod tests_paths;
+#[cfg(test)]
 mod tests_plh;
+#[cfg(test)]
+mod tests_policy;
 #[cfg(test)]
 mod tests_pul;
 #[cfg(test)]

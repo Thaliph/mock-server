@@ -21,6 +21,18 @@ pub enum Class {
     C5xx,
 }
 
+impl Class {
+    /// The value of the label `result`, as in the results.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Class::C2xx => "2xx",
+            Class::C3xx => "3xx",
+            Class::C4xx => "4xx",
+            Class::C5xx => "5xx",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ErrorKind {
@@ -30,6 +42,20 @@ pub enum ErrorKind {
     Protocol,
     Refused,
     Unverified,
+}
+
+impl ErrorKind {
+    /// The value of the label `result`, as in the results.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ErrorKind::Timeout => "timeout",
+            ErrorKind::Connect => "connect",
+            ErrorKind::Reset => "reset",
+            ErrorKind::Protocol => "protocol",
+            ErrorKind::Refused => "refused",
+            ErrorKind::Unverified => "unverified",
+        }
+    }
 }
 
 /// A key of `mimicErrors`: one of [`Reason::trusted_inbound`], ordered and written as its
@@ -198,6 +224,98 @@ pub struct Row {
     pub mimic_errors: BTreeMap<MimicError, u64>,
     pub rps: u64,
     pub latency_micros: Latency,
+    /// Offered requests (`requests + missed`); omitted in legacy F11 summaries (#970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered: Option<u64>,
+    /// Successful `2xx` responses only (#970).
+    #[serde(rename = "useful2xx", default, skip_serializing_if = "Option::is_none")]
+    pub useful_2xx: Option<u64>,
+    /// `useful2xx * 1000 / elapsed_ms`, rounded (#970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub useful_rps: Option<u64>,
+    /// Sum of `mimicErrors` and `errors.refused` (#970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusals: Option<u64>,
+    /// Sum of non-refused `errors` and `statuses.5xx` (#970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_count: Option<u64>,
+    /// Sum of `statuses`, the exact count behind `latencyMicros` (#970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_responses: Option<u64>,
+}
+
+/// Failure thresholds of a `MimicLoadTest` run (spec §7.8, #970).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Thresholds {
+    pub max_refusal_percent: Option<u8>,
+    pub max_error_percent: Option<u8>,
+}
+
+/// A breached failure threshold (field name and counts only, never traffic values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThresholdBreach {
+    pub field: &'static str,
+    pub count: u64,
+    pub total: u64,
+    pub limit_percent: u8,
+}
+
+impl ThresholdBreach {
+    pub fn message(&self) -> String {
+        let pct = (u128::from(self.count) * 100 + u128::from(self.total / 2))
+            / u128::from(self.total.max(1));
+        format!(
+            "{} exceeded: {}% ({}/{}) > {}%",
+            self.field, pct, self.count, self.total, self.limit_percent
+        )
+    }
+}
+
+impl Thresholds {
+    /// Returns the first breached threshold using exact integer arithmetic (`count * 100 > total * limit`).
+    pub fn check(&self, row: &Row) -> Option<ThresholdBreach> {
+        let sent = row.requests;
+        if sent == 0 {
+            return None;
+        }
+        let refusals = row.refusals.unwrap_or_else(|| {
+            row.mimic_errors
+                .values()
+                .copied()
+                .fold(0u64, u64::saturating_add)
+                .saturating_add(row.errors.get(&ErrorKind::Refused).copied().unwrap_or(0))
+        });
+        let errors = row.error_count.unwrap_or_else(|| {
+            row.errors
+                .iter()
+                .filter(|(k, _)| **k != ErrorKind::Refused)
+                .map(|(_, v)| *v)
+                .fold(0u64, u64::saturating_add)
+                .saturating_add(row.statuses.get(&Class::C5xx).copied().unwrap_or(0))
+        });
+        if let Some(limit) = self.max_refusal_percent
+            && u128::from(refusals) * 100 > u128::from(sent) * u128::from(limit)
+        {
+            return Some(ThresholdBreach {
+                field: "spec.thresholds.maxRefusalPercent",
+                count: refusals,
+                total: sent,
+                limit_percent: limit,
+            });
+        }
+        if let Some(limit) = self.max_error_percent
+            && u128::from(errors) * 100 > u128::from(sent) * u128::from(limit)
+        {
+            return Some(ThresholdBreach {
+                field: "spec.thresholds.maxErrorPercent",
+                count: errors,
+                total: sent,
+                limit_percent: limit,
+            });
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,13 +359,38 @@ pub fn summary(plan: &Plan, pods: &[PodResults], elapsed_ms: u64) -> Summary {
     }
 }
 
-fn row(stats: &Stats, elapsed_ms: u64) -> Row {
-    let rps = if elapsed_ms == 0 {
+fn rate_per_sec(count: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 {
         0
     } else {
-        let n = u128::from(stats.requests) * 1000 + u128::from(elapsed_ms / 2);
+        let n = u128::from(count) * 1000 + u128::from(elapsed_ms / 2);
         u64::try_from(n / u128::from(elapsed_ms)).unwrap_or(u64::MAX)
-    };
+    }
+}
+
+fn row(stats: &Stats, elapsed_ms: u64) -> Row {
+    let rps = rate_per_sec(stats.requests, elapsed_ms);
+    let offered = stats.requests.saturating_add(stats.missed);
+    let useful_2xx = stats.statuses.get(&Class::C2xx).copied().unwrap_or(0);
+    let useful_rps = rate_per_sec(useful_2xx, elapsed_ms);
+    let refusals = stats
+        .mimic_errors
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add)
+        .saturating_add(stats.errors.get(&ErrorKind::Refused).copied().unwrap_or(0));
+    let error_count = stats
+        .errors
+        .iter()
+        .filter(|(k, _)| **k != ErrorKind::Refused)
+        .map(|(_, v)| *v)
+        .fold(0u64, u64::saturating_add)
+        .saturating_add(stats.statuses.get(&Class::C5xx).copied().unwrap_or(0));
+    let timed_responses = stats
+        .statuses
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add);
     Row {
         requests: stats.requests,
         missed: stats.missed,
@@ -261,5 +404,11 @@ fn row(stats: &Stats, elapsed_ms: u64) -> Row {
             p99: stats.latency.percentile(99),
             max: stats.latency.max(),
         },
+        offered: Some(offered),
+        useful_2xx: Some(useful_2xx),
+        useful_rps: Some(useful_rps),
+        refusals: Some(refusals),
+        error_count: Some(error_count),
+        timed_responses: Some(timed_responses),
     }
 }

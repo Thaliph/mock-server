@@ -13,8 +13,9 @@ use kube::api::DynamicObject;
 use mimic_core::mesh::input::{
     AbortSpec, AdmissionSpec, BackendRef, BreakerSpec, Config, DelaySpec, Destination, Endpoint,
     EndpointSlice, FaultSpec, GATEWAY_GROUP, GrantFrom, GrantTo, HeaderModifier, Mirror, NameMatch,
-    OutlierSpec, ParentRef, PathMatch, ReferenceGrant, RetryBudgetSpec, Route, RouteFilter,
-    RouteMatch, RouteRule, Service, ServicePort, SlicePort, Target, TargetKind, TargetPort,
+    OutlierSpec, ParentRef, PathMatch, Redirect, RedirectPath, ReferenceGrant, RetryBudgetSpec,
+    Route, RouteFilter, RouteMatch, RouteRule, Service, ServicePort, SlicePort, Target, TargetKind,
+    TargetPort,
 };
 use mimic_core::mesh::route::duration_ms;
 use serde_json::Value;
@@ -56,6 +57,7 @@ pub fn service(object: &KubeService) -> Option<(Key, Service)> {
                 port,
                 name: p.name.clone().filter(|n| !n.is_empty()),
                 target_port,
+                app_protocol: p.app_protocol.clone(),
             })
         })
         .collect();
@@ -105,12 +107,24 @@ pub fn slice(object: &KubeSlice) -> Option<(Key, EndpointSlice)> {
                 flag(|c| c.serving, true),
                 flag(|c| c.terminating, false),
             );
+            let pod = e.target_ref.as_ref().and_then(|r| {
+                if r.kind.as_deref() != Some("Pod") {
+                    return None;
+                }
+                let name = r.name.as_deref().filter(|s| !s.is_empty())?;
+                let uid = r.uid.as_deref().filter(|s| !s.is_empty())?;
+                Some(mimic_core::mesh::input::EndpointPod {
+                    name: name.to_string(),
+                    uid: uid.to_string(),
+                })
+            });
             e.addresses.iter().map(move |ip| Endpoint {
                 ip: ip.clone(),
                 ready,
                 serving,
                 terminating,
                 zone: e.zone.clone().filter(|z| !z.is_empty()),
+                pod: pod.clone(),
             })
         })
         .collect();
@@ -130,9 +144,15 @@ pub(crate) fn text(value: &Value, field: &str) -> Option<String> {
     value.get(field)?.as_str().map(str::to_string)
 }
 
-/// `<n>s` as seconds; anything else is not set.
-fn seconds(value: &str) -> Option<u32> {
-    value.strip_suffix('s')?.parse().ok()
+/// A duration of a `MimicConfig` in seconds: one to three `<1 to 5 digits><h|m|s>` parts (spec
+/// §7.16). None for each other value.
+fn seconds(value: &Value) -> Option<u32> {
+    let text = value.as_str()?;
+    let parts = text.bytes().filter(u8::is_ascii_alphabetic).count();
+    if parts > 3 || text.contains("ms") {
+        return None;
+    }
+    u32::try_from(duration_ms(text)? / 1000).ok()
 }
 
 /// An integer field the object sets: a value that is not a `u32` (a string, a negative
@@ -213,27 +233,25 @@ pub fn config(object: &DynamicObject) -> Option<(Key, Config)> {
             .get("mesh")
             .and_then(|m| m.get("enabled"))
             .and_then(Value::as_bool),
+        mesh_tls: None,
+        // Not a duration: over the bound, so that `validate` refuses the object (CRV-02). 0 is
+        // valid here.
         slow_start: spec
             .get("loadBalancer")
             .and_then(|l| l.get("slowStart"))
-            .and_then(Value::as_str)
-            .and_then(seconds),
+            .map(|s| seconds(s).unwrap_or(u32::MAX)),
         retries: spec.get("retries").map(bounded),
         retry_budget: spec.get("retryBudget").map(|b| RetryBudgetSpec {
             percent: b.get("percent").map(bounded),
             min_per_second: b.get("minPerSecond").map(bounded),
-            // Not `<n>s`: 0, which `validate` refuses (RTY-46).
-            window_seconds: b
-                .get("window")
-                .map(|w| w.as_str().and_then(seconds).unwrap_or(0)),
+            // Not a duration: 0, which `validate` refuses (RTY-46).
+            window_seconds: b.get("window").map(|w| seconds(w).unwrap_or(0)),
         }),
         outlier_detection: spec.get("outlierDetection").map(|o| OutlierSpec {
             consecutive_failures: o.get("consecutiveFailures").map(bounded),
             consecutive_5xx: o.get("consecutive5xx").map(bounded),
-            // Not `<n>s`: 0, which `validate` refuses (CBR-03).
-            base_ejection_seconds: o
-                .get("baseEjectionTime")
-                .map(|t| t.as_str().and_then(seconds).unwrap_or(0)),
+            // Not a duration: 0, which `validate` refuses (CBR-03).
+            base_ejection_seconds: o.get("baseEjectionTime").map(|t| seconds(t).unwrap_or(0)),
             max_ejection_percent: o.get("maxEjectionPercent").map(bounded),
         }),
         circuit_breaker: spec.get("circuitBreaker").map(|b| BreakerSpec {
@@ -323,6 +341,9 @@ const FILTER_FIELDS: [&str; 7] = [
     "extensionRef",
 ];
 
+const REDIRECT_FIELDS: [&str; 5] = ["scheme", "hostname", "path", "port", "statusCode"];
+const REDIRECT_PATH_FIELDS: [&str; 3] = ["type", "replaceFullPath", "replacePrefixMatch"];
+
 /// The paths of the fields an object has besides `known`, under `at`.
 pub(crate) fn unknown(value: &Value, at: &str, known: &[&str], out: &mut Vec<String>) {
     let Some(object) = value.as_object() else {
@@ -400,6 +421,24 @@ fn mirror(value: &Value) -> Mirror {
     }
 }
 
+fn redirect(value: &Value) -> Redirect {
+    Redirect {
+        scheme: text(value, "scheme"),
+        hostname: text(value, "hostname"),
+        path: value.get("path").map(|p| {
+            let kind = text(p, "type").unwrap_or_default();
+            let value = match kind.as_str() {
+                "ReplaceFullPath" => text(p, "replaceFullPath"),
+                "ReplacePrefixMatch" => text(p, "replacePrefixMatch"),
+                _ => None,
+            };
+            RedirectPath { kind, value }
+        }),
+        port: value.get("port").map(bounded),
+        status: value.get("statusCode").map(bounded),
+    }
+}
+
 fn filter(value: &Value, at: &str, out: &mut Vec<String>) -> RouteFilter {
     unknown(value, at, &FILTER_FIELDS, out);
     let member = |field: &str| value.get(field);
@@ -411,6 +450,13 @@ fn filter(value: &Value, at: &str, out: &mut Vec<String>) -> RouteFilter {
             out,
         );
     }
+    if let Some(r) = member("requestRedirect") {
+        let at = format!("{at}.requestRedirect");
+        unknown(r, &at, &REDIRECT_FIELDS, out);
+        if let Some(p) = r.get("path") {
+            unknown(p, &format!("{at}.path"), &REDIRECT_PATH_FIELDS, out);
+        }
+    }
     for field in ["requestHeaderModifier", "responseHeaderModifier"] {
         if let Some(m) = member(field) {
             unknown(m, &format!("{at}.{field}"), &["set", "add", "remove"], out);
@@ -421,6 +467,7 @@ fn filter(value: &Value, at: &str, out: &mut Vec<String>) -> RouteFilter {
         request_header_modifier: member("requestHeaderModifier").map(modifier),
         response_header_modifier: member("responseHeaderModifier").map(modifier),
         request_mirror: member("requestMirror").map(mirror),
+        request_redirect: member("requestRedirect").map(redirect),
     }
 }
 
@@ -545,6 +592,27 @@ pub fn route(object: &DynamicObject) -> Option<(Key, Route)> {
         oversize,
     };
     Some((key, route))
+}
+
+/// What the cluster holds of the status of a `MimicConfig`: the `resourceVersion` it was read at,
+/// the generation the conditions can be compared with, and `status.conditions` (CRV-03).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigObserved {
+    pub generation: i64,
+    pub resource_version: String,
+    pub conditions: Vec<Value>,
+}
+
+/// A config and what the cluster holds of its status, from the one object, as for a route.
+pub fn config_and_status(object: &DynamicObject) -> Option<(Key, (Config, ConfigObserved))> {
+    let (key, config) = config(object)?;
+    let status = object.data.get("status").unwrap_or(&Value::Null);
+    let observed = ConfigObserved {
+        generation: config.generation,
+        resource_version: object.metadata.resource_version.clone().unwrap_or_default(),
+        conditions: list(status, "conditions").to_vec(),
+    };
+    Some((key, (config, observed)))
 }
 
 /// What the cluster holds of the status of an `HTTPRoute`: the `resourceVersion` the next patch

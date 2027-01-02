@@ -215,6 +215,7 @@ fn mirror_filter(name: &str) -> RouteFilter {
         kind: "RequestMirror".into(),
         request_header_modifier: None,
         response_header_modifier: None,
+        request_redirect: None,
         request_mirror: Some(Mirror {
             group: String::new(),
             kind: "Service".into(),
@@ -236,6 +237,7 @@ fn modifier_filter() -> RouteFilter {
         }),
         response_header_modifier: None,
         request_mirror: None,
+        request_redirect: None,
     }
 }
 

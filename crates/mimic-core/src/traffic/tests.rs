@@ -179,7 +179,8 @@ fn all_misses() -> Vec<Miss> {
         | Miss::Connect
         | Miss::Upgrade
         | Miss::Overload
-        | Miss::NoMatch => (),
+        | Miss::NoMatch
+        | Miss::ModeUnknown => (),
     };
     vec![
         Miss::Authority,
@@ -189,6 +190,7 @@ fn all_misses() -> Vec<Miss> {
         Miss::Overload,
         // `NoMatch` is a `miss` request like the others: the table has one `miss` value, and the
         // state does not depend on the reason (the match policy of #607 is the Match column).
+        // `ModeUnknown` is one too, in the rows of `mock` with `refuse` (spec §3.1).
     ]
 }
 

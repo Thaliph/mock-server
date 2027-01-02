@@ -5,7 +5,7 @@ which other services it calls, without touching the application code. It then an
 calls from the recording, so you can load-test the service alone, without its dependencies, and without
 calling a real provider.
 
-This wiki documents mimic **0.2.0-alpha.3** (pre-release).
+This wiki documents mimic **1.0.0-beta.1.rc.1** (pre-release).
 
 The wiki is not versioned: it describes the
 release it was last published from, and `docs/wiki/` at a release tag documents that release. The reference is
@@ -44,13 +44,20 @@ readable through a small API. [Concepts](Concepts) explains the parts.
   volatile fields, latency histograms, samples), with credentials redacted.
 - **Collection.** The controller merges the reports of all pods of a Deployment in Valkey and
   exposes them through a read API and the `MimicWorkload` status.
-- **UI.** An OpenAPI 3.1 document and a Swagger UI per deployment, on the read API listener.
+- **UI.** A read-only web UI on the read API listener with four tabs: **Map** (`/ui/map`, a graph of the calls between services), **Workloads**, **Endpoints**, and **Load tests**. It also serves an OpenAPI 3.1 document and an embedded Swagger UI for each deployment.
 - **Egress recording and aggregation.** Outbound calls are recorded per authority, merged by the
   controller, and served to every sidecar.
 - **Mock mode.** `spec.mode: mock` answers outbound calls from the recorded egress, and
   `discovery` switches back live.
+- **Mesh.** Per-request load balancing, retries, routes, circuit breakers, fault injection, and admission
+  control between the services of a cluster ([Mesh](Mesh)).
+- **Gateway.** An ingress gateway driven by the Kubernetes Gateway API ([Gateway](Gateway)).
 - **Load tests.** A `MimicLoadTest` replays the discovered endpoints against one deployment while it
   is in mock (off by default).
+- **Docker Compose.** Local discovery and mock on a Linux machine, with no Kubernetes cluster
+  ([Docker Compose](Docker-Compose)).
+- **Virtual machines.** A systemd sidecar on a Linux VM that sends reports to the controller in a
+  cluster ([Virtual machines](VM)).
 - **Monitoring.** Scrape objects, a Valkey exporter, an optional bundled Prometheus and Grafana, and
   five dashboards.
 
@@ -59,8 +66,11 @@ readable through a small API. [Concepts](Concepts) explains the parts.
 | You are | Start here |
 |---|---|
 | A **developer** who wants to see what a service exposes and calls, mock its dependencies and load-test it | The five pages of [Get started](#get-started), beginning with [Install](Install#try-it-on-kind) (a kind cluster on your laptop); then [Discovery and redaction](Discovery-and-redaction) |
+| A **developer** with a Docker Compose project and no cluster | [Docker Compose](Docker-Compose): one page, about 10 minutes |
 | An **ops / platform engineer** who installs, sizes, secures and monitors it | [Install](Install) (the whole page), [Configuration](Configuration), [Operations](Operations), [Security](Security), [Troubleshooting](Troubleshooting) |
 | A **contributor** | [Developing](Developing) |
+| An owner of a service on a **virtual machine** | [Virtual machines](VM) |
+| An **AI agent**, or a person who collects the telemetry | [Read the telemetry](Monitoring#read-the-telemetry): logs, metrics, health and the discovered APIs, with the commands |
 
 ## Map of the pages
 
@@ -77,9 +87,13 @@ readable through a small API. [Concepts](Concepts) explains the parts.
 | [Egress aggregation](Egress-aggregation) | Outbound calls per pod, merged by the controller, outbound documents, fallback to older controllers |
 | [Reading the API](Reading-the-API) | The read API endpoints (reports, OpenAPI documents, load test runs) and example output |
 | [Multi-environment](Multi-environment) | Export the mocks of production, import them into dev, and the failure answers |
+| [Docker Compose](Docker-Compose) | mimic on a laptop beside the services of a compose project, with no cluster |
 | [Load test](Load-test) | Load-testing a mocked deployment: the `MimicLoadTest`, safety guarantees, results |
 | [Gateway](Gateway) | The mimic Gateway: enabling it, creating a Gateway, the generated objects, reading the status, what is refused |
-| [Monitoring](Monitoring) | Scrape objects, Valkey exporter, bundled Prometheus and Grafana, dashboards |
+| [Virtual machines](VM) | A workload on a Linux machine outside the cluster: install, operate, remove |
+| [Mesh](Mesh) | Balancing, retries, routes, circuit breaker and faults between the services of a cluster |
+| [Access logs](Access-logs) | The line of each exchange, its fields, `jq` filters |
+| [Monitoring](Monitoring) | [Read the telemetry](Monitoring#read-the-telemetry), scrape objects, Valkey exporter, bundled Prometheus and Grafana, dashboards |
 | [Operations](Operations) | Metrics, logs, probes, sizing, Valkey, retention, scaling, shutdown |
 | [Security](Security) | Threat model summary, what reaches Valkey, RBAC, network, accepted limits |
 | [Troubleshooting](Troubleshooting) | Symptom, cause, fix |
@@ -88,7 +102,7 @@ readable through a small API. [Concepts](Concepts) explains the parts.
 
 ## Release status
 
-`0.2.0-alpha.3` is a pre-release: the `v1alpha1` CRDs may change incompatibly before `0.2.0`, and
+`1.0.0-beta.1.rc.1` is a pre-release: the `v1alpha1` CRDs may change incompatibly before `1.0.0`, and
 there is no upgrade from the legacy `v0.1.0`. See the
 [CHANGELOG](https://github.com/Thaliph/mock-server/blob/main/CHANGELOG.md) and the accepted limits in
 [Security](Security).
@@ -96,4 +110,4 @@ there is no upgrade from the legacy `v0.1.0`. See the
 For contributors: this release covers the features F0 to F11 of the delivery plan in the spec, and the
 monitoring work.
 
-Traces are out of scope. The [mesh](Mesh) balances mesh-routed calls over pod IPs and retries proxy-level failures; routing rules, outlier detection, the circuit breaker, fault injection and the per-pod admission contract with its metrics are in; autoscaling comes in a later milestone.
+mimic creates no trace spans of its own, and it has no mTLS between the pods. The other limits of the mesh are in [Mesh](Mesh).

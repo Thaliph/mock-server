@@ -28,6 +28,8 @@ fn deployment(generation: i64, observed_generation: i64, available: u32) -> Depl
         generation,
         observed_generation,
         available_replicas: available,
+        replicas: 2,
+        updated_replicas: 2,
         replica_failure: false,
     }
 }
@@ -60,6 +62,7 @@ fn ready() -> Observed {
         deployment: Some(deployment(1, 1, 1)),
         service: Some(service("ClusterIP", &["10.96.0.10"], vec![])),
         unmanaged: None,
+        awaits_rollout: false,
     }
 }
 
@@ -203,6 +206,15 @@ fn gw_08_programmed_cases() {
             cond(false, "AddressNotAssigned", "no address assigned"),
         ),
         (
+            "a new port waits for the rollout",
+            &ok,
+            Observed {
+                awaits_rollout: true,
+                ..ready()
+            },
+            cond(false, "Pending", "rollout in progress"),
+        ),
+        (
             "programmed",
             &ok,
             ready(),
@@ -211,6 +223,67 @@ fn gw_08_programmed_cases() {
     ];
     for (case, acceptance, observed, want) in cases {
         assert_eq!(programmed(acceptance, &observed), want, "case {case}");
+    }
+}
+
+#[test]
+fn gw_127_the_addresses_stay_during_a_rollout() {
+    let rolling = Observed {
+        awaits_rollout: true,
+        ..ready()
+    };
+    let body = write(&gw(), &rolling, T0);
+    assert_eq!(
+        find(&body["status"]["conditions"], "Programmed")["status"],
+        "False"
+    );
+    assert_eq!(
+        body["status"]["addresses"],
+        json!([{"type": "IPAddress", "value": "10.96.0.10"}])
+    );
+}
+
+#[test]
+fn gw_127_only_a_generation_that_is_not_programmed_waits_for_the_rollout() {
+    let rolling = DeploymentState {
+        replicas: 3,
+        updated_replicas: 1,
+        ..deployment(2, 2, 2)
+    };
+    let done = deployment(2, 2, 2);
+    let held = |status: &str, generation: i64| ObservedStatus {
+        conditions: vec![json!({"type": "Programmed", "status": status,
+                                "observedGeneration": generation})],
+        listeners: vec![],
+        addresses: vec![],
+    };
+    // The Gateway is at generation 2. Columns: the held status, the Deployment, whether the
+    // watched Deployment is older than the applied one, and whether the Gateway waits.
+    let cases = [
+        ("new port, rolling", held("True", 1), &rolling, false, true),
+        ("new port, not seen yet", held("True", 1), &done, true, true),
+        ("new port, done", held("True", 1), &done, false, false),
+        ("still pending", held("False", 2), &rolling, false, true),
+        ("new image", held("True", 2), &rolling, false, false),
+        (
+            "new image, not seen yet",
+            held("True", 2),
+            &done,
+            true,
+            false,
+        ),
+    ];
+    for (case, observed, deployment, stale, want) in cases {
+        let g = Gateway {
+            generation: 2,
+            observed,
+            ..gw()
+        };
+        assert_eq!(
+            status::awaits_rollout(&g, Some(deployment), stale),
+            want,
+            "case {case}"
+        );
     }
 }
 
@@ -524,4 +597,117 @@ fn gw_09_gateway_class_status() {
         }
         Plan::Keep => panic!("expected a write"),
     }
+}
+
+fn https_listener(
+    name: &str,
+    port: u16,
+    hostname: Option<&str>,
+    refs: Vec<CertificateRef>,
+) -> Listener {
+    let mut l = listener(name, "HTTPS", port);
+    l.hostname = hostname.map(Into::into);
+    l.tls = Some(ListenerTls {
+        mode: None,
+        certificate_refs: Some(refs),
+        option_keys: vec![],
+    });
+    l
+}
+
+fn core_ref(ref_name: &str) -> CertificateRef {
+    CertificateRef {
+        group: "".into(),
+        kind: "Secret".into(),
+        namespace: None,
+        name: ref_name.into(),
+    }
+}
+
+#[test]
+fn gw_101_unserved_listener_is_programmed_invalid() {
+    let mut g = gw();
+    g.listeners = vec![
+        http("http", 80),
+        https_listener(
+            "bad-https",
+            443,
+            Some("bad.example.com"),
+            vec![CertificateRef {
+                group: "".into(),
+                kind: "Secret".into(),
+                namespace: Some("other".into()),
+                name: "other-tls".into(),
+            }],
+        ),
+    ];
+    let acc = gateway(&g, &class(), &settings());
+    let body = match status::gateway(&g, &acc, &ready(), T0) {
+        Plan::Write(b) => b,
+        Plan::Keep => panic!("expected a write"),
+    };
+    let http_prog = find(&body["status"]["listeners"][0]["conditions"], "Programmed");
+    assert_eq!(http_prog["status"], json!("True"));
+    let bad_conds = &body["status"]["listeners"][1]["conditions"];
+    assert_eq!(find(bad_conds, "Accepted")["status"], json!("True"));
+    assert_eq!(find(bad_conds, "ResolvedRefs")["status"], json!("False"));
+    assert_eq!(
+        find(bad_conds, "ResolvedRefs")["reason"],
+        json!("RefNotPermitted")
+    );
+    let bad_prog = find(bad_conds, "Programmed");
+    assert_eq!(bad_prog["status"], json!("False"));
+    assert_eq!(bad_prog["reason"], json!("Invalid"));
+}
+
+#[test]
+fn gw_103_overlapping_tls_config_status_and_transition_time() {
+    let mut g = gw();
+    g.listeners = vec![
+        https_listener("api", 443, Some("api.example.com"), vec![core_ref("a")]),
+        https_listener("wild", 443, Some("*.example.com"), vec![core_ref("b")]),
+        https_listener("other", 443, Some("other.org"), vec![core_ref("c")]),
+    ];
+    let acc = gateway(&g, &class(), &settings());
+    let body = match status::gateway(&g, &acc, &ready(), T0) {
+        Plan::Write(b) => b,
+        Plan::Keep => panic!("expected a write"),
+    };
+    let api_conds = &body["status"]["listeners"][0]["conditions"];
+    let overlap = find(api_conds, "OverlappingTLSConfig");
+    assert_eq!(overlap["status"], json!("True"));
+    assert_eq!(overlap["reason"], json!("OverlappingHostnames"));
+    assert_eq!(overlap["message"], json!("hostname overlaps listener wild"));
+    assert_eq!(overlap["lastTransitionTime"], json!(T0));
+
+    // Non-overlapping listener must never hold OverlappingTLSConfig (not even False).
+    let other_conds = &body["status"]["listeners"][2]["conditions"];
+    assert_eq!(find(other_conds, "OverlappingTLSConfig"), &Value::Null);
+    for l in body["status"]["listeners"].as_array().unwrap() {
+        for c in l["conditions"].as_array().unwrap() {
+            assert!(
+                !(c["type"] == "OverlappingTLSConfig" && c["status"] == "False"),
+                "OverlappingTLSConfig: False must never appear"
+            );
+        }
+    }
+
+    // Held status unchanged -> Keep, and lastTransitionTime T0 stays across T1.
+    g.observed = held(&body);
+    assert_eq!(status::gateway(&g, &acc, &ready(), T1), Plan::Keep);
+
+    // Resolving overlap removes OverlappingTLSConfig cleanly.
+    g.listeners[1].hostname = Some("b.example.com".into());
+    let resolved_acc = gateway(&g, &class(), &settings());
+    let updated = match status::gateway(&g, &resolved_acc, &ready(), T1) {
+        Plan::Write(b) => b,
+        Plan::Keep => panic!("expected write removing OverlappingTLSConfig"),
+    };
+    assert_eq!(
+        find(
+            &updated["status"]["listeners"][0]["conditions"],
+            "OverlappingTLSConfig"
+        ),
+        &Value::Null
+    );
 }

@@ -51,7 +51,7 @@ controller:
 # the same name in spec §10.2; invalid values exit the controller with 2.
 mesh:
   # false (the kill switch of the cluster): the controller serves no mesh view (404), watches nothing and asks
-  # for no Service, EndpointSlice, Deployment, MimicConfig or ReferenceGrant; sidecars keep today's relay.
+  # for no Service, EndpointSlice, Deployment, pod, MimicConfig or ReferenceGrant; sidecars keep today's relay.
   enabled: true
   # Name of the cluster in the view (MIMIC_CLUSTER_NAME).
   clusterName: local
@@ -73,6 +73,18 @@ mesh:
   # A sidecar without a view waits this long for its first one before it is ready (0s to 1m); handed to the
   # injected sidecars (MIMIC_MESH_STARTUP_WAIT).
   startupWait: 2s
+  # User names of the schedulers that copy the annotations of a pod to its binding, as Volcano does. For example
+  # system:serviceaccount:<namespace>:<service account>. The policy <release>-mesh-marks refuses such a binding from each
+  # other user. A user of this list can choose the application of each pod that has no node yet (spec §7.13, §11.1).
+  trustedSchedulers: []
+  # The encryption between injected pods (spec §7.13, MIMIC_MESH_TLS). It is not delivered yet, so `off` is the only
+  # value that the chart accepts. The controller already keeps its authority in the Secret <release>-mesh-ca, which
+  # Helm keeps on uninstall.
+  tls:
+    mode: "off"
+    # The trust domain of the identities in the mesh certificates (MIMIC_MESH_TRUST_DOMAIN): 1 to 253 characters of
+    # a-z, 0-9, `.`, `-` and `_`. Set it before the first install: a change later changes the identity of each pod.
+    trustDomain: cluster.local
 
 # Pod injection (spec §7.1). The sidecar image is `image` above.
 inject:
@@ -99,8 +111,8 @@ valkey:
   image:
     # The image of the project (images/valkey/Dockerfile, workflow publish-valkey, #570): the index digest.
     repository: ghcr.io/thaliph/mimic-valkey
-    tag: 20261202-cc1b781
-    digest: sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
+    tag: 20261221-5bacb38
+    digest: sha256:a5c33f94a3db3b9317f42e4b226a0859d969fe9130b2af219b30e0064b28f0f8
   # Secret holding the key `password`. Empty: the chart creates one with a random password,
   # kept across upgrades and on uninstall.
   existingSecret: ""
@@ -140,9 +152,9 @@ valkey:
     enabled: false
     image:
       repository: docker.io/oliver006/redis_exporter
-      tag: v1.99.0
+      tag: v1.100.0
       # Pinned in images/Dockerfile (stage redis-exporter); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad
+      digest: sha256:726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9
     resources:
       requests: {cpu: 10m, memory: 16Mi}
       limits: {memory: 32Mi}
@@ -201,8 +213,8 @@ gateway:
   serviceType: ClusterIP
   # Highest mimic.platform.io/replicas a Gateway can ask for (1 to 100).
   maxReplicas: 10
-  # Connections that one gateway pod serves at once (1 to 1000000). The memory budget: maxConnections x 384 KiB
-  # + 48 MiB must fit resources.limits.memory, else the chart fails (554 fit the default 256Mi).
+  # Connections that one gateway pod serves at once (1 to 1000000). The memory budget: maxConnections x 768 KiB
+  # + 48 MiB must fit resources.limits.memory, else the chart fails (533 fit the default 448Mi).
   maxConnections: 512
   # Annotation keys that a mutating webhook of the platform adds to the gateway objects (for example
   # cloud.google.com/neg). The admission policy admits them; the controller never writes them.
@@ -211,24 +223,45 @@ gateway:
   # 128Mi, 1Gi): the API server stores them so, and the admission policy compares them as written here.
   resources:
     requests: {cpu: 100m, memory: 128Mi}
-    limits: {memory: 256Mi}
+    limits: {memory: 448Mi}
+
+# External workloads on virtual machines (spec §7.11, #586). Off by default.
+vm:
+  enabled: false
+  # TCP port of the controller's VM HTTPS listener (MIMIC_VM_API_ADDR=0.0.0.0:<port>).
+  port: 8445
+  # CIDRs allowed to reach the VM listener (required when vm.enabled is true).
+  sourceRanges: []
+  service:
+    # LoadBalancer (default) or NodePort. vm.enabled requires networkPolicy.enabled=true for both.
+    type: LoadBalancer
+    annotations: {}
 
 metrics:
   # Prometheus Operator ServiceMonitor for the controller.
+  # auto (default): rendered when monitoring.coreos.com/v1/ServiceMonitor exists. true/false force it.
   serviceMonitor:
-    enabled: false
+    enabled: auto
     interval: 30s
-  # Prometheus Operator PodMonitor (monitoring.coreos.com/v1, needs its CRDs at install). Off by
-  # default. The bundled Prometheus does not read it.
+    # Extra labels (for example release: kube-prometheus-stack) and annotations on the ServiceMonitor.
+    labels: {}
+    annotations: {}
+  # Prometheus Operator PodMonitor (monitoring.coreos.com/v1).
+  # auto (default): rendered when monitoring.coreos.com/v1/PodMonitor exists. true/false force it.
+  # The bundled Prometheus does not read it.
   podMonitor:
-    enabled: false
+    enabled: auto
     interval: 30s
+    # Extra labels (for example release: kube-prometheus-stack) and annotations on the PodMonitors.
+    labels: {}
+    annotations: {}
     # Namespaces the PodMonitors select pods in. any: true: a pod can be injected through a
-    # MimicWorkload alone.
+    # MimicWorkload alone. Set any: false when setting matchNames (matchLabels is not supported by PodMonitor).
     namespaceSelector:
       any: true
 
-# The bundled Prometheus and Grafana (spec §10.7, #379): for a demo or a dev cluster only, off by default.
+# The bundled Prometheus and Grafana (spec §10.7, #379, #958): on by default for demo and dev clusters.
+# Production installs should use values-production.yaml (which disables both and enables the Operator monitors).
 monitoring:
   # The dashboards of spec section 9.1, one ConfigMap per file of dashboards/ (spec §10.7). Also rendered whenever
   # monitoring.grafana.enabled is true. Set enabled for a production Grafana whose dashboard sidecar reads the release
@@ -239,7 +272,7 @@ monitoring:
     # (for example grafana_folder: Mimic).
     annotations: {}
   prometheus:
-    enabled: false
+    enabled: true
     # Namespaces of the sidecar and load jobs, besides the release namespace. Empty: every namespace, through
     # a ClusterRole. A list: a Role in each of them and in the release namespace.
     namespaces: []
@@ -251,9 +284,9 @@ monitoring:
     queryFrom: []
     image:
       repository: quay.io/prometheus/prometheus
-      tag: v3.16.0
+      tag: v3.17.0
       # Pinned in images/Dockerfile (stage prometheus); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd
+      digest: sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438
     # --storage.tsdb.retention.time, and --storage.tsdb.retention.size below the emptyDir limit, so that the kubelet
     # never evicts the pod for its data.
     retention: 24h
@@ -263,21 +296,24 @@ monitoring:
     resources:
       requests: {cpu: 100m, memory: 256Mi}
       limits: {memory: 512Mi}
-  # Grafana (spec §10.7, #379): the dashboards of the mimic dashboard ConfigMaps (#380 to #384) are read from the
-  # ConfigMaps labelled grafana_dashboard: "1" in the release namespace. Off by default.
+  # Grafana (spec §10.7, #379, #958): the dashboards of the mimic dashboard ConfigMaps (#380 to #384) are read from the
+  # ConfigMaps labelled grafana_dashboard: "1" in the release namespace. On by default.
   grafana:
-    enabled: false
+    enabled: true
+    # Existing Secret holding the admin password under key admin-password (GitOps / deterministic renders).
+    # Empty: the chart creates <release>-grafana-admin and keeps it across upgrades via lookup.
+    existingSecret: ""
     image:
       repository: docker.io/grafana/grafana
-      tag: 13.3.2-distroless
+      tag: 13.3.3-distroless
       # Pinned in images/Dockerfile (stage grafana); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:d9425e704fa9dff189966b827fbc9b63befc5b443999c7b82193f1b1a73c74f7
+      digest: sha256:e4466e781be0f09ba040cf51b5d0c40e7eda18ba3680f3f296e76ff3fd8ca41d
     # The dashboard sidecar: it writes the dashboard files and never calls Grafana (no credential).
     sidecarImage:
       repository: quay.io/kiwigrid/k8s-sidecar
-      tag: 2.14.3
+      tag: 2.20.1
       # Pinned in images/Dockerfile (stage k8s-sidecar).
-      digest: sha256:52d311dcedd587421a236c4d6c621f05614c40a51386e955e0699dca97ec0880
+      digest: sha256:3260acaa04490c2dcab11f08040cf4267ee7212a4320d8e86f608ee51078ca42
     # URL of the provisioned Prometheus datasource. Empty: the bundled Prometheus, http://<release>-prometheus:9090.
     datasourceUrl: ""
     # NetworkPolicy egress rules for an external datasource, appended to the Grafana policy only when datasourceUrl is set

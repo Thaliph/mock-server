@@ -129,7 +129,8 @@ jrn_01() {
   kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl label --overwrite namespace "$NS" \
     pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null
-  e2e_helm_install "$RELEASE" "$NS" "$IMAGE" "$INIT_IMAGE"
+  e2e_helm_install "$RELEASE" "$NS" "$IMAGE" "$INIT_IMAGE" \
+    --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false
 
   e2e_ca_init "$WORK" e2e-ca
   e2e_issue_cert "$WORK" provider e2e-ca provider.jrn-upstream.svc
@@ -715,7 +716,8 @@ jrn_05() {
   docker exec "$CLUSTER-control-plane" ctr -n k8s.io images tag --force "$IMAGE" "${IMAGE%:*}@$digest" >/dev/null
 
   e2e_helm_install "$RELEASE" "$NS" "$IMAGE" "$INIT_IMAGE" \
-    --set loadTest.enabled=true --set image.digest="$digest"
+    --set loadTest.enabled=true --set image.digest="$digest" \
+    --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false
   kubectl -n "$NS" rollout status deploy/"$RELEASE"-controller --timeout=3m >/dev/null
   wait_webhook_ready jrn-app || fail "jrn_05: the injection webhook is not ready for jrn-app after the loadTest upgrade"
   sleep 2

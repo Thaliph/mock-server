@@ -1,9 +1,12 @@
 # Antigravity & Multi-Provider Operating Procedure
 
-A practical day-to-day runbook for operating Google Antigravity and Claude Code on `mimic` without
+A practical day-to-day runbook for operating Google Antigravity, Claude Code and Codex on `mimic` without
 rereading all project documentation.
 
 ---
+
+Only enrolled IMP-016 pilot tasks use the [proposed issue workflow](../../.agents/workflow.md#applicability-and-pilot-enrollment)
+until IMP-016 is `adopted`. All other tasks retain the procedure below. Verification and merge gates still apply.
 
 ## 1. Start a New Project Session
 
@@ -12,7 +15,9 @@ rereading all project documentation.
    - In Antigravity: `agy usage` (or `/usage` in CLI) to check Gemini and Claude quota pools.
    - Check `docs/agents/handovers/` for any active handovers and `gh issue view 584 --comments`
      (or latest `status` issue) for current priorities.
-2. Launch Antigravity with the recommended default Orchestrator model:
+2. In Codex, check [issue ownership](project-state.md#3-decisions-of-the-maintainer) and choose
+   [worker models](model-allocation.md#codex) for the roles you need.
+   In Antigravity, launch the recommended default Orchestrator model:
    ```bash
    agy --model "Orchestrator (Neon)"
    ```
@@ -78,7 +83,7 @@ rereading all project documentation.
 
 ## 6. Choose Between Sequential and Parallel Execution
 
-- **Parallel** (max 2 writers): Only when tasks edit strictly disjoint files on separate branches
+- **Parallel** (max 3 writers): Only when tasks edit strictly disjoint files on separate branches
   and separate worktrees, OR when pairing read-only agents (`repo-explorer`, `code-critic`,
   `reviewer`, `ci-triage`) with a single writer.
 - **Sequential**: Whenever tasks touch shared files (`docs/SPEC.md`, shared `mimic-core` modules),
@@ -88,8 +93,9 @@ rereading all project documentation.
 ## 7. Select an Appropriate Model for Each Task
 
 Follow [`docs/agents/model-allocation.md`](model-allocation.md):
-- **Default session**: `Orchestrator (Neon)` (Gemini 4 Neon plans, Gemini 4 Hydrogen executes).
-- **Frontier (`pro` / `gemini-4-neon-high` / `claude-opus-5-5-high` / Claude `opus`)**:
+- **Codex** uses the [Codex role table](model-allocation.md#codex).
+- **Default Antigravity session**: `Orchestrator (Neon)` (Gemini 4 Neon plans, Gemini 4 Hydrogen executes).
+- **Frontier (`pro` / `gemini-4-neon-high` / `claude-opus-5-6-high` / Claude `opus`)**:
   `architect`, `spec-writer`, `code-critic`, `security-auditor`, high-risk PR reviews, complex
   concurrency/networking/performance debugging.
 - **Fast (`flash` / `gemini-4-hydrogen-medium|high` / Claude `sonnet`/`haiku`)**: `rust-dev`
@@ -112,7 +118,7 @@ Follow [`docs/agents/model-allocation.md`](model-allocation.md):
 ## 9. Isolate Concurrent Modifications
 
 - Use the `worktree-isolation` skill: one branch and one worktree per writer.
-- Never run `git checkout`/`git switch`/`git reset` inside `/home/master/mock-server` or another
+- Never run `git checkout`/`git switch`/`git reset` inside the root checkout or another
   agent's worktree.
 - Land (commit + push or merge) edits BEFORE removing a worktree or killing a `share`/`branch`
   sub-agent.

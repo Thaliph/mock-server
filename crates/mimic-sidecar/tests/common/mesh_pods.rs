@@ -448,6 +448,13 @@ pub fn mesh_state(services: &[Svc], configure: impl FnOnce(&mut MeshConfig)) -> 
     state
 }
 
+/// `stale_after` of a test whose first request needs a fresh view. The age runs from `hold`, so it
+/// covers the set-up and that request: with 100 ms a busy runner found the view already stale at
+/// the accept, relayed the connection as bytes, and the refusing `ClusterIP` closed it.
+pub const STALE_AFTER: Duration = Duration::from_secs(1);
+/// A sleep after which a view held under [`STALE_AFTER`] is stale.
+pub const PAST_STALE: Duration = Duration::from_millis(1200);
+
 /// A keep-alive HTTP/1 client over one connection.
 pub struct H1Client {
     stream: tokio::net::TcpStream,

@@ -6,27 +6,27 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use hkdf::Hkdf;
 use k8s_openapi::ByteString;
-use k8s_openapi::api::core::v1::Secret;
-use kube::api::{Api, PostParams};
 use mimic_runtime::config::{ConfigError, Env};
-use p256::pkcs8::{DecodePublicKey, EncodePrivateKey};
+use p256::pkcs8::EncodePrivateKey;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
-    PKCS_ECDSA_P256_SHA256, PublicKeyData, SerialNumber, SubjectPublicKeyInfo,
+    PublicKeyData,
 };
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::certs::datetime;
+use crate::certs::{CA_LIFETIME, p256_key, serial, validity};
+use crate::secrets::Secrets;
 
-const ROOT_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 const INTERMEDIATE_LIFETIME: Duration = Duration::from_secs(25 * 3600);
-/// Certificates are valid from slightly before issuance, against clock skew.
-const SKEW: Duration = Duration::from_secs(3600);
+/// Lifetime after issuance for intermediates issued on the VM listener (§7.11, #586).
+pub const VM_INTERMEDIATE_LIFETIME: Duration = Duration::from_secs(3600);
 /// Separates the use of the seed for roots from any other.
 const INFO: &str = "mimic tls root v1 ";
 
@@ -88,6 +88,28 @@ impl Seed {
             ),
         ])
     }
+
+    /// The seed of the file `state/seed` of local mode (§7.12), if it holds a valid one.
+    pub fn from_json(bytes: &[u8]) -> Option<Seed> {
+        let file: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let seed = STANDARD.decode(file.get("seed")?.as_str()?).ok()?;
+        // Later, the dates of the roots do not fit in a certificate.
+        let created = u32::try_from(file.get("created")?.as_u64()?).ok()?;
+        Some(Seed {
+            bytes: Zeroizing::new(seed.try_into().ok()?),
+            created: UNIX_EPOCH + Duration::from_secs(created.into()),
+        })
+    }
+
+    pub fn to_json(&self) -> Vec<u8> {
+        let created = self
+            .created
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        serde_json::json!({"seed": STANDARD.encode(&self.bytes[..]), "created": created})
+            .to_string()
+            .into_bytes()
+    }
 }
 
 /// The root CA of one deployment.
@@ -124,14 +146,18 @@ impl Root {
     /// Certifies the P-256 key `spki_der` (SubjectPublicKeyInfo, DER) as a path-length-0
     /// intermediate valid from `now - 1 h` for 25 h. Returns the certificate as PEM.
     pub fn sign_intermediate(&self, spki_der: &[u8], now: SystemTime) -> Result<String, String> {
-        let subject =
-            SubjectPublicKeyInfo::from_der(spki_der).map_err(|e| format!("public key: {e}"))?;
-        if PublicKeyData::algorithm(&subject) != &PKCS_ECDSA_P256_SHA256 {
-            return Err("public key: expected ECDSA P-256".to_string());
-        }
-        // A point off the curve (or a coordinate that is not one) is not a key to certify.
-        p256::PublicKey::from_public_key_der(spki_der)
-            .map_err(|_| "public key: not a P-256 point")?;
+        self.sign_intermediate_for(spki_der, now, INTERMEDIATE_LIFETIME)
+    }
+
+    /// Certifies the P-256 key `spki_der` as a path-length-0 intermediate valid from
+    /// `now - 1 h` to `now + lifetime`. Returns the certificate as PEM.
+    pub fn sign_intermediate_for(
+        &self,
+        spki_der: &[u8],
+        now: SystemTime,
+        lifetime: Duration,
+    ) -> Result<String, String> {
+        let subject = p256_key(spki_der)?;
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -142,8 +168,7 @@ impl Root {
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        params.not_before = datetime(now - SKEW);
-        params.not_after = datetime(now + INTERMEDIATE_LIFETIME);
+        validity(&mut params, now, lifetime);
         let certificate = params
             .signed_by(&subject, &self.issuer)
             .map_err(|e| format!("intermediate certificate: {e}"))?;
@@ -174,10 +199,8 @@ pub fn derive_root(seed: &Seed, namespace: &str, deployment: &str) -> Result<Roo
         .map_err(|e| format!("root key: {e}"))?;
     let key = KeyPair::try_from(der.as_bytes()).map_err(|e| format!("root key: {e}"))?;
 
-    let mut serial = [0_u8; 16];
-    expand("serial", 0, &mut serial)?;
-    // A positive integer, never zero.
-    serial[0] = (serial[0] & 0x7f) | 0x01;
+    let mut bytes = [0_u8; 16];
+    expand("serial", 0, &mut bytes)?;
     let mut params = CertificateParams::default();
     params
         .distinguished_name
@@ -185,11 +208,10 @@ pub fn derive_root(seed: &Seed, namespace: &str, deployment: &str) -> Result<Roo
     params
         .distinguished_name
         .push(DnType::OrganizationName, "mimic");
-    params.serial_number = Some(SerialNumber::from_slice(&serial));
+    params.serial_number = Some(serial(bytes));
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    params.not_before = datetime(seed.created - SKEW);
-    params.not_after = datetime(seed.created + ROOT_LIFETIME);
+    validity(&mut params, seed.created, CA_LIFETIME);
     let certificate = params
         .self_signed(&key)
         .map_err(|e| format!("root certificate: {e}"))?
@@ -267,11 +289,15 @@ impl SeedMetrics {
         );
         metrics
     }
+
+    pub fn set_loaded(&self) {
+        self.loaded.set(1);
+    }
 }
 
 /// How often the Secret is read again, to follow a seed replaced by someone else.
-const RECHECK: Duration = Duration::from_secs(60);
-const RETRY: Duration = Duration::from_secs(2);
+pub(crate) const RECHECK: Duration = Duration::from_secs(60);
+pub(crate) const RETRY: Duration = Duration::from_secs(2);
 
 /// Runs for ever: loads the seed of the Secret into `slot`, generating it when the Secret has
 /// none. Replicas converge through the `resourceVersion` of the Secret.
@@ -281,7 +307,7 @@ pub async fn manage(
     slot: Arc<SeedSlot>,
     metrics: SeedMetrics,
 ) {
-    let secrets = Api::<Secret>::namespaced(client, &config.namespace);
+    let secrets = Secrets::new(client, &config.namespace);
     loop {
         let wait = match reconcile(&secrets, &config.secret, &slot, &metrics).await {
             Ok(()) => RECHECK,
@@ -295,15 +321,14 @@ pub async fn manage(
 }
 
 async fn reconcile(
-    secrets: &Api<Secret>,
+    secrets: &Secrets,
     name: &str,
     slot: &SeedSlot,
     metrics: &SeedMetrics,
 ) -> Result<(), String> {
     let mut secret = secrets
-        .get_opt(name)
-        .await
-        .map_err(|e| format!("read secret: {e}"))?
+        .read(name)
+        .await?
         .ok_or_else(|| format!("secret {name} does not exist"))?;
     let seed = match Seed::from_data(secret.data.as_ref()) {
         Some(seed) => seed,
@@ -314,10 +339,9 @@ async fn reconcile(
             let seed = Seed::generate(SystemTime::now());
             secret.data = Some(seed.to_data());
             // The resourceVersion read above makes a concurrent writer win: we then start over.
-            secrets
-                .replace(name, &PostParams::default(), &secret)
-                .await
-                .map_err(|e| format!("write secret: {e}"))?;
+            if !secrets.replace(name, &secret).await? {
+                return Err(format!("another client changed the secret {name}"));
+            }
             tracing::info!(secret = name, "tls seed generated");
             seed
         }
@@ -325,13 +349,14 @@ async fn reconcile(
     if slot.set(seed) {
         tracing::info!(secret = name, "tls seed loaded");
     }
-    metrics.loaded.set(1);
+    metrics.set_loaded();
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::tests::{Cluster, SEED};
     use rcgen::{KeyPair, PublicKeyData};
     use std::time::{Duration, UNIX_EPOCH};
     use x509_parser::pem::parse_x509_pem;
@@ -402,7 +427,7 @@ mod tests {
     #[test]
     fn tls_07_intermediate_chains_to_the_root_for_25_hours() {
         let root = derive_root(&seed(1), "shop", "cart").unwrap();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let pem = root
             .sign_intermediate(&key.subject_public_key_info(), at(100))
             .unwrap();
@@ -444,7 +469,7 @@ mod tests {
     #[test]
     fn tls_07_key_identifiers_link_the_intermediate_to_the_root() {
         let root = derive_root(&seed(1), "shop", "cart").unwrap();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let pem = root
             .sign_intermediate(&key.subject_public_key_info(), at(100))
             .unwrap();
@@ -497,49 +522,16 @@ mod tests {
         assert!(!shown.contains("bytes"));
     }
 
-    /// An API server holding one Secret: `GET` answers it, `PUT` replaces it.
-    fn secret_server(secret: Arc<std::sync::Mutex<Secret>>) -> kube::Client {
-        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-            let secret = secret.clone();
-            async move {
-                assert_eq!(
-                    request.uri().path(),
-                    "/api/v1/namespaces/mimic-system/secrets/tls-ca"
-                );
-                if request.method() == http::Method::PUT {
-                    let bytes = request.into_body().collect_bytes().await.unwrap();
-                    *secret.lock().unwrap() = serde_json::from_slice(&bytes).unwrap();
-                }
-                let body = serde_json::to_vec(&*secret.lock().unwrap()).unwrap();
-                Ok::<_, std::convert::Infallible>(
-                    http::Response::builder()
-                        .header("content-type", "application/json")
-                        .body(kube::client::Body::from(body))
-                        .unwrap(),
-                )
-            }
-        });
-        kube::Client::new(service, "default")
-    }
-
-    fn secret_with(data: Option<BTreeMap<String, ByteString>>) -> Secret {
-        let mut secret = Secret::default();
-        secret.metadata.name = Some("tls-ca".into());
-        secret.metadata.namespace = Some("mimic-system".into());
-        secret.data = data;
-        secret
-    }
-
     #[tokio::test(start_paused = true)]
     async fn tls_08_a_replaced_seed_signs_intermediates_within_60_seconds() {
-        let secret = Arc::new(std::sync::Mutex::new(secret_with(None)));
+        let cluster = Cluster::new();
         let slot = Arc::new(SeedSlot::new());
         let mut registry = Registry::default();
         tokio::spawn(manage(
-            secret_server(secret.clone()),
+            cluster.client(),
             TlsCaConfig {
                 namespace: "mimic-system".into(),
-                secret: "tls-ca".into(),
+                secret: SEED.into(),
             },
             slot.clone(),
             SeedMetrics::register(&mut registry),
@@ -548,20 +540,18 @@ mod tests {
         // An empty Secret is filled and loaded.
         let first = slot.get().expect("seed loaded");
         assert_eq!(
-            Seed::from_data(secret.lock().unwrap().data.as_ref())
-                .unwrap()
-                .bytes[..],
+            Seed::from_data(cluster.seed().as_ref()).unwrap().bytes[..],
             first.bytes[..]
         );
 
         // Someone else replaces the seed: within 60 s (+ 5 s) the new root signs.
         let replaced = Seed::generate(at(7));
-        secret.lock().unwrap().data = Some(replaced.to_data());
+        cluster.set_seed(replaced.to_data());
         tokio::time::sleep(Duration::from_secs(65)).await;
         let current = slot.get().unwrap();
         assert_eq!(current.bytes[..], replaced.bytes[..]);
 
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let spki = key.subject_public_key_info();
         let signed = derive_root(&current, "shop", "cart")
             .unwrap()
