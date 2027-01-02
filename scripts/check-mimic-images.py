@@ -51,6 +51,14 @@ PODS_QUERY = r'''[
   {{- else -}}{{- with index . "controller-revision-hash" -}}{{- $revision = . -}}{{- end -}}{{- end -}}
 {{- end -}}
 {{- with $revision -}}{{printf "%q" .}}{{- else -}}null{{- end -}},
+{{- with .metadata.labels -}}
+  {{- if and (index . "pod-template-hash") (index . "rollouts-pod-template-hash") -}}
+    "rollout_revision":{{printf "%q" (index . "rollouts-pod-template-hash")}},
+    {{- range $pod.metadata.ownerReferences -}}
+      {{- if and .controller (eq .kind "ReplicaSet") -}}"replica_set":{{printf "%q" .name}},{{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 "phase":{{- with .status.phase -}}{{printf "%q" .}}{{- else -}}"Unknown"{{- end -}},
 "trust_volume":{{- $trust := false -}}
 {{- range .spec.volumes -}}
@@ -341,6 +349,14 @@ def pod_list(value):
         trust_volume = pod.get("trust_volume", False)
         require(matches(DNS_NAME, name) and name not in pods)
         require(revision is None or matches(DNS_LABEL, revision))
+        if "rollout_revision" in pod:
+            # With both labels, only the controlling ReplicaSet can disambiguate them.
+            owner = pod.get("replica_set")
+            rollout = pod["rollout_revision"]
+            require(matches(DNS_NAME, owner) and matches(DNS_LABEL, rollout))
+            revision = next((value for value in (revision, rollout)
+                             if value and owner.endswith("-" + value) and len(owner) > len(value) + 1), None)
+            require(revision is not None)
         require(isinstance(phase, str) and phase in PHASES)
         require(isinstance(trust_volume, bool))
         apps = containers(pod.get("containers"), pod.get("container_statuses", []))
