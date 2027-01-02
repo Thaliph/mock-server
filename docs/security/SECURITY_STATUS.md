@@ -100,7 +100,8 @@ image also holds CVEs of a lower level with no fix. The table gives only one of 
 | CVE-2026-124747 | `wget` of busybox in Valkey | Low: Valkey runs no `wget` | New image (#910) | Fixed on `main`. The release `v1.0.0-beta.1.rc.1` has the old image |
 | CVE-2026-130822 | Valkey | No: it needs `maxmemory-clients`, which mimic does not set | None yet: the image uses 9.1.3, and 9.1.4 has the fix (#1023) | **Open** |
 | CVE-2026-146838 | glibc in the base image | Low: only the locale `yi_US` uses this code, [says Debian](https://security-tracker.debian.org/tracker/CVE-2026-146838) | None: Debian 13 has no fix | **Open** |
-| 28 different IDs, all HIGH | Prometheus, Grafana, `k8s-sidecar`, `redis_exporter` | Not examined | #1022 | **Open** |
+| CVE-2026-154739, CVE-2026-154740 | `sqlite-libs` in `k8s-sidecar` | No: the program opens no SQLite database | `k8s-sidecar` 2.20.1 (supersedes #1064) | Fixed |
+| 28 different IDs, all HIGH | Prometheus, Grafana, `k8s-sidecar`, `redis_exporter` | Not examined | `k8s-sidecar` 2.20.1 fixed its 14 CVEs and removed them from `images/trivyignore.yaml`. Prometheus and Grafana remain open in #1022 | **Open** |
 | CVE-2026-140044 | The HTTP server of busybox in Valkey | No: Valkey does not run it | New image (#626) | Fixed |
 | CVE-2026-124851 | `libzstd1` in the base image | Not examined | New base image (#582) | Fixed |
 | CVE-2026-76844, CVE-2026-85091 | `zlib1g` in the base image | No: no program of mimic links it | New base image (#371) | Fixed |
