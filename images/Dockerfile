@@ -17,9 +17,9 @@ FROM quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244
 # config), outside the 14-day cooldown.
 FROM docker.io/grafana/grafana:13.3.3-distroless@sha256:e4466e781be0f09ba040cf51b5d0c40e7eda18ba3680f3f296e76ff3fd8ca41d AS grafana
 
-# Dashboard sidecar of the bundled Grafana (#379): the chart's monitoring.grafana.sidecarImage, 2.14.3 published
-# 2026-11-02 (GitHub release), outside the 14-day cooldown.
-FROM quay.io/kiwigrid/k8s-sidecar:2.14.3@sha256:52d311dcedd587421a236c4d6c621f05614c40a51386e955e0699dca97ec0880 AS k8s-sidecar
+# Dashboard sidecar of the bundled Grafana (#379): the chart's monitoring.grafana.sidecarImage, 2.20.1 (published
+# 2026-12-28; fixes the 14 prior k8s-sidecar 2.14.3 CVEs; supersedes #1064).
+FROM quay.io/kiwigrid/k8s-sidecar:2.20.1@sha256:3260acaa04490c2dcab11f08040cf4267ee7212a4320d8e86f608ee51078ca42 AS k8s-sidecar
 
 # Valkey: the stage `valkey` is in images/valkey/Dockerfile (#570), which CI builds, scans and publishes.
 
