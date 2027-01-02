@@ -1,6 +1,6 @@
 # M1 — Install, injection and strict coverage
 
-**Coordination owner:** `codex` (one coordinator; individual issue preferred owner remains singular). **Baseline:** 7 open records: 7 execution work items; remaining records are rollups, decisions or deferred/historical. [Live issue filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am1-install-coverage%22) (does not include protected claims which were intentionally left unchanged at baseline; see manifest).
+**Coordination owner:** `gemini` (one coordinator; transferred from `codex` on 2027-01-02 per maintainer authorization; individual issue preferred owner remains singular). **Baseline:** 7 open records: 7 execution work items; remaining records are rollups, decisions or deferred/historical. [Live issue filter](https://github.com/Thaliph/mock-server/issues?q=is%3Aissue+is%3Aopen+label%3A%22milestone%3Am1-install-coverage%22) (does not include protected claims which were intentionally left unchanged at baseline; see manifest).
 
 ## Outcome and boundaries
 
@@ -35,15 +35,15 @@ This diagram is the target control/evidence flow, not a claim about a running en
 
 ## Full issue inventory
 
-| Issue | Outcome | Record kind | Preferred owner | Observed claim (baseline) | Evidence prerequisite |
+| Issue | Outcome | Record kind | Preferred owner | Observed claim (2027-01-02) | Evidence prerequisite |
 |---|---|---|---|---|---|
-| [#1072](https://github.com/Thaliph/mock-server/issues/1072) | docs(install): correct webhook outage behavior and make the post-install canary mandatory in the walkthrough | execution | `codex` | Protected `agent:codex` | See issue / design |
-| [#1073](https://github.com/Thaliph/mock-server/issues/1073) | ops(kubernetes): check production prerequisites before Helm install or promotion | execution | `codex` | Protected `agent:codex` | See issue / design |
-| [#1074](https://github.com/Thaliph/mock-server/issues/1074) | ops(mock): verify a Kubernetes Deployment is fully covered before a mock campaign | execution | `claude` | Unclaimed at baseline | See issue / design |
-| [#1075](https://github.com/Thaliph/mock-server/issues/1075) | load-test: require current target injection coverage for strict isolation | execution | `claude` | Unclaimed at baseline | See issue / design |
-| [#1076](https://github.com/Thaliph/mock-server/issues/1076) | ui(workloads): distinguish mode, injection coverage, ready pods and external instances | execution | `gemini` | Unclaimed at baseline | See issue / design |
-| [#1078](https://github.com/Thaliph/mock-server/issues/1078) | docs(mock): make real egress visible before the first replay on all three platforms | execution | `codex` | Unclaimed at baseline | See issue / design |
-| [#1085](https://github.com/Thaliph/mock-server/issues/1085) | qualification(k8s): exercise real admission, rollout coverage and network containment on nodes | execution | `codex` | Unclaimed at baseline | #1074 |
+| [#1072](https://github.com/Thaliph/mock-server/issues/1072) | docs(install): correct webhook outage behavior and make the post-install canary mandatory in the walkthrough | execution | `codex` | Merged (#1092) | See issue / design |
+| [#1073](https://github.com/Thaliph/mock-server/issues/1073) | ops(kubernetes): check production prerequisites before Helm install or promotion | execution | `codex` | Merged (#1094) | See issue / design |
+| [#1074](https://github.com/Thaliph/mock-server/issues/1074) | ops(mock): verify a Kubernetes Deployment is fully covered before a mock campaign | execution | `gemini` | Active `agent:gemini` (`antigravity-gemini-m1`) | See issue / design |
+| [#1075](https://github.com/Thaliph/mock-server/issues/1075) | load-test: require current target injection coverage for strict isolation | execution | `gemini` | Active `agent:gemini` (`antigravity-gemini-m1`) | See issue / design |
+| [#1076](https://github.com/Thaliph/mock-server/issues/1076) | ui(workloads): distinguish mode, injection coverage, ready pods and external instances | execution | `gemini` | Active `agent:gemini` (`antigravity-gemini-m1`) | See issue / design |
+| [#1078](https://github.com/Thaliph/mock-server/issues/1078) | docs(mock): make real egress visible before the first replay on all three platforms | execution | `gemini` | Active `agent:gemini` (`antigravity-gemini-m1`) | See issue / design |
+| [#1085](https://github.com/Thaliph/mock-server/issues/1085) | qualification(k8s): exercise real admission, rollout coverage and network containment on nodes | execution | `gemini` | Active `agent:gemini` (`antigravity-gemini-m1`) | #1074 |
 
 **Owner is a routing preference, not an actual claim.** The coordinator plans the whole milestone, finds the next eligible single-owner issue, checks its latest body/PR/claim and coordinates the independent review. A provider quota is not a dependency. Never rewrite an active task. Where this milestone has a parent/rollup and split children, do not implement both parent and child in different branches.
 
@@ -73,7 +73,7 @@ Initial baseline count above is unchanged; +1 approved execution records, target
 
 | Issue | Outcome | Preferred owner | New prerequisite |
 |---|---|---|---|
-| [#1118](https://github.com/Thaliph/mock-server/issues/1118) | security(install): define opt-in protected enrollment and continuous containment | `claude` | See issue / original gate |
+| [#1118](https://github.com/Thaliph/mock-server/issues/1118) | security(install): define opt-in protected enrollment and continuous containment | `gemini` | Active `agent:gemini` (`antigravity-gemini-m1`) |
 
 Complete the new bounded ACs and actual gate evidence on the reviewed candidate, without bypassing the existing next-RC P0 freeze or release authority. For JWT/Wasm in M3 use the separate spec/implementation/evidence ordering and security boundaries in the addendum. Ambient, multicluster and serverless are out of V1.
 
