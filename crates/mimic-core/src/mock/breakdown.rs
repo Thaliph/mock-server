@@ -21,7 +21,8 @@ fn floor_permille(count: u128, denom: u128) -> u16 {
 }
 
 /// Raw counts for each mock match tier plus misses.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatchTierCounts {
     pub exact: u64,
     pub endpoint: u64,
@@ -284,6 +285,188 @@ pub fn evaluate_match_breakdown(
         passed,
         violations,
     })
+}
+
+/// Largest serialised `PodMatchBreakdown` body accepted by the controller (32 KiB).
+pub const MAX_BREAKDOWN_BYTES: usize = 32 * 1024;
+/// Most distinct endpoint keys held per pod or after merging across pods.
+pub const MAX_BREAKDOWN_ENDPOINTS: usize = 256;
+/// Longest endpoint key accepted in bytes.
+pub const MAX_BREAKDOWN_KEY_BYTES: usize = 256;
+/// Overflow key used when distinct endpoints reach [`MAX_BREAKDOWN_ENDPOINTS`].
+pub const OTHER_ENDPOINT: &str = "other";
+
+/// Per-pod match tier breakdown wire format (`MCK-27`, #988).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PodMatchBreakdown {
+    pub by_endpoint: BTreeMap<String, MatchTierCounts>,
+    pub truncated: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTierCounts {
+    exact: u64,
+    endpoint: u64,
+    fallback: u64,
+    miss: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPodMatchBreakdown {
+    by_endpoint: BTreeMap<String, RawTierCounts>,
+    truncated: bool,
+}
+
+fn valid_breakdown_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_BREAKDOWN_KEY_BYTES
+        && !key.contains(['?', '#'])
+        && !key.chars().any(char::is_control)
+}
+
+impl PodMatchBreakdown {
+    /// Parses and validates a `PodMatchBreakdown` JSON body under strict size and key bounds.
+    pub fn parse(body: &[u8]) -> Option<PodMatchBreakdown> {
+        if body.len() > MAX_BREAKDOWN_BYTES {
+            return None;
+        }
+        let raw: RawPodMatchBreakdown = serde_json::from_slice(body).ok()?;
+        if raw.by_endpoint.len() > MAX_BREAKDOWN_ENDPOINTS {
+            return None;
+        }
+        let mut by_endpoint = BTreeMap::new();
+        for (key, c) in raw.by_endpoint {
+            if !valid_breakdown_key(&key) {
+                return None;
+            }
+            by_endpoint.insert(
+                key,
+                MatchTierCounts {
+                    exact: c.exact,
+                    endpoint: c.endpoint,
+                    fallback: c.fallback,
+                    miss: c.miss,
+                },
+            );
+        }
+        Some(PodMatchBreakdown {
+            by_endpoint,
+            truncated: raw.truncated,
+        })
+    }
+
+    /// Serialises canonically as deterministic JSON bytes (`BTreeMap` key order).
+    pub fn to_json(&self) -> Vec<u8> {
+        let mut map = Map::new();
+        for (k, c) in &self.by_endpoint {
+            map.insert(k.clone(), c.to_json());
+        }
+        json!({
+            "byEndpoint": Value::Object(map),
+            "truncated": self.truncated,
+        })
+        .to_string()
+        .into_bytes()
+    }
+}
+
+/// Epoch-scoped bounded breakdown accumulator owned by one sidecar (`MCK-27`, #988).
+#[derive(Debug, Default)]
+pub struct MatchBreakdownTable {
+    epoch: u64,
+    revision: u64,
+    by_endpoint: BTreeMap<String, MatchTierCounts>,
+    truncated: bool,
+}
+
+impl MatchBreakdownTable {
+    /// Resets the table when entering a new mock mode `epoch`.
+    pub fn enter(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.by_endpoint.clear();
+            self.truncated = false;
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    fn slot(&mut self, key: &str) -> &mut MatchTierCounts {
+        if self.by_endpoint.contains_key(key) {
+            return self.by_endpoint.entry(key.to_string()).or_default();
+        }
+        // Reserve one slot for `OTHER_ENDPOINT` when hitting the cap.
+        let cap = MAX_BREAKDOWN_ENDPOINTS.saturating_sub(1);
+        if self.by_endpoint.len() >= cap && !self.by_endpoint.contains_key(OTHER_ENDPOINT) {
+            self.truncated = true;
+            return self
+                .by_endpoint
+                .entry(OTHER_ENDPOINT.to_string())
+                .or_default();
+        }
+        if self.by_endpoint.contains_key(OTHER_ENDPOINT)
+            && self.by_endpoint.len() >= MAX_BREAKDOWN_ENDPOINTS
+        {
+            self.truncated = true;
+            return self
+                .by_endpoint
+                .entry(OTHER_ENDPOINT.to_string())
+                .or_default();
+        }
+        self.by_endpoint.entry(key.to_string()).or_default()
+    }
+
+    /// Records one matched tier for redacted endpoint `key`.
+    pub fn record_tier(&mut self, key: &str, tier: Tier) {
+        self.slot(key).record_tier(tier);
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Records one miss (`599`) for redacted endpoint `key`.
+    pub fn record_miss(&mut self, key: &str) {
+        self.slot(key).record_miss();
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Returns `(revision, snapshot)` for idempotent shipping to the controller.
+    pub fn snapshot(&self) -> (u64, PodMatchBreakdown) {
+        (
+            self.revision,
+            PodMatchBreakdown {
+                by_endpoint: self.by_endpoint.clone(),
+                truncated: self.truncated,
+            },
+        )
+    }
+}
+
+/// Merges per-pod breakdowns across a Deployment using saturating sums, capping distinct keys
+/// at [`MAX_BREAKDOWN_ENDPOINTS`] with overflow folded into [`OTHER_ENDPOINT`].
+pub fn merge_pod_breakdowns(
+    pods: impl IntoIterator<Item = PodMatchBreakdown>,
+) -> (BTreeMap<String, MatchTierCounts>, bool) {
+    let mut merged: BTreeMap<String, MatchTierCounts> = BTreeMap::new();
+    let mut truncated = false;
+    let cap = MAX_BREAKDOWN_ENDPOINTS.saturating_sub(1);
+    for pod in pods {
+        truncated |= pod.truncated;
+        for (key, counts) in pod.by_endpoint {
+            if merged.contains_key(&key) {
+                merged.entry(key).or_default().merge(&counts);
+            } else if merged.len() >= cap && key != OTHER_ENDPOINT {
+                truncated = true;
+                merged
+                    .entry(OTHER_ENDPOINT.to_string())
+                    .or_default()
+                    .merge(&counts);
+            } else {
+                merged.entry(key).or_default().merge(&counts);
+            }
+        }
+    }
+    (merged, truncated)
 }
 
 #[cfg(test)]
@@ -671,5 +854,120 @@ mod tests {
         c.record_tier(Tier::Exact);
         c.record_miss();
         assert_eq!(c, max);
+    }
+
+    #[test]
+    fn mck_27_pod_match_breakdown_round_trips_and_rejects_oversized_or_invalid() {
+        let mut by_endpoint = BTreeMap::new();
+        by_endpoint.insert(
+            "GET users.test:80/users/{users_id}".to_string(),
+            counts(2, 1, 0, 1),
+        );
+        let original = PodMatchBreakdown {
+            by_endpoint,
+            truncated: false,
+        };
+        let encoded = original.to_json();
+        assert!(encoded.len() <= MAX_BREAKDOWN_BYTES);
+        assert_eq!(PodMatchBreakdown::parse(&encoded), Some(original));
+
+        // Oversized body rejected.
+        assert_eq!(
+            PodMatchBreakdown::parse(&vec![b' '; MAX_BREAKDOWN_BYTES + 1]),
+            None
+        );
+
+        // Unknown field rejected.
+        assert_eq!(
+            PodMatchBreakdown::parse(br#"{"byEndpoint":{},"truncated":false,"extra":1}"#),
+            None
+        );
+
+        // Invalid keys (empty, control char, query, fragment, oversized) rejected.
+        for bad_key in ["", "GET /a?token=1", "GET /a#frag", "GET /a\nbad"] {
+            let payload = serde_json::json!({
+                "byEndpoint": {
+                    bad_key: {"exact": 1, "endpoint": 0, "fallback": 0, "miss": 0}
+                },
+                "truncated": false
+            })
+            .to_string();
+            assert_eq!(
+                PodMatchBreakdown::parse(payload.as_bytes()),
+                None,
+                "key {bad_key:?}"
+            );
+        }
+        let long_key = "a".repeat(MAX_BREAKDOWN_KEY_BYTES + 1);
+        let long_payload = serde_json::json!({
+            "byEndpoint": {
+                long_key: {"exact": 1, "endpoint": 0, "fallback": 0, "miss": 0}
+            },
+            "truncated": false
+        })
+        .to_string();
+        assert_eq!(PodMatchBreakdown::parse(long_payload.as_bytes()), None);
+
+        // Over endpoint cap rejected.
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_BREAKDOWN_ENDPOINTS {
+            too_many.insert(format!("GET /ep-{i}"), counts(1, 0, 0, 0));
+        }
+        let raw = PodMatchBreakdown {
+            by_endpoint: too_many,
+            truncated: false,
+        }
+        .to_json();
+        assert_eq!(PodMatchBreakdown::parse(&raw), None);
+    }
+
+    #[test]
+    fn mck_27_match_breakdown_table_resets_on_new_epoch_and_caps_endpoints_with_other() {
+        let mut table = MatchBreakdownTable::default();
+        table.enter(1);
+        for i in 0..(MAX_BREAKDOWN_ENDPOINTS + 5) {
+            table.record_tier(&format!("GET api.test:80/r{i}"), Tier::Exact);
+        }
+        let (rev1, snap1) = table.snapshot();
+        assert!(rev1 > 0);
+        assert!(snap1.truncated);
+        assert_eq!(snap1.by_endpoint.len(), MAX_BREAKDOWN_ENDPOINTS);
+        assert!(snap1.by_endpoint.contains_key(OTHER_ENDPOINT));
+        assert_eq!(
+            snap1.by_endpoint.values().map(|c| c.exact).sum::<u64>(),
+            (MAX_BREAKDOWN_ENDPOINTS + 5) as u64
+        );
+
+        // New epoch clears previous period.
+        table.enter(2);
+        table.record_miss("GET api.test:80/new");
+        let (rev2, snap2) = table.snapshot();
+        assert!(rev2 > rev1);
+        assert!(!snap2.truncated);
+        assert_eq!(snap2.by_endpoint.len(), 1);
+        assert_eq!(snap2.by_endpoint["GET api.test:80/new"], counts(0, 0, 0, 1));
+    }
+
+    #[test]
+    fn mck_27_merge_pod_breakdowns_sums_across_pods_saturating() {
+        let mut p1 = BTreeMap::new();
+        p1.insert("GET /a".to_string(), counts(u64::MAX, 1, 0, 0));
+        let mut p2 = BTreeMap::new();
+        p2.insert("GET /a".to_string(), counts(5, 2, 3, 4));
+        p2.insert("GET /b".to_string(), counts(1, 0, 0, 0));
+
+        let (merged, truncated) = merge_pod_breakdowns([
+            PodMatchBreakdown {
+                by_endpoint: p1,
+                truncated: false,
+            },
+            PodMatchBreakdown {
+                by_endpoint: p2,
+                truncated: true,
+            },
+        ]);
+        assert!(truncated);
+        assert_eq!(merged["GET /a"], counts(u64::MAX, 3, 3, 4));
+        assert_eq!(merged["GET /b"], counts(1, 0, 0, 0));
     }
 }

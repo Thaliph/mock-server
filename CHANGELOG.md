@@ -9,15 +9,32 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **UI saved filters, retention-window indicators, keyboard navigation, and non-color cues (`EXP-28`, #1007).**
+  `GET /v1/map` now includes `retention` (`windowed_hours`, `report_retention_seconds`, `out_of_retention`,
+  `boundary_reason`). The UI persists filter state under `mimic.ui.filters.v1` (URL wins) across tab navigation, adds
+  Reset, Copy link, and Reduced motion controls, displays a live retention boundary notice (`#map-retention`), adds a
+  skip link, keyboard shortcuts (`1`–`4`, `/`, `?`, `Escape`), focusable SVG links, `prefers-reduced-motion: reduce`,
+  and non-color status badges (`[ERR]`, `[WARN]`, `[MOCK]`, `[OK]`, `[RUN]`).
 - **Paths that you declare (#986).** `spec.discovery.paths` of a `MimicWorkload` holds the paths that you know, such as
   `/products/{sku}`, for the calls that the service gets and, with `<host>:<port>` before the path, for the calls that it
   makes. They come before the automatic templates: short values become one endpoint, and a fixed route such as
   `/products/product-search-1` keeps its own. The read API now tells why a segment is a parameter. The read API and the
   page of the deployment show the places that are near the limit before their paths merge.
+- **Match tier breakdown API and lenient load-test thresholds (`MCK-27`, #988).** Sidecars now record per-endpoint
+  mock match tiers (`exact`, `endpoint`, `fallback`, `miss`) under redacted bounded keys and push snapshots to
+  `POST /v1/workloads/{deployment}/match-breakdown`. The controller stores per-pod `:match_breakdown`, exposes read-only
+  `GET /v1/workloads/{namespace}/{deployment}/match-breakdown` (optional `maxApproximatePermille`,
+  `maxFallbackPermille`, `maxMissPermille` query parameters), and evaluates optional immutable
+  `MimicLoadTest` `spec.thresholds.{maxApproximatePercent,maxFallbackPercent}` on `Completed` runs.
 - **Count of the requests that reached the app (#977).** The new metric `mimic_inbound_delivered_total{protocol,mesh_tls}`
   counts an inbound HTTP request when the sidecar has written it to the app. A failed connection or a refused request does
   not count. So the tries of the caller, the deliveries and the final status are three separate counts. The dashboard
   `mimic-diagnostic` shows them, and the wiki page Monitoring says how to read them.
+- **Read-only Compose `nftables` and capability preflight check (#993).** Added
+  `MIMIC_REDIRECT_TARGET=netns MIMIC_REDIRECT_ACTION=check` in `mimic-init` (runs `nft -c -f -` with structured
+  `cause`, `hint`, `cap_net_admin`, and sanitized `error` diagnostics without changing rules), pure classifiers in
+  `mimic_core::redirect`, and `examples/docker-compose/preflight.sh` to validate Linux runtime, Compose v2,
+  `CAP_NET_ADMIN`, and kernel `nf_tables` support before starting Compose containers.
 - **Opt-in allowlisted business header matching in mock mode (#989).** `MimicWorkload` adds `spec.mock.matchHeaders`
   (up to 16 non-secret ASCII header names, delivered in `Mimic-Mock-Match-Headers` without pod restart). Allowlisted
   headers are kept in outbound request samples and compared as `request.header/<lower-name>` while built-in secret

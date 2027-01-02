@@ -164,6 +164,135 @@ pub fn netns_rules(config: &RedirectConfig) -> String {
     )
 }
 
+/// Reason why a `netns` nftables preflight check failed (spec §7.12, `DCP-27`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PreflightCause {
+    MissingNftBinary,
+    MissingNetAdmin,
+    MissingNftablesKernelSupport,
+    NftCheckFailed,
+}
+
+impl PreflightCause {
+    /// Stable snake_case identifier for logs and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingNftBinary => "missing_nft_binary",
+            Self::MissingNetAdmin => "missing_net_admin",
+            Self::MissingNftablesKernelSupport => "missing_nftables_kernel_support",
+            Self::NftCheckFailed => "nft_check_failed",
+        }
+    }
+
+    /// Short remediation hint for operators.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::MissingNftBinary => "Use the mimic-init image that includes /usr/sbin/nft.",
+            Self::MissingNetAdmin => {
+                "Grant CAP_NET_ADMIN (for example --cap-drop ALL --cap-add NET_ADMIN) and run on a runtime that allows net_admin in the container namespace."
+            }
+            Self::MissingNftablesKernelSupport => {
+                "Enable nf_tables in the Linux kernel (for example load nf_tables / nft_nat modules) or use a compatible Linux host."
+            }
+            Self::NftCheckFailed => {
+                "Inspect the sanitized nft error and verify the container network namespace supports inet nat and filter hooks."
+            }
+        }
+    }
+}
+
+/// Result of a read-only `netns` nftables preflight check (spec §7.12, `DCP-27`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightReport {
+    pub ok: bool,
+    pub cap_net_admin: Option<bool>,
+    pub cause: Option<PreflightCause>,
+    pub detail: Option<String>,
+}
+
+/// Parses `CapEff` from `/proc/self/status` and returns whether `CAP_NET_ADMIN` (bit 12) is set.
+pub fn parse_cap_eff_net_admin(proc_status: &str) -> Option<bool> {
+    const CAP_NET_ADMIN_BIT: u64 = 1u64 << 12;
+    for line in proc_status.lines() {
+        if let Some(rest) = line.strip_prefix("CapEff:") {
+            let hex = rest.trim();
+            let bits = u64::from_str_radix(hex, 16).ok()?;
+            return Some((bits & CAP_NET_ADMIN_BIT) != 0);
+        }
+    }
+    None
+}
+
+/// First non-empty line of `stderr`, with control characters escaped and output capped at 200 chars.
+pub fn sanitize_nft_line(stderr: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let line = stderr
+        .trim_start()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    let mut out = String::new();
+    let mut count = 0usize;
+    for c in line.chars() {
+        if c.is_control() {
+            for ec in c.escape_debug() {
+                if count >= MAX_CHARS {
+                    return out;
+                }
+                out.push(ec);
+                count += 1;
+            }
+        } else {
+            if count >= MAX_CHARS {
+                return out;
+            }
+            out.push(c);
+            count += 1;
+        }
+    }
+    out
+}
+
+/// Classifies the outcome of a read-only `nft -c -f -` preflight check.
+pub fn evaluate_netns_preflight(
+    cap_net_admin: Option<bool>,
+    nft_found: bool,
+    nft_ok: bool,
+    stderr: &str,
+) -> PreflightReport {
+    if nft_ok {
+        return PreflightReport {
+            ok: true,
+            cap_net_admin,
+            cause: None,
+            detail: None,
+        };
+    }
+    let detail = sanitize_nft_line(stderr);
+    let lower = detail.to_ascii_lowercase();
+    let cause = if !nft_found {
+        PreflightCause::MissingNftBinary
+    } else if lower.contains("operation not permitted") || lower.contains("permission denied") {
+        PreflightCause::MissingNetAdmin
+    } else if lower.contains("no such file or directory")
+        || lower.contains("operation not supported")
+        || lower.contains("protocol not supported")
+    {
+        PreflightCause::MissingNftablesKernelSupport
+    } else if cap_net_admin == Some(false) {
+        PreflightCause::MissingNetAdmin
+    } else {
+        PreflightCause::NftCheckFailed
+    };
+    PreflightReport {
+        ok: false,
+        cap_net_admin,
+        cause: Some(cause),
+        detail: Some(detail),
+    }
+}
+
 /// `iptables-restore --noflush` input for `family`. Idempotent: the `MIMIC_*` chains are
 /// re-declared (which empties them) and the built-in chains are flushed before their single
 /// jump, so a second run, or a run after a partial failure, leaves one jump per chain.
@@ -735,5 +864,80 @@ table inet mimic {
                 .collect();
             prop_assert_eq!(exceptions, vec![want.clone(); if want.is_empty() { 0 } else { 3 }]);
         }
+    }
+
+    #[test]
+    fn dcp_27_parse_cap_eff_net_admin_reads_bit_12() {
+        assert_eq!(
+            parse_cap_eff_net_admin("Name:\tmimic-init\nCapEff:\t0000000000001000\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_cap_eff_net_admin("CapEff:\t0000000000003000\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_cap_eff_net_admin("CapEff:\t0000000000000000\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_cap_eff_net_admin("CapEff:\t0000000000002000\n"),
+            Some(false)
+        );
+        assert_eq!(parse_cap_eff_net_admin("Name:\tmimic-init\n"), None);
+        assert_eq!(parse_cap_eff_net_admin("CapEff:\tnot-hex\n"), None);
+    }
+
+    #[test]
+    fn dcp_27_evaluate_netns_preflight_classifies_causes_and_sanitizes_detail() {
+        let ok = evaluate_netns_preflight(Some(true), true, true, "");
+        assert!(ok.ok);
+        assert_eq!(ok.cause, None);
+        assert_eq!(ok.detail, None);
+
+        let missing_bin = evaluate_netns_preflight(Some(true), false, false, "not found");
+        assert!(!missing_bin.ok);
+        assert_eq!(missing_bin.cause, Some(PreflightCause::MissingNftBinary));
+
+        let no_perm = evaluate_netns_preflight(
+            Some(true),
+            true,
+            false,
+            "Error: Operation not permitted\nsecond line",
+        );
+        assert!(!no_perm.ok);
+        assert_eq!(no_perm.cause, Some(PreflightCause::MissingNetAdmin));
+
+        let perm_denied =
+            evaluate_netns_preflight(Some(true), true, false, "nft: Permission denied");
+        assert_eq!(perm_denied.cause, Some(PreflightCause::MissingNetAdmin));
+
+        let no_kernel = evaluate_netns_preflight(
+            Some(true),
+            true,
+            false,
+            "netlink: Error: No such file or directory",
+        );
+        assert_eq!(
+            no_kernel.cause,
+            Some(PreflightCause::MissingNftablesKernelSupport)
+        );
+
+        let not_supported =
+            evaluate_netns_preflight(Some(true), true, false, "Error: Operation not supported");
+        assert_eq!(
+            not_supported.cause,
+            Some(PreflightCause::MissingNftablesKernelSupport)
+        );
+
+        let missing_cap = evaluate_netns_preflight(Some(false), true, false, "generic failure");
+        assert_eq!(missing_cap.cause, Some(PreflightCause::MissingNetAdmin));
+
+        let long_ctrl = format!("\n\x1b{}\nignored", "a".repeat(260));
+        let other = evaluate_netns_preflight(Some(true), true, false, &long_ctrl);
+        assert_eq!(other.cause, Some(PreflightCause::NftCheckFailed));
+        let detail = other.detail.expect("detail");
+        assert!(detail.starts_with(r"\u{1b}"));
+        assert_eq!(detail.chars().count(), 200);
     }
 }

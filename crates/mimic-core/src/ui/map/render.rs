@@ -85,6 +85,12 @@ pub(super) fn json(map: &Map) -> String {
             "age_seconds": map.meta.age_seconds,
             "mesh_synced": map.meta.mesh_synced,
         },
+        "retention": {
+            "windowed_hours": map.meta.retention.windowed_hours,
+            "report_retention_seconds": map.meta.retention.report_retention_seconds,
+            "out_of_retention": map.meta.retention.out_of_retention,
+            "boundary_reason": map.meta.retention.boundary_reason,
+        },
         "width": map.width,
         "height": map.height,
     })

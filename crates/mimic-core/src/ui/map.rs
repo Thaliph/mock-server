@@ -127,6 +127,62 @@ pub struct Dropped {
     pub edges: usize,
 }
 
+/// Retention window (in hours) for bounded 1-minute map call buckets (#973, #1007).
+pub const WINDOWED_RETENTION_HOURS: u32 = 24;
+
+/// Retention-window boundary metadata for a rendered map (#1007).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapRetention {
+    pub windowed_hours: u32,
+    pub report_retention_seconds: Option<u64>,
+    pub out_of_retention: bool,
+    pub boundary_reason: Option<String>,
+}
+
+impl Default for MapRetention {
+    fn default() -> MapRetention {
+        MapRetention {
+            windowed_hours: WINDOWED_RETENTION_HOURS,
+            report_retention_seconds: None,
+            out_of_retention: false,
+            boundary_reason: None,
+        }
+    }
+}
+
+/// Computes whether the latest push age crosses the requested window or store retention boundary.
+pub fn compute_retention(
+    window: &str,
+    age_seconds: Option<u64>,
+    report_retention_seconds: Option<u64>,
+) -> MapRetention {
+    let windowed_secs = u64::from(WINDOWED_RETENTION_HOURS) * 3_600;
+    let (out_of_retention, boundary_reason) = match age_seconds {
+        Some(age) if window != "cumulative" && age > windowed_secs => (
+            true,
+            Some(format!(
+                "Latest push is {age}s old, past the {WINDOWED_RETENTION_HOURS}h windowed bucket retention."
+            )),
+        ),
+        Some(age) => match report_retention_seconds {
+            Some(ttl) if ttl > 0 && age > ttl => (
+                true,
+                Some(format!(
+                    "Latest push is {age}s old, past the {ttl}s store retention."
+                )),
+            ),
+            _ => (false, None),
+        },
+        None => (false, None),
+    };
+    MapRetention {
+        windowed_hours: WINDOWED_RETENTION_HOURS,
+        report_retention_seconds,
+        out_of_retention,
+        boundary_reason,
+    }
+}
+
 /// Data source, scope, and freshness metadata for a rendered map (#973).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapMeta {
@@ -137,6 +193,7 @@ pub struct MapMeta {
     pub latest_push_at: Option<String>,
     pub age_seconds: Option<u64>,
     pub mesh_synced: bool,
+    pub retention: MapRetention,
 }
 
 impl Default for MapMeta {
@@ -149,6 +206,7 @@ impl Default for MapMeta {
             latest_push_at: None,
             age_seconds: None,
             mesh_synced: false,
+            retention: MapRetention::default(),
         }
     }
 }
