@@ -49,3 +49,16 @@ vulnerabilities:
       - pkg:golang/github.com/grafana/tempo
     expired_at: 2027-01-31
     statement: "A flaw of the Tempo server. Grafana has only the plugin that queries Tempo, and the chart disables it (disable_plugins)."
+  # k8s-sidecar 2.20.1 (Alpine 3.25.1, sqlite-libs 3.54.1-r1). The 14 prior 2.14.3 CVEs are fixed.
+  # The container runs one Python program that reads ConfigMaps from the API server and opens no SQLite database.
+  # Remove once a k8s-sidecar release rebuilds with sqlite-libs 3.54.1-r2.
+  - id: CVE-2026-154739
+    purls:
+      - pkg:apk/alpine/sqlite-libs
+    expired_at: 2027-01-20
+    statement: "The program opens no SQLite database. Waiting for a k8s-sidecar release rebuilt on sqlite-libs 3.54.1-r2."
+  - id: CVE-2026-154740
+    purls:
+      - pkg:apk/alpine/sqlite-libs
+    expired_at: 2027-01-20
+    statement: "The program opens no SQLite database. Waiting for a k8s-sidecar release rebuilt on sqlite-libs 3.54.1-r2."
