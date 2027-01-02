@@ -34,6 +34,8 @@ mod tests_egress;
 #[cfg(test)]
 mod tests_followup;
 #[cfg(test)]
+mod tests_m2_1106;
+#[cfg(test)]
 mod tests_new_endpoint;
 #[cfg(test)]
 mod tests_openapi;
