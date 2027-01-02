@@ -369,8 +369,8 @@ ldt_19_check() {
   [[ $(jq --arg o "http://localhost:$UI_PORT/" '[.requests[] | select((startswith($o) or startswith("data:")) | not)] | length' "$WORK/browse-tab.json") == 0 ]] \
     || fail "exp_16: the Load tests tab requested something outside the read API"
   jq -e --arg a ldt16-a --arg b ldt16-b --arg ia "${id_a#mimic-load-}" --arg ib "${id_b#mimic-load-}" '
-    ([.rows[] | select(.[1] == $a and .[2] == $ia and .[3] == "Succeeded" and .[4] == "Completed")] | length == 1)
-    and ([.rows[] | select(.[1] == $b and .[2] == $ib and .[3] == "Aborted" and .[4] == "ModeLeft")] | length == 1)' "$WORK/browse-tab.json" >/dev/null \
+    ([.rows[] | select(.[1] == $a and .[2] == $ia and .[3] == "[OK] Succeeded" and .[4] == "Completed")] | length == 1)
+    and ([.rows[] | select(.[1] == $b and .[2] == $ib and .[3] == "[WARN] Aborted" and .[4] == "ModeLeft")] | length == 1)' "$WORK/browse-tab.json" >/dev/null \
     || fail "exp_16: the Load tests tab lacks run A (Succeeded/Completed) or run B (Aborted/ModeLeft): $(jq -c .rows "$WORK/browse-tab.json")"
   local run_href
   run_href=$(jq -r --arg a ldt16-a '[.links[] | select(.text == $a)][0].href' "$WORK/browse-tab.json")
