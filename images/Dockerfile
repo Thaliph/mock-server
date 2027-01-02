@@ -45,7 +45,7 @@ FROM docker.io/fortio/fortio:1.77.0@sha256:516a4d9369652532ce85c1a7bb7893478fb8d
 
 # KEDA (#455, spec §10.7). Keep the three digests in sync with deploy/autoscaling/keda-values.yaml.
 FROM ghcr.io/kedacore/keda:2.21.2@sha256:23a924c8e5af169e337d6dd2615428b568e7512aeafb09cf292805ddd623a9f0 AS keda
-FROM ghcr.io/kedacore/keda-metrics-apiserver:2.21.1@sha256:747e376b3e80dc4f72bf4f7043f47cc4cdb56f34b1aed9531789f474996e1c84 AS keda-metrics-apiserver
+FROM ghcr.io/kedacore/keda-metrics-apiserver:2.21.2@sha256:312450410c89ef0e0aa0d3f93457f6ffa474d34931da2050d45e4ff63fe7c3ca AS keda-metrics-apiserver
 FROM ghcr.io/kedacore/keda-admission-webhooks:2.21.2@sha256:6cdf87de6a64d0822bc575d6a630d77256ebc5ec64a8e4de3b3d021192ab8804 AS keda-admission-webhooks
 
 # kind node image of the e2e-autoscaling job (#455, ADM-70): the newest Kubernetes minor that KEDA 2.21 supports (1.34 to

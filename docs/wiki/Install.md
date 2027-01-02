@@ -345,7 +345,7 @@ After the check succeeds, replace the affected pods with a rollout restart and v
 files in `deploy/autoscaling/` of its repository. The steps, in
 [Autoscaling on the admission contract](Monitoring#autoscaling-on-the-admission-contract):
 
-1. Install KEDA 2.21.1 from its archive, after checking its SHA-256, with `deploy/autoscaling/keda-values.yaml`. KEDA
+1. Install KEDA 2.21.2 from its archive, after checking its SHA-256, with `deploy/autoscaling/keda-values.yaml`. KEDA
    2.21 needs Kubernetes **1.34 or later**.
 2. Let the KEDA operator query Prometheus: with the bundled one, `monitoring.prometheus.queryFrom` admits it; with an
    external one, `scaledobject-external.yaml` reads its token and CA from a Secret in KEDA's namespace.

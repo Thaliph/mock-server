@@ -637,7 +637,7 @@ repository, outside the chart, so the published chart is unchanged:
 
 | File | What it is |
 |---|---|
-| `keda-values.yaml` | Values for the chart `keda` **2.21.1**, pinned by version and by the SHA-256 of its archive, with its three images pinned by tag and digest. Secrets are read in KEDA's own namespace only (`permissions.operator.restrict.secret` and `permissions.metricServer.restrict.secret`), there is no `get` on `*/*` and no `*/scale` (`rbac.enabledCustomScaledRefKinds: false`; Deployments and StatefulSets stay scalable), `rbac.aggregateToDefaultRoles` stays `false`, and KEDA's own `kubernetes` NetworkPolicies are on. |
+| `keda-values.yaml` | Values for the chart `keda` **2.21.2**, pinned by version and by the SHA-256 of its archive, with its three images pinned by tag and digest. Secrets are read in KEDA's own namespace only (`permissions.operator.restrict.secret` and `permissions.metricServer.restrict.secret`), there is no `get` on `*/*` and no `*/scale` (`rbac.enabledCustomScaledRefKinds: false`; Deployments and StatefulSets stay scalable), `rbac.aggregateToDefaultRoles` stays `false`, and KEDA's own `kubernetes` NetworkPolicies are on. |
 | `scaledobject.yaml` | The `ScaledObject` `cart` of the Deployment `cart` in namespace `shop`, on the bundled Prometheus of release `mimic`. |
 | `scaledobject-external.yaml` | The same `ScaledObject` for an external Prometheus, with a `ClusterTriggerAuthentication`. |
 | `keda-auth-policy.yaml` | A `ValidatingAdmissionPolicy` and its binding, both `mimic-prometheus-address`, that bind the `ClusterTriggerAuthentication` of the external variant to its address. Always applied with `scaledobject-external.yaml`. |
@@ -656,14 +656,19 @@ The `keda` chart of `https://kedacore.github.io/charts` has no OCI artefact, so 
 archive. Check the archive before installing it, with `keda-values.yaml` from a checkout of the mimic repository:
 
 ```bash
-curl -fsSLO https://kedacore.github.io/charts/keda-2.21.1.tgz
-echo "76b45621e48e18c9872cdc0c46295e4cbac1236fd379d06bca38ef91d8fb883e  keda-2.21.1.tgz" | sha256sum -c -
-helm install keda ./keda-2.21.1.tgz -n keda --create-namespace -f deploy/autoscaling/keda-values.yaml --wait
+curl -fsSLO https://kedacore.github.io/charts/keda-2.21.2.tgz
+echo "29e054e2e65804f60c2dc988c0f0f3963217f36785051d558ef7933b806cb622  keda-2.21.2.tgz" | sha256sum -c -
+helm install keda ./keda-2.21.2.tgz -n keda --create-namespace -f deploy/autoscaling/keda-values.yaml --wait
 ```
 
-`sha256sum -c` prints `keda-2.21.1.tgz: OK`; on any other answer, stop. The images are
+`sha256sum -c` prints `keda-2.21.2.tgz: OK`; on any other answer, stop. The images are
 `ghcr.io/kedacore/keda`, `ghcr.io/kedacore/keda-metrics-apiserver` and `ghcr.io/kedacore/keda-admission-webhooks`,
-pinned by digest. The operator and metrics server use `2.21.1`. The admission webhooks use `2.21.2`.
+all `2.21.2` by digest.
+
+**Upgrade from 2.21.1.** With restricted Secret access, a `TriggerAuthentication` outside the KEDA namespace
+cannot read a Secret there. The external example uses a `ClusterTriggerAuthentication` with the address policy below.
+If you supply service certificates, put the CA that signed `tls.crt` in `ca.crt`. Keep system CA trust off for
+the internal metrics connection. See the [KEDA release notes](https://github.com/kedacore/keda/releases/tag/v2.21.2).
 
 **Egress to the API server.** KEDA's `kubernetes` NetworkPolicies admit egress to pods only, and the API server is not
 a pod (on kind it is the node's address). Without more, the operator cannot reach it: it crash-loops and never
